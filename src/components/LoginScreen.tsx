@@ -30,6 +30,7 @@ interface LoginScreenProps {
   adminAccounts: AdminAccount[];
   onToggleDark: () => void;
   onSignIn: (username: string, password: string) => void;
+  onOpenOnboarding?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -43,6 +44,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   adminAccounts,
   onToggleDark,
   onSignIn,
+  onOpenOnboarding,
   onToast,
 }) => {
   const [username, setUsername] = useState('');
@@ -55,21 +57,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     const q = username.trim().toLowerCase();
 
     if (q) {
-      const matchedAdmin = adminAccounts.find(
-        (a) =>
-          a.username.toLowerCase() === q ||
-          a.id.toLowerCase() === q ||
-          a.email.toLowerCase() === q
-      );
+      const matchedAdmin =
+        q === 'admin'
+          ? adminAccounts.find((a) => a.role === 'supreme_admin')
+          : adminAccounts.find(
+              (a) =>
+                a.username.toLowerCase() === q ||
+                a.id.toLowerCase() === q ||
+                a.email.toLowerCase() === q
+            );
 
       if (matchedAdmin) {
         if (matchedAdmin.role === 'facility_admin' && matchedAdmin.assignedFacilityId) {
           const fac = facilities.find((f) => f.id === matchedAdmin.assignedFacilityId);
           return {
-            title: fac ? fac.name : facilityConfig.name,
+            title: fac ? fac.name : facilityConfig.name || 'Facility Administration',
             subtitle: fac
               ? `${fac.lga} LGA · ${fac.stateName}`
-              : `${facilityConfig.lga} LGA · ${facilityConfig.stateName}`,
+              : facilityConfig.configured
+                ? `${facilityConfig.lga} LGA · ${facilityConfig.stateName}`
+                : 'Assigned Healthcare Facility',
+            pending: false,
           };
         }
         if (matchedAdmin.role === 'lga_admin') {
@@ -78,6 +86,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           return {
             title: `${lga?.name || 'Assigned'} LGA Administration`,
             subtitle: st?.name || 'Local Government Health Authority',
+            pending: false,
           };
         }
         if (matchedAdmin.role === 'state_admin') {
@@ -85,50 +94,66 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           return {
             title: `${st?.name || 'Assigned State'} Administration`,
             subtitle: 'State Ministry / Primary Health Care Board',
+            pending: false,
           };
         }
         if (matchedAdmin.role === 'fmoh_admin') {
           return {
             title: 'Federal Ministry of Health',
             subtitle: 'National Health Service Reporting',
+            pending: false,
           };
         }
         if (matchedAdmin.role === 'ncdc_admin') {
           return {
             title: 'Nigeria Centre for Disease Control',
             subtitle: 'National Disease Surveillance & Response',
+            pending: false,
           };
         }
         return {
           title: 'MaKSET Central Administration',
           subtitle: 'Supreme Administrative Governance',
+          pending: false,
         };
       }
 
-      const matchedStaff = staffList.find(
-        (s) =>
-          s.username.toLowerCase() === q ||
-          s.id.toLowerCase() === q ||
-          s.email.toLowerCase() === q ||
-          s.name.toLowerCase() === q
-      );
-
-      if (matchedStaff) {
-        const fac = facilities.find(
-          (f) => f.id === matchedStaff.facilityId || f.name === matchedStaff.fac
+      if (facilityConfig.configured) {
+        const matchedStaff = staffList.find(
+          (s) =>
+            s.username.toLowerCase() === q ||
+            s.id.toLowerCase() === q ||
+            s.email.toLowerCase() === q ||
+            s.name.toLowerCase() === q
         );
-        return {
-          title: fac?.name || matchedStaff.fac,
-          subtitle: fac
-            ? `${fac.lga} LGA · ${fac.stateName}`
-            : `${facilityConfig.lga} LGA · ${facilityConfig.stateName}`,
-        };
+
+        if (matchedStaff) {
+          const fac = facilities.find(
+            (f) => f.id === matchedStaff.facilityId || f.name === matchedStaff.fac
+          );
+          return {
+            title: fac?.name || matchedStaff.fac,
+            subtitle: fac
+              ? `${fac.lga} LGA · ${fac.stateName}`
+              : `${facilityConfig.lga} LGA · ${facilityConfig.stateName}`,
+            pending: false,
+          };
+        }
       }
+    }
+
+    if (!facilityConfig.configured) {
+      return {
+        title: 'Facility Not Configured on Device',
+        subtitle: 'Administrative sign-in allowed · Clinical staff must verify facility first',
+        pending: true,
+      };
     }
 
     return {
       title: facilityConfig.name,
       subtitle: `${facilityConfig.lga} LGA · ${facilityConfig.stateName}`,
+      pending: false,
     };
   }, [adminAccounts, facilities, facilityConfig, lgas, staffList, states, username]);
 
@@ -180,8 +205,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <div className="relative z-10 flex items-center gap-2 text-xs text-emerald-100/80">
           <ShieldCheck className="h-4 w-4 shrink-0" />
           <span>
-            Assigned facility: {facilityConfig.name} · {facilityConfig.lga},{' '}
-            {facilityConfig.stateName}
+            {facilityConfig.configured
+              ? `Assigned facility: ${facilityConfig.name} · ${facilityConfig.lga}, ${facilityConfig.stateName}`
+              : 'Device pending clinical facility configuration · Administrative sign-in ready'}
           </span>
         </div>
       </div>
@@ -239,21 +265,42 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </p>
           </div>
 
-          <div className="mb-5 flex items-center gap-3 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#0B5D34] text-white">
-              <Building2 className="h-5 w-5" />
+          <div
+            className={`mb-5 flex items-center justify-between gap-3 rounded-xl border p-3.5 ${
+              assignmentPreview.pending
+                ? 'border-amber-300 dark:border-amber-900/60 bg-[#FFF3D6] dark:bg-[#2F250D]'
+                : 'border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F]'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-white ${
+                  assignmentPreview.pending ? 'bg-[#8A5A00]' : 'bg-[#0B5D34]'
+                }`}
+              >
+                <Building2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-[#4C6155] dark:text-[#98AEA1]">
+                  {assignmentPreview.pending ? 'Facility Status' : 'Assigned Facility'}
+                </div>
+                <div className="truncate text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                  {assignmentPreview.title}
+                </div>
+                <div className="truncate text-xs text-[#4C6155] dark:text-[#98AEA1]">
+                  {assignmentPreview.subtitle}
+                </div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-[11px] font-medium text-[#4C6155] dark:text-[#98AEA1]">
-                Assigned Facility
-              </div>
-              <div className="truncate text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                {assignmentPreview.title}
-              </div>
-              <div className="truncate text-xs text-[#4C6155] dark:text-[#98AEA1]">
-                {assignmentPreview.subtitle}
-              </div>
-            </div>
+            {assignmentPreview.pending && onOpenOnboarding && (
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="shrink-0 rounded-lg bg-[#0B5D34] px-3 py-2 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap"
+              >
+                Configure Facility
+              </button>
+            )}
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -371,7 +418,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         <div className="text-[#5D6E64] dark:text-[#98AEA1]">{acc.name}</div>
                       </div>
                       <span className="font-mono-tabular font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                        @{acc.username}
+                        {acc.role === 'supreme_admin' ? `admin / @${acc.username}` : `@${acc.username}`}
                       </span>
                     </button>
                   ))}
@@ -380,34 +427,65 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
               <div>
                 <div className="mb-1.5 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                  Facility Clinical Staff ({facilityConfig.name})
+                  {facilityConfig.configured
+                    ? `Facility Clinical Staff (${facilityConfig.name})`
+                    : 'Facility Clinical Staff (Requires Facility Onboarding)'}
                 </div>
-                <div className="divide-y divide-[#EEF3F0] dark:divide-[#223229] rounded-xl border border-[#D9E3DD] dark:border-[#24352B]">
-                  {staffList.slice(0, 5).map((stf) => (
-                    <button
-                      key={stf.id}
-                      type="button"
-                      onClick={() => {
-                        setUsername(stf.username);
-                        setPassword(stf.password);
-                        setGuideOpen(false);
-                      }}
-                      className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
-                    >
-                      <div>
-                        <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                          {stf.name}
-                        </div>
-                        <div className="text-[#5D6E64] dark:text-[#98AEA1]">
-                          {ROLE_LABELS[stf.role]} · {stf.fac}
-                        </div>
-                      </div>
-                      <span className="font-mono-tabular font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                        @{stf.username}
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                {!facilityConfig.configured ? (
+                  <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] p-3 text-[#5D6E64] dark:text-[#98AEA1] space-y-2">
+                    <p>
+                      This device has not completed first-time facility configuration yet. Verify a
+                      registered staff email and full name on the Facility Configuration screen
+                      first.
+                    </p>
+                    {onOpenOnboarding && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGuideOpen(false);
+                          onOpenOnboarding();
+                        }}
+                        className="min-h-[34px] rounded-lg bg-[#0B5D34] px-3 text-xs font-bold text-white"
+                      >
+                        Go to Facility Configuration
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#EEF3F0] dark:divide-[#223229] rounded-xl border border-[#D9E3DD] dark:border-[#24352B]">
+                    {staffList
+                      .filter(
+                        (stf) =>
+                          stf.facilityId === facilityConfig.facilityId ||
+                          stf.fac === facilityConfig.name
+                      )
+                      .slice(0, 5)
+                      .map((stf) => (
+                        <button
+                          key={stf.id}
+                          type="button"
+                          onClick={() => {
+                            setUsername(stf.username);
+                            setPassword(stf.password);
+                            setGuideOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
+                        >
+                          <div>
+                            <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
+                              {stf.name}
+                            </div>
+                            <div className="text-[#5D6E64] dark:text-[#98AEA1]">
+                              {ROLE_LABELS[stf.role]} · {stf.fac}
+                            </div>
+                          </div>
+                          <span className="font-mono-tabular font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                            @{stf.username}
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>

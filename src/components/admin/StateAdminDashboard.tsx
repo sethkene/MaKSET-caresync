@@ -29,6 +29,7 @@ import { CaseInvestigationView } from './CaseInvestigationView';
 interface StateAdminDashboardProps {
   state: CareSyncState;
   currentScreen: ScreenRoute;
+  overrideStateId?: string;
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
   onUpdateSurveillanceCase: (
     id: string,
@@ -44,6 +45,7 @@ interface StateAdminDashboardProps {
 export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
   state,
   currentScreen,
+  overrideStateId,
   onNavigate,
   onUpdateSurveillanceCase,
 }) => {
@@ -54,7 +56,7 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
   const [selectedCase, setSelectedCase] = useState<SurveillanceNotification | null>(null);
 
   const adminAccount = getActiveAdminAccount(state);
-  const assignedStateId = adminAccount?.assignedStateId || 'state-bauchi';
+  const assignedStateId = overrideStateId || adminAccount?.assignedStateId || 'state-bauchi';
   const st = getStateById(state, assignedStateId);
 
   const stateLgas = useMemo(

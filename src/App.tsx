@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { EncounterFormView } from './components/EncounterFormView';
+import { FacilityOnboardingScreen } from './components/FacilityOnboardingScreen';
 import { HomeView } from './components/HomeView';
 import { LoginScreen } from './components/LoginScreen';
 import {
@@ -50,12 +51,13 @@ import {
   ENCOUNTER_FLAGS,
   isAdminRole,
   ROLE_LABELS,
+  UNCONFIGURED_FACILITY_CONFIG,
 } from './data/initialData';
 import {
   AccessPermissions,
   AdminAccount,
+  AdminViewContext,
   CareSyncState,
-  EffectiveRole,
   Encounter,
   EncounterType,
   Facility,
@@ -89,6 +91,11 @@ import {
   maskNin,
   normalizeNin,
 } from './utils/patientIdentity';
+import {
+  hydrateCareSyncState,
+  resolveSignInAttempt,
+  verifyStaffOnboarding,
+} from './utils/sessionFlow';
 
 const STORAGE_KEY = 'makset_phc_state_v2';
 
@@ -108,109 +115,34 @@ function nowTimeLabel(): string {
   })}`;
 }
 
-function hydrateState(parsed: Partial<CareSyncState>, liveOffline: boolean): CareSyncState {
-  const base = createInitialState();
-  const states = parsed.states && parsed.states.length > 0 ? parsed.states : base.states;
-  const lgas = parsed.lgas && parsed.lgas.length > 0 ? parsed.lgas : base.lgas;
-
-  const facilities: Facility[] =
-    parsed.facilities && parsed.facilities.length > 0
-      ? parsed.facilities.map((f, idx) => {
-          const matchedBase = base.facilities.find((bf) => bf.name === f.name || bf.id === f.id);
-          const matchedState = states.find(
-            (s) => s.id === f.stateId || s.name === f.stateName
-          ) || states[0];
-          const matchedLga =
-            lgas.find((l) => l.id === f.lgaId || l.name === f.lga) ||
-            lgas.find((l) => l.stateId === matchedState.id) ||
-            lgas[0];
-
-          return {
-            id: f.id || matchedBase?.id || `fac-migrated-${idx + 1}`,
-            code: f.code || matchedBase?.code || `MAK-MIG-${String(idx + 1).padStart(3, '0')}`,
-            name: f.name,
-            type: f.type || 'PHC',
-            customTypeLabel: f.customTypeLabel,
-            stateId: f.stateId || matchedBase?.stateId || matchedState.id,
-            stateName: f.stateName || matchedBase?.stateName || matchedState.name,
-            lgaId: f.lgaId || matchedBase?.lgaId || matchedLga.id,
-            lga: f.lga || matchedBase?.lga || matchedLga.name,
-            ward: f.ward || matchedBase?.ward || 'Central Ward',
-            address: f.address || matchedBase?.address || `${f.lga}, ${f.stateName || matchedState.name}`,
-            status: f.status || 'Active',
-            isSample: f.isSample ?? matchedBase?.isSample,
-          };
-        })
-      : base.facilities;
-
-  const parsedCfg = parsed.facilityConfig;
-  const facilityConfig: FacilityConfig =
-    parsedCfg && parsedCfg.name !== 'Primary Health Centre (Unconfigured)'
-      ? {
-          ...base.facilityConfig,
-          ...parsedCfg,
-          configured: true,
-        }
-      : base.facilityConfig;
-
-  return {
-    ...base,
-    ...parsed,
-    offline: liveOffline,
-    states,
-    lgas,
-    facilities,
-    facilityConfig,
-    facilityMetrics:
-      parsed.facilityMetrics && Object.keys(parsed.facilityMetrics).length > 0
-        ? { ...base.facilityMetrics, ...parsed.facilityMetrics }
-        : base.facilityMetrics,
-    surveillanceNotifications:
-      parsed.surveillanceNotifications && parsed.surveillanceNotifications.length > 0
-        ? parsed.surveillanceNotifications
-        : base.surveillanceNotifications,
-    adminAccounts:
-      parsed.adminAccounts && parsed.adminAccounts.length > 0
-        ? parsed.adminAccounts
-        : base.adminAccounts,
-    activeAdminAccountId: parsed.activeAdminAccountId ?? null,
-    viewingFacilityId: parsed.viewingFacilityId ?? null,
-    activePermissions: parsed.activePermissions || base.activePermissions,
-    activeFacility:
-      parsed.activeFacility === 'Primary Health Centre (Unconfigured)'
-        ? base.facilityConfig.name
-        : parsed.activeFacility || facilityConfig.name,
-    staffList: (parsed.staffList && parsed.staffList.length > 0 ? parsed.staffList : base.staffList).map(
-      (s) =>
-        s.fac === 'Primary Health Centre (Unconfigured)'
-          ? { ...s, fac: base.facilityConfig.name, facilityId: base.facilityConfig.facilityId }
-          : s
-    ),
-  };
-}
-
-function loadSavedState(): CareSyncState {
+function loadSavedState(): {
+  initialState: CareSyncState;
+  invalidNotice: string | null;
+} {
   const base = createInitialState();
   const liveOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved) as Partial<CareSyncState>;
-      return hydrateState(parsed, liveOffline);
+      const res = hydrateCareSyncState(parsed, liveOffline);
+      return { initialState: res.state, invalidNotice: res.invalidStoredFacilityNotice };
     }
   } catch {
     // Ignore storage read failures
   }
-  return { ...base, offline: liveOffline };
+  return { initialState: { ...base, offline: liveOffline }, invalidNotice: null };
 }
 
 export default function App() {
-  const [state, setState] = useState<CareSyncState>(loadSavedState);
+  const [{ initialState, invalidNotice }] = useState(loadSavedState);
+  const [state, setState] = useState<CareSyncState>(initialState);
+  const [onboardingNotice, setOnboardingNotice] = useState<string | null>(invalidNotice);
 
   const [darkMode, setDarkMode] = useState(false);
   const [stack, setStack] = useState<ScreenRoute[]>(['splash']);
   const [selectedPatientId, setSelectedPatientId] = useState<string>(
-    state.patients[0]?.id || 'MAK-002431'
+    initialState.patients[0]?.id || 'MAK-002431'
   );
   const [profileTab, setProfileTab] = useState<ProfileTab>('Summary');
   const [searchQuery, setSearchQuery] = useState('');
@@ -219,7 +151,7 @@ export default function App() {
     null
   );
   const [activeReferralId, setActiveReferralId] = useState<string>(
-    state.referrals[0]?.id || ''
+    initialState.referrals[0]?.id || ''
   );
   const [pendingNextRoute, setPendingNextRoute] = useState<ScreenRoute | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -227,6 +159,7 @@ export default function App() {
   const hydratedNativeRef = useRef(false);
   const stackRef = useRef<ScreenRoute[]>(stack);
   const offlineRef = useRef(state.offline);
+  const stateRef = useRef<CareSyncState>(state);
 
   useEffect(() => {
     stackRef.current = stack;
@@ -237,6 +170,10 @@ export default function App() {
   }, [state.offline]);
 
   useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
     let active = true;
     initNativeShell(false);
     readNativeStorage(STORAGE_KEY).then((raw) => {
@@ -245,7 +182,11 @@ export default function App() {
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as Partial<CareSyncState>;
-          setState((prev) => hydrateState(parsed, prev.offline));
+          const res = hydrateCareSyncState(parsed, offlineRef.current);
+          setState(res.state);
+          if (res.invalidStoredFacilityNotice) {
+            setOnboardingNotice(res.invalidStoredFacilityNotice);
+          }
         } catch {
           // Ignore malformed native storage
         }
@@ -384,6 +325,16 @@ export default function App() {
   // Android hardware back button handling
   useEffect(() => {
     return subscribeNativeBackButton(() => {
+      const curr = stackRef.current[stackRef.current.length - 1];
+      if (curr === 'admin_role_preview' && stateRef.current.position === 'supreme_admin') {
+        setState((prev) => ({
+          ...prev,
+          adminViewContext: null,
+          viewingFacilityId: null,
+        }));
+        setStack(['home', 'admin_profile']);
+        return true;
+      }
       if (stackRef.current.length > 1) {
         setStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
         return true;
@@ -430,7 +381,7 @@ export default function App() {
     (route: ScreenRoute, reset = false, overridePatientId?: string) => {
       const perms = state.activePermissions;
 
-      if (route !== 'login' && route !== 'splash' && route !== 'home') {
+      if (route !== 'login' && route !== 'splash' && route !== 'onboarding' && route !== 'home') {
         if (isAdminRole(state.position)) {
           const allowedByAdminRole: Record<string, ScreenRoute[]> = {
             supreme_admin: [
@@ -440,6 +391,8 @@ export default function App() {
               'admin_surveillance',
               'admin_settings',
               'admin_facility_preview',
+              'admin_profile',
+              'admin_role_preview',
               'adm',
             ],
             lga_admin: ['admin_facilities', 'admin_surveillance', 'admin_facility_preview'],
@@ -464,6 +417,8 @@ export default function App() {
               'admin_surveillance',
               'admin_settings',
               'admin_facility_preview',
+              'admin_profile',
+              'admin_role_preview',
             ].includes(route)
           ) {
             showToast('Restricted to Administrative Roles.');
@@ -522,7 +477,13 @@ export default function App() {
         setDraftEncounter(null);
       }
 
-      setStack((prev) => (reset ? [route] : [...prev, route]));
+      if (state.position === 'supreme_admin' && route !== 'admin_role_preview') {
+        setState((prev) =>
+          prev.adminViewContext ? { ...prev, adminViewContext: null } : prev
+        );
+      }
+
+      setStack((prev) => (reset ? (route === 'home' ? ['home'] : ['home', route]) : [...prev, route]));
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
     [
@@ -536,6 +497,17 @@ export default function App() {
   );
 
   const goBack = useCallback(() => {
+    const curr = stackRef.current[stackRef.current.length - 1];
+    if (curr === 'admin_role_preview' && stateRef.current.position === 'supreme_admin') {
+      setState((prev) => ({
+        ...prev,
+        adminViewContext: null,
+        viewingFacilityId: null,
+      }));
+      setStack(['home', 'admin_profile']);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     setStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   }, []);
 
@@ -806,33 +778,110 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const handleOpenAdminViewContext = useCallback((context: AdminViewContext) => {
+    setState((prev) => ({
+      ...prev,
+      adminViewContext: context,
+      viewingFacilityId: null,
+    }));
+    setStack(['home', 'admin_profile', 'admin_role_preview']);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleNavigateAdminViewContext = useCallback((subScreen: ScreenRoute) => {
+    setState((prev) => ({
+      ...prev,
+      viewingFacilityId: subScreen === 'admin_facility_preview' ? prev.viewingFacilityId : null,
+      adminViewContext: prev.adminViewContext
+        ? { ...prev.adminViewContext, subScreen }
+        : null,
+    }));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleCloseAdminViewContext = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      adminViewContext: null,
+      viewingFacilityId: null,
+    }));
+    setStack(['home', 'admin_profile']);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleOpenFacilityInLgaPreview = useCallback((facilityId: string) => {
+    setState((prev) => ({
+      ...prev,
+      viewingFacilityId: facilityId,
+      adminViewContext: prev.adminViewContext
+        ? { ...prev.adminViewContext, subScreen: 'admin_facility_preview' }
+        : null,
+    }));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleCloseFacilityInLgaPreview = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      viewingFacilityId: null,
+      adminViewContext: prev.adminViewContext
+        ? { ...prev.adminViewContext, subScreen: 'home' }
+        : null,
+    }));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleClearDeviceFacility = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      facilityConfig: { ...UNCONFIGURED_FACILITY_CONFIG },
+      activeFacility: '',
+      auditLog: [
+        `${prev.staffName} cleared device facility assignment`,
+        ...prev.auditLog,
+      ],
+    }));
+    setOnboardingNotice(null);
+    showToast('Device facility assignment cleared. Clinical onboarding will prompt on next clinical sign-in.');
+  }, [showToast]);
+
+  const handleVerifyOnboarding = useCallback(
+    (
+      email: string,
+      fullName: string
+    ): { ok: true; facilityName: string } | { ok: false; error: string } => {
+      const result = verifyStaffOnboarding(state, email, fullName);
+      if (!result.ok) {
+        return result;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        facilityConfig: result.facilityConfig,
+        activeFacility: result.facility.name,
+        auditLog: [
+          `Device configured for ${result.facility.name} via verified staff ${result.staff.name} (${result.staff.email})`,
+          ...prev.auditLog,
+        ],
+      }));
+      setOnboardingNotice(null);
+      showToast(`Device configured for ${result.facility.name}`);
+      setStack(['login']);
+      return { ok: true, facilityName: result.facility.name };
+    },
+    [showToast, state]
+  );
+
   const handleSignIn = useCallback(
     (username: string, password: string) => {
-      const u = username.trim();
-      const p = password.trim();
-      if (!u || !p) {
-        showToast('Enter your username or staff ID and password');
+      const res = resolveSignInAttempt(state, username, password);
+      if (!res.ok) {
+        showToast(res.error);
         return;
       }
 
-      const q = u.toLowerCase();
-
-      // 1. Check Administrative Accounts (supreme_admin, lga_admin, state_admin, fmoh_admin, ncdc_admin, facility_admin)
-      const matchedAdmin = state.adminAccounts.find(
-        (a) =>
-          a.username.toLowerCase() === q ||
-          a.id.toLowerCase() === q ||
-          a.email.toLowerCase() === q
-      );
-
-      if (matchedAdmin) {
-        if (matchedAdmin.status !== 'Active') {
-          showToast(`Administrative account is ${matchedAdmin.status}. Contact Supreme Admin.`);
-          return;
-        }
-        const assignedFac = state.facilities.find(
-          (f) => f.id === matchedAdmin.assignedFacilityId
-        );
+      if (res.kind === 'admin') {
+        const matchedAdmin = res.account;
         setState((prev) => ({
           ...prev,
           position: matchedAdmin.role,
@@ -842,7 +891,8 @@ export default function App() {
           staffId: matchedAdmin.id,
           activeAdminAccountId: matchedAdmin.id,
           viewingFacilityId: null,
-          activeFacility: assignedFac?.name || prev.facilityConfig.name,
+          adminViewContext: null,
+          activeFacility: res.activeFacility,
           verifiedPatients: {},
           emergencyOverrides: {},
         }));
@@ -850,118 +900,53 @@ export default function App() {
         return;
       }
 
-      // 2. Check enrolled clinical staff so OC-determined permissions and Active/Suspended status apply
-      const matched = state.staffList.find(
-        (s) =>
-          s.username.toLowerCase() === q ||
-          s.id.toLowerCase() === q ||
-          s.email.toLowerCase() === q ||
-          s.name.toLowerCase() === q
-      );
-
-      if (matched) {
-        if (matched.status !== 'Active') {
-          if (matched.status === 'Blocked') {
-            showToast('Access blocked by the administrator.');
-          } else if (matched.status === 'Terminated') {
-            showToast('Your access has been terminated. Contact your Officer in Charge.');
-          } else {
-            showToast('Your access is suspended. Contact your Officer in Charge.');
-          }
-          return;
-        }
-
-        const effectiveRole: EffectiveRole =
-          matched.role === 'lab' && !matched.permissions.clinicalEncounters
-            ? 'lab'
-            : matched.role === 'pharm' && !matched.permissions.clinicalEncounters
-              ? 'pharm'
-              : matched.role === 'asst' &&
-                  !matched.permissions.clinicalEncounters &&
-                  !matched.permissions.patients
-                ? 'asst'
-                : 'nurse';
-
+      if (res.kind === 'staff') {
+        const matched = res.staff;
         setState((prev) => ({
           ...prev,
           position: matched.role,
-          effectiveRole,
+          effectiveRole: res.effectiveRole,
           activePermissions: matched.permissions,
           staffName: matched.name,
           staffId: matched.id,
           activeAdminAccountId: null,
           viewingFacilityId: null,
-          activeFacility: matched.fac,
+          adminViewContext: null,
+          activeFacility: prev.facilityConfig.name || matched.fac,
           verifiedPatients: {},
           emergencyOverrides: {},
         }));
         setStack(['home']);
         return;
       }
-
-      // 3. Demonstration fallback for generic admin keyword -> Supreme Admin
-      if (q === 'admin' || q === 'adm-0001' || q === 'dev-0001' || q.includes('supreme')) {
-        const sup = state.adminAccounts.find((a) => a.role === 'supreme_admin');
-        setState((prev) => ({
-          ...prev,
-          position: 'supreme_admin',
-          effectiveRole: 'admin',
-          activePermissions: defaultPermissionsForRole('supreme_admin'),
-          staffName: sup?.name || u,
-          staffId: sup?.id || 'SUP-0001',
-          activeAdminAccountId: sup?.id || null,
-          viewingFacilityId: null,
-          activeFacility: prev.facilityConfig.name,
-          verifiedPatients: {},
-          emergencyOverrides: {},
-        }));
-        setStack(['home']);
-        return;
-      }
-
-      // 4. Demonstration fallback for arbitrary clinical staff username until MTN Cloud auth is connected
-      const customRole =
-        q.includes('lab')
-          ? 'lab'
-          : q.includes('pharm')
-            ? 'pharm'
-            : q.includes('assist')
-              ? 'asst'
-              : q.includes('nurse') || q.includes('chew')
-                ? 'nurse'
-                : 'oc';
-
-      const effectiveRole: EffectiveRole =
-        customRole === 'lab'
-          ? 'lab'
-          : customRole === 'pharm'
-            ? 'pharm'
-            : customRole === 'asst'
-              ? 'asst'
-              : 'nurse';
 
       setState((prev) => ({
         ...prev,
-        position: customRole,
-        effectiveRole,
-        activePermissions: defaultPermissionsForRole(customRole),
-        staffName: u,
-        staffId: u.toUpperCase().slice(0, 12),
+        position: res.position,
+        effectiveRole: res.effectiveRole,
+        activePermissions: defaultPermissionsForRole(res.position),
+        staffName: res.staffName,
+        staffId: res.staffId,
         activeAdminAccountId: null,
         viewingFacilityId: null,
+        adminViewContext: null,
         activeFacility: prev.facilityConfig.name,
         verifiedPatients: {},
         emergencyOverrides: {},
       }));
       setStack(['home']);
     },
-    [showToast, state.adminAccounts, state.facilities, state.staffList]
+    [showToast, state]
   );
 
   const handleLogout = useCallback(() => {
     setDraftEncounter(null);
-    setState((prev) => ({ ...prev, viewingFacilityId: null }));
-    setStack(['login']);
+    setState((prev) => ({
+      ...prev,
+      viewingFacilityId: null,
+      adminViewContext: null,
+    }));
+    setStack([stateRef.current.facilityConfig.configured ? 'login' : 'onboarding']);
   }, []);
 
   const handlePromptAutoAccept = useCallback(
@@ -1399,7 +1384,33 @@ export default function App() {
   );
 
   if (currentScreen === 'splash') {
-    return <SplashScreen onContinue={() => setStack(['login'])} />;
+    return (
+      <SplashScreen
+        onContinue={() =>
+          setStack([stateRef.current.facilityConfig.configured ? 'login' : 'onboarding'])
+        }
+      />
+    );
+  }
+
+  if (currentScreen === 'onboarding') {
+    return (
+      <>
+        <FacilityOnboardingScreen
+          darkMode={darkMode}
+          staffList={state.staffList}
+          initialNotice={onboardingNotice}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          onVerifyOnboarding={handleVerifyOnboarding}
+          onGoToAdminLogin={() => setStack(['login'])}
+        />
+        {toastMessage && (
+          <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 max-w-md w-[calc(100%-2rem)] rounded-xl bg-[#13221A] px-4 py-3 text-center text-sm font-medium text-white shadow-xl">
+            {toastMessage}
+          </div>
+        )}
+      </>
+    );
   }
 
   if (currentScreen === 'login') {
@@ -1415,6 +1426,9 @@ export default function App() {
           adminAccounts={state.adminAccounts}
           onToggleDark={() => setDarkMode((d) => !d)}
           onSignIn={handleSignIn}
+          onOpenOnboarding={
+            !state.facilityConfig.configured ? () => setStack(['onboarding']) : undefined
+          }
           onToast={showToast}
         />
         {toastMessage && (
@@ -1431,6 +1445,7 @@ export default function App() {
 
   const headerMeta: Record<ScreenRoute, { title: string; subtitle?: string }> = {
     splash: { title: 'MaKSET' },
+    onboarding: { title: 'Facility Configuration', subtitle: 'Verify registered staff record' },
     login: { title: 'Sign In' },
     home: {
       title: isAdmin ? ROLE_LABELS[state.position] || 'Administration' : 'MaKSET',
@@ -1520,6 +1535,16 @@ export default function App() {
       title: viewingFacility?.name || 'Facility Preview',
       subtitle: `Viewing context · ${ROLE_LABELS[state.position]}`,
     },
+    admin_profile: {
+      title: 'Supreme Admin Profile',
+      subtitle: `${state.staffName} · Administrative Dashboard Access`,
+    },
+    admin_role_preview: {
+      title: state.adminViewContext
+        ? `${ROLE_LABELS[state.adminViewContext.role]} View`
+        : 'Administrative Dashboard View',
+      subtitle: `Signed in: Supreme Admin (${state.staffId})`,
+    },
   };
 
   const { title, subtitle } = headerMeta[currentScreen];
@@ -1540,6 +1565,8 @@ export default function App() {
       'admin_surveillance',
       'admin_settings',
       'admin_facility_preview',
+      'admin_profile',
+      'admin_role_preview',
       'stf',
     ].includes(currentScreen);
 
@@ -1548,10 +1575,11 @@ export default function App() {
     removeNativeStorage(STORAGE_KEY);
     const fresh = createInitialState();
     setState(fresh);
+    setOnboardingNotice(null);
     setSelectedPatientId(fresh.patients[0].id);
     setDraftEncounter(null);
-    setStack(['home']);
-    showToast('Local data restored to initial state');
+    setStack(['onboarding']);
+    showToast('Local data restored to initial unconfigured state');
   };
 
   return (
@@ -1560,7 +1588,10 @@ export default function App() {
       currentScreen={currentScreen}
       title={title}
       subtitle={subtitle}
-      canGoBack={stack.length > 1}
+      canGoBack={
+        stack.length > 1 ||
+        (state.position === 'supreme_admin' && currentScreen === 'admin_role_preview')
+      }
       darkMode={darkMode}
       unreadNotifications={unreadNotifications}
       taskBadgeCount={taskBadgeCount}
@@ -1599,6 +1630,11 @@ export default function App() {
           onNavigate={(r, reset) => navigate(r, reset)}
           onOpenFacilityPreview={handleOpenFacilityPreview}
           onCloseFacilityPreview={handleCloseFacilityPreview}
+          onOpenAdminViewContext={handleOpenAdminViewContext}
+          onNavigateAdminViewContext={handleNavigateAdminViewContext}
+          onCloseAdminViewContext={handleCloseAdminViewContext}
+          onOpenFacilityInLgaPreview={handleOpenFacilityInLgaPreview}
+          onCloseFacilityInLgaPreview={handleCloseFacilityInLgaPreview}
           onCreateFacility={handleCreateFacility}
           onUpdateFacility={handleUpdateFacility}
           onChangeFacilityStatus={handleChangeFacilityStatus}
@@ -1615,6 +1651,7 @@ export default function App() {
             showToast(`${target?.name || 'Account'}: ${status}`);
           }}
           onBindDeviceFacility={handleAdminSaveFacilityConfig}
+          onClearDeviceFacility={handleClearDeviceFacility}
           onToggleNinGate={() => {
             setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
             showToast(
@@ -2183,6 +2220,7 @@ export default function App() {
                   email,
                   role,
                   fac: prev.facilityConfig.name,
+                  facilityId: prev.facilityConfig.facilityId,
                   status: 'Active',
                   permissions,
                 },

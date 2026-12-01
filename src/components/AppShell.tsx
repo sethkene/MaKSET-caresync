@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Sun,
   UserCheck,
+  UserCog,
   Users,
   Volume2,
   VolumeX,
@@ -137,6 +138,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     if (state.position === 'supreme_admin') {
       return [
         { id: 'Overview', label: 'Overview', route: 'home', icon: LayoutDashboard, visible: true },
+        { id: 'Profile', label: 'Profile', route: 'admin_profile', icon: UserCog, visible: true },
         {
           id: 'Facilities',
           label: 'Facilities',
@@ -308,6 +310,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const navTabMap: Record<ScreenRoute, string> = {
     splash: '',
+    onboarding: '',
     login: '',
     home: isAdmin ? 'Overview' : 'Home',
     notif: 'Home',
@@ -338,6 +341,8 @@ export const AppShell: React.FC<AppShellProps> = ({
     admin_surveillance: 'Surveillance',
     admin_settings: 'Settings',
     admin_facility_preview: 'Facilities',
+    admin_profile: 'Profile',
+    admin_role_preview: 'Profile',
   };
 
   const activeNavId = navTabMap[currentScreen] || (isAdmin ? 'Overview' : 'Home');
@@ -365,6 +370,19 @@ export const AppShell: React.FC<AppShellProps> = ({
         <div className="text-xs text-emerald-100/85 font-mono-tabular">
           ID: {state.staffId}
         </div>
+        {state.position === 'supreme_admin' && (
+          <button
+            type="button"
+            onClick={() => {
+              setDrawerOpen(false);
+              onNavigate('admin_profile', true);
+            }}
+            className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25 transition"
+          >
+            <UserCog className="h-3.5 w-3.5" />
+            <span>Open Supreme Profile</span>
+          </button>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">

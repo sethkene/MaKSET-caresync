@@ -17,6 +17,7 @@ import { SampleDataNotice, StatTile, TrendBarChart } from './AdminSharedPrimitiv
 interface FacilityAdminDashboardProps {
   state: CareSyncState;
   currentScreen: ScreenRoute;
+  overrideFacilityId?: string;
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
   onSetStaffStatus: (staffId: string, status: StaffStatus) => void;
 }
@@ -24,11 +25,13 @@ interface FacilityAdminDashboardProps {
 export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
   state,
   currentScreen,
+  overrideFacilityId,
   onNavigate,
   onSetStaffStatus,
 }) => {
   const adminAccount = getActiveAdminAccount(state);
   const assignedFac =
+    (overrideFacilityId ? getFacilityById(state, overrideFacilityId) : undefined) ||
     getFacilityById(state, adminAccount?.assignedFacilityId) ||
     getFacilityById(state, state.facilityConfig.facilityId) ||
     state.facilities[0];
@@ -36,8 +39,8 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
   const metrics = assignedFac ? getFacilityMetrics(state, assignedFac) : null;
   const facStaff = state.staffList.filter(
     (s) =>
-      (assignedFac && (s.facilityId === assignedFac.id || s.fac === assignedFac.name)) ||
-      s.fac === state.facilityConfig.name
+      assignedFac &&
+      (s.facilityId === assignedFac.id || s.fac === assignedFac.name)
   );
 
   if (currentScreen === 'admin_accounts' || currentScreen === 'stf') {

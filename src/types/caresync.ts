@@ -61,12 +61,23 @@ export type ScreenRoute =
   | 'more'
   | 'stf'
   | 'adm'
+  | 'onboarding'
+  | 'admin_profile'
+  | 'admin_role_preview'
   | 'admin_facilities'
   | 'admin_geo'
   | 'admin_accounts'
   | 'admin_surveillance'
   | 'admin_settings'
   | 'admin_facility_preview';
+
+export interface AdminViewContext {
+  role: AdminRole;
+  subScreen: ScreenRoute;
+  stateId?: string;
+  lgaId?: string;
+  facilityId?: string;
+}
 
 export interface StateRecord {
   id: string;
@@ -372,6 +383,7 @@ export interface CareSyncState {
   adminAccounts: AdminAccount[];
   activeAdminAccountId: string | null;
   viewingFacilityId: string | null;
+  adminViewContext?: AdminViewContext | null;
   position: StaffPosition;
   effectiveRole: EffectiveRole;
   activePermissions: AccessPermissions;

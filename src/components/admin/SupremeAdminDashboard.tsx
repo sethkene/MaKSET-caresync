@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
   Building2,
   Eye,
   MapPin,
@@ -8,6 +9,7 @@ import {
   Settings,
   ShieldCheck,
   UserCheck,
+  UserCog,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -15,6 +17,7 @@ import { ROLE_LABELS } from '../../data/initialData';
 import {
   AdminAccount,
   AdminRole,
+  AdminViewContext,
   CareSyncState,
   Facility,
   FacilityConfig,
@@ -43,8 +46,14 @@ import {
   TrendBarChart,
 } from './AdminSharedPrimitives';
 import { CaseInvestigationView } from './CaseInvestigationView';
+import { FacilityAdminDashboard } from './FacilityAdminDashboard';
 import { FacilityManagementView } from './FacilityManagementView';
 import { FacilityPreviewDashboard } from './FacilityPreviewDashboard';
+import { FmohAdminDashboard } from './FmohAdminDashboard';
+import { LgaAdminDashboard } from './LgaAdminDashboard';
+import { NcdcAdminDashboard } from './NcdcAdminDashboard';
+import { StateAdminDashboard } from './StateAdminDashboard';
+import { SupremeAdminProfileView } from './SupremeAdminProfileView';
 
 interface SupremeAdminDashboardProps {
   state: CareSyncState;
@@ -52,6 +61,11 @@ interface SupremeAdminDashboardProps {
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
   onOpenFacilityPreview: (facilityId: string) => void;
   onCloseFacilityPreview: () => void;
+  onOpenAdminViewContext: (context: AdminViewContext) => void;
+  onNavigateAdminViewContext: (subScreen: ScreenRoute) => void;
+  onCloseAdminViewContext: () => void;
+  onOpenFacilityInLgaPreview: (facilityId: string) => void;
+  onCloseFacilityInLgaPreview: () => void;
   onCreateFacility: (payload: Omit<Facility, 'id' | 'isSample'>) => void;
   onUpdateFacility: (facilityId: string, updates: Partial<Facility>) => void;
   onChangeFacilityStatus: (facilityId: string, status: FacilityStatus) => void;
@@ -59,6 +73,7 @@ interface SupremeAdminDashboardProps {
   onSetAdminStatus: (adminId: string, status: StaffStatus) => void;
   onSetStaffStatus: (staffId: string, status: StaffStatus) => void;
   onBindDeviceFacility: (config: Omit<FacilityConfig, 'configured'>) => void;
+  onClearDeviceFacility: () => void;
   onToggleNinGate: () => void;
   onToggleMute: () => void;
   onUpdateSurveillanceCase: (
@@ -80,6 +95,11 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
   onNavigate,
   onOpenFacilityPreview,
   onCloseFacilityPreview,
+  onOpenAdminViewContext,
+  onNavigateAdminViewContext,
+  onCloseAdminViewContext,
+  onOpenFacilityInLgaPreview,
+  onCloseFacilityInLgaPreview,
   onCreateFacility,
   onUpdateFacility,
   onChangeFacilityStatus,
@@ -87,6 +107,7 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
   onSetAdminStatus,
   onSetStaffStatus,
   onBindDeviceFacility,
+  onClearDeviceFacility,
   onToggleNinGate,
   onToggleMute,
   onUpdateSurveillanceCase,
@@ -127,6 +148,176 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
   );
 
   const national = useMemo(() => getNationalSummary(state, dateRange), [dateRange, state]);
+
+  if (currentScreen === 'admin_profile') {
+    return (
+      <SupremeAdminProfileView
+        state={state}
+        onOpenSupremeOverview={() => onNavigate('home', true)}
+        onOpenAdminDashboard={onOpenAdminViewContext}
+      />
+    );
+  }
+
+  if (currentScreen === 'admin_role_preview' && state.adminViewContext) {
+    const ctx = state.adminViewContext;
+    const targetState = getStateById(state, ctx.stateId);
+    const targetLga = getLgaById(state, ctx.lgaId);
+    const targetFac = getFacilityById(state, ctx.facilityId);
+
+    const viewScopeLabel =
+      ctx.role === 'ncdc_admin'
+        ? 'NCDC Surveillance Administration (National)'
+        : ctx.role === 'fmoh_admin'
+          ? 'Federal Ministry of Health (National)'
+          : ctx.role === 'state_admin'
+            ? `State Administration · ${targetState?.name || 'Selected State'}`
+            : ctx.role === 'lga_admin'
+              ? `LGA Administration · ${targetLga?.name || 'Selected'} LGA`
+              : ctx.role === 'facility_admin'
+                ? `Facility Administration · ${targetFac?.name || 'Selected Facility'}`
+                : 'Supreme Admin Governance';
+
+    const subTabs: Array<{ route: ScreenRoute; label: string }> =
+      ctx.role === 'ncdc_admin'
+        ? [
+            { route: 'home', label: 'Surveillance' },
+            { route: 'admin_geo', label: 'Geography' },
+            { route: 'admin_surveillance', label: 'Investigations' },
+          ]
+        : ctx.role === 'fmoh_admin'
+          ? [
+              { route: 'home', label: 'National Overview' },
+              { route: 'admin_geo', label: 'State Breakdown' },
+              { route: 'admin_facilities', label: 'Comparisons' },
+            ]
+          : ctx.role === 'state_admin'
+            ? [
+                { route: 'home', label: 'State Overview' },
+                { route: 'admin_geo', label: 'LGAs' },
+                { route: 'admin_surveillance', label: 'Surveillance' },
+              ]
+            : ctx.role === 'lga_admin'
+              ? [
+                  { route: 'home', label: 'LGA Overview' },
+                  { route: 'admin_facilities', label: 'Facilities' },
+                  { route: 'admin_surveillance', label: 'Surveillance' },
+                ]
+              : ctx.role === 'facility_admin'
+                ? [
+                    { route: 'home', label: 'Facility Overview' },
+                    { route: 'admin_accounts', label: 'Facility Staff' },
+                  ]
+                : [];
+
+    return (
+      <div className="space-y-5">
+        <div className="rounded-2xl border border-[#0B5D34] dark:border-[#39C27A] bg-[#E6F3EC] dark:bg-[#152A1F] p-4 space-y-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                <UserCog className="h-4 w-4 shrink-0" />
+                <span>
+                  Signed-in identity: Supreme Admin ({state.staffName} · {state.staffId})
+                </span>
+              </div>
+              <div className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                Current view: {viewScopeLabel}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onCloseAdminViewContext}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Supreme Admin Profile
+            </button>
+          </div>
+
+          {subTabs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-[#C6DED0] dark:border-[#254434] pt-3">
+              <span className="text-[11px] font-semibold text-[#4C6155] dark:text-[#98AEA1] mr-1">
+                Dashboard sections:
+              </span>
+              {subTabs.map((tab) => {
+                const active =
+                  ctx.subScreen === tab.route ||
+                  (ctx.subScreen === 'admin_facility_preview' && tab.route === 'admin_facilities');
+                return (
+                  <button
+                    key={tab.route}
+                    type="button"
+                    onClick={() => onNavigateAdminViewContext(tab.route)}
+                    className={`min-h-[34px] rounded-xl border px-3 text-xs font-semibold transition ${
+                      active
+                        ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                        : 'border-[#C6DED0] dark:border-[#26382E] bg-white dark:bg-[#15221B] text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {ctx.role === 'ncdc_admin' && (
+          <NcdcAdminDashboard
+            state={state}
+            currentScreen={ctx.subScreen}
+            onNavigate={(r) => onNavigateAdminViewContext(r)}
+            onUpdateSurveillanceCase={onUpdateSurveillanceCase}
+          />
+        )}
+
+        {ctx.role === 'fmoh_admin' && (
+          <FmohAdminDashboard
+            state={state}
+            currentScreen={ctx.subScreen}
+            onNavigate={(r) => onNavigateAdminViewContext(r)}
+          />
+        )}
+
+        {ctx.role === 'state_admin' && (
+          <StateAdminDashboard
+            key={ctx.stateId || 'state-default'}
+            state={state}
+            currentScreen={ctx.subScreen}
+            overrideStateId={ctx.stateId}
+            onNavigate={(r) => onNavigateAdminViewContext(r)}
+            onUpdateSurveillanceCase={onUpdateSurveillanceCase}
+          />
+        )}
+
+        {ctx.role === 'lga_admin' && (
+          <LgaAdminDashboard
+            key={ctx.lgaId || 'lga-default'}
+            state={state}
+            currentScreen={ctx.subScreen}
+            overrideLgaId={ctx.lgaId}
+            onNavigate={(r) => onNavigateAdminViewContext(r)}
+            onOpenFacilityPreview={onOpenFacilityInLgaPreview}
+            onCloseFacilityPreview={onCloseFacilityInLgaPreview}
+            onUpdateSurveillanceCase={onUpdateSurveillanceCase}
+          />
+        )}
+
+        {ctx.role === 'facility_admin' && (
+          <FacilityAdminDashboard
+            key={ctx.facilityId || 'fac-default'}
+            state={state}
+            currentScreen={ctx.subScreen}
+            overrideFacilityId={ctx.facilityId}
+            onNavigate={(r) => onNavigateAdminViewContext(r)}
+            onSetStaffStatus={onSetStaffStatus}
+          />
+        )}
+      </div>
+    );
+  }
 
   const activePreviewFacility = getFacilityById(state, state.viewingFacilityId);
   if (currentScreen === 'admin_facility_preview' && activePreviewFacility) {
@@ -841,14 +1032,25 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onResetDemoData}
-          className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-4 text-xs font-semibold hover:border-[#0B5D34]"
-        >
-          <RotateCcw className="h-4 w-4" />
-          Reset All Local Demonstration Data
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={onClearDeviceFacility}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-4 text-xs font-semibold hover:border-[#0B5D34]"
+          >
+            <Building2 className="h-4 w-4" />
+            Clear Device Facility Assignment
+          </button>
+
+          <button
+            type="button"
+            onClick={onResetDemoData}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-4 text-xs font-semibold hover:border-[#0B5D34]"
+          >
+            <RotateCcw className="h-4 w-4" />
+            Reset All Local Demonstration Data
+          </button>
+        </div>
       </div>
     );
   }

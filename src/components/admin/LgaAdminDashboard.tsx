@@ -31,6 +31,7 @@ import { FacilityPreviewDashboard } from './FacilityPreviewDashboard';
 interface LgaAdminDashboardProps {
   state: CareSyncState;
   currentScreen: ScreenRoute;
+  overrideLgaId?: string;
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
   onOpenFacilityPreview: (facilityId: string) => void;
   onCloseFacilityPreview: () => void;
@@ -48,6 +49,7 @@ interface LgaAdminDashboardProps {
 export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
   state,
   currentScreen,
+  overrideLgaId,
   onNavigate,
   onOpenFacilityPreview,
   onCloseFacilityPreview,
@@ -60,7 +62,7 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
   const [selectedCase, setSelectedCase] = useState<SurveillanceNotification | null>(null);
 
   const adminAccount = getActiveAdminAccount(state);
-  const assignedLgaId = adminAccount?.assignedLgaId || 'lga-bau-katagum';
+  const assignedLgaId = overrideLgaId || adminAccount?.assignedLgaId || 'lga-bau-katagum';
   const lga = getLgaById(state, assignedLgaId);
   const parentState = getStateById(state, lga?.stateId || adminAccount?.assignedStateId);
 

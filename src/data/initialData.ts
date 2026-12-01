@@ -23,6 +23,20 @@ import {
   NIGERIA_STATES,
 } from './nigeriaGeoData';
 
+export const UNCONFIGURED_FACILITY_CONFIG: FacilityConfig = {
+  configured: false,
+  facilityId: undefined,
+  code: undefined,
+  name: '',
+  type: 'PHC',
+  lgaId: undefined,
+  lga: '',
+  stateId: undefined,
+  stateName: '',
+  ward: '',
+  address: '',
+};
+
 export const DEFAULT_FACILITY_CONFIG: FacilityConfig = {
   configured: true,
   facilityId: 'fac-bau-kat-001',
@@ -660,7 +674,7 @@ export function createInitialState(): CareSyncState {
     lastSyncedLabel: 'Today, 8:40 AM',
     muteSound: false,
     ninGateEnabled: false,
-    facilityConfig: { ...DEFAULT_FACILITY_CONFIG },
+    facilityConfig: { ...UNCONFIGURED_FACILITY_CONFIG },
     states: [...NIGERIA_STATES],
     lgas: [...NIGERIA_LGAS],
     facilities: [...INITIAL_FACILITIES],
@@ -669,6 +683,7 @@ export function createInitialState(): CareSyncState {
     adminAccounts: [...INITIAL_ADMIN_ACCOUNTS],
     activeAdminAccountId: null,
     viewingFacilityId: null,
+    adminViewContext: null,
     position: 'nurse',
     effectiveRole: 'nurse',
     activePermissions: defaultPermissionsForRole('nurse'),
