@@ -28,7 +28,6 @@ import {
 } from './components/ReportsDashboardsView';
 import { SplashScreen } from './components/SplashScreen';
 import {
-  CreatorAdminView,
   StaffManagementView,
   SyncMoreView,
 } from './components/StaffAdminView';
@@ -37,26 +36,40 @@ import {
   TaskDetailView,
   TasksView,
 } from './components/TasksAndNotificationsView';
+import { FacilityAdminDashboard } from './components/admin/FacilityAdminDashboard';
+import { FmohAdminDashboard } from './components/admin/FmohAdminDashboard';
+import { LgaAdminDashboard } from './components/admin/LgaAdminDashboard';
+import { NcdcAdminDashboard } from './components/admin/NcdcAdminDashboard';
+import { StateAdminDashboard } from './components/admin/StateAdminDashboard';
+import { SupremeAdminDashboard } from './components/admin/SupremeAdminDashboard';
 import {
   buildSummaryLines,
   createInitialState,
   DEFAULT_FACILITY_CONFIG,
   defaultPermissionsForRole,
   ENCOUNTER_FLAGS,
+  isAdminRole,
+  ROLE_LABELS,
 } from './data/initialData';
 import {
   AccessPermissions,
+  AdminAccount,
   CareSyncState,
   EffectiveRole,
   Encounter,
   EncounterType,
+  Facility,
   FacilityConfig,
+  FacilityStatus,
+  InvestigationStatus,
   MedicationOrder,
   NotificationItem,
   ProfileTab,
   Referral,
   ScreenRoute,
   StaffStatus,
+  SurveillanceCaseClassification,
+  SurveillanceNotification,
 } from './types/caresync';
 import { playAlertChime } from './utils/audio';
 import {
@@ -95,6 +108,87 @@ function nowTimeLabel(): string {
   })}`;
 }
 
+function hydrateState(parsed: Partial<CareSyncState>, liveOffline: boolean): CareSyncState {
+  const base = createInitialState();
+  const states = parsed.states && parsed.states.length > 0 ? parsed.states : base.states;
+  const lgas = parsed.lgas && parsed.lgas.length > 0 ? parsed.lgas : base.lgas;
+
+  const facilities: Facility[] =
+    parsed.facilities && parsed.facilities.length > 0
+      ? parsed.facilities.map((f, idx) => {
+          const matchedBase = base.facilities.find((bf) => bf.name === f.name || bf.id === f.id);
+          const matchedState = states.find(
+            (s) => s.id === f.stateId || s.name === f.stateName
+          ) || states[0];
+          const matchedLga =
+            lgas.find((l) => l.id === f.lgaId || l.name === f.lga) ||
+            lgas.find((l) => l.stateId === matchedState.id) ||
+            lgas[0];
+
+          return {
+            id: f.id || matchedBase?.id || `fac-migrated-${idx + 1}`,
+            code: f.code || matchedBase?.code || `MAK-MIG-${String(idx + 1).padStart(3, '0')}`,
+            name: f.name,
+            type: f.type || 'PHC',
+            customTypeLabel: f.customTypeLabel,
+            stateId: f.stateId || matchedBase?.stateId || matchedState.id,
+            stateName: f.stateName || matchedBase?.stateName || matchedState.name,
+            lgaId: f.lgaId || matchedBase?.lgaId || matchedLga.id,
+            lga: f.lga || matchedBase?.lga || matchedLga.name,
+            ward: f.ward || matchedBase?.ward || 'Central Ward',
+            address: f.address || matchedBase?.address || `${f.lga}, ${f.stateName || matchedState.name}`,
+            status: f.status || 'Active',
+            isSample: f.isSample ?? matchedBase?.isSample,
+          };
+        })
+      : base.facilities;
+
+  const parsedCfg = parsed.facilityConfig;
+  const facilityConfig: FacilityConfig =
+    parsedCfg && parsedCfg.name !== 'Primary Health Centre (Unconfigured)'
+      ? {
+          ...base.facilityConfig,
+          ...parsedCfg,
+          configured: true,
+        }
+      : base.facilityConfig;
+
+  return {
+    ...base,
+    ...parsed,
+    offline: liveOffline,
+    states,
+    lgas,
+    facilities,
+    facilityConfig,
+    facilityMetrics:
+      parsed.facilityMetrics && Object.keys(parsed.facilityMetrics).length > 0
+        ? { ...base.facilityMetrics, ...parsed.facilityMetrics }
+        : base.facilityMetrics,
+    surveillanceNotifications:
+      parsed.surveillanceNotifications && parsed.surveillanceNotifications.length > 0
+        ? parsed.surveillanceNotifications
+        : base.surveillanceNotifications,
+    adminAccounts:
+      parsed.adminAccounts && parsed.adminAccounts.length > 0
+        ? parsed.adminAccounts
+        : base.adminAccounts,
+    activeAdminAccountId: parsed.activeAdminAccountId ?? null,
+    viewingFacilityId: parsed.viewingFacilityId ?? null,
+    activePermissions: parsed.activePermissions || base.activePermissions,
+    activeFacility:
+      parsed.activeFacility === 'Primary Health Centre (Unconfigured)'
+        ? base.facilityConfig.name
+        : parsed.activeFacility || facilityConfig.name,
+    staffList: (parsed.staffList && parsed.staffList.length > 0 ? parsed.staffList : base.staffList).map(
+      (s) =>
+        s.fac === 'Primary Health Centre (Unconfigured)'
+          ? { ...s, fac: base.facilityConfig.name, facilityId: base.facilityConfig.facilityId }
+          : s
+    ),
+  };
+}
+
 function loadSavedState(): CareSyncState {
   const base = createInitialState();
   const liveOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
@@ -102,14 +196,7 @@ function loadSavedState(): CareSyncState {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved) as Partial<CareSyncState>;
-      return {
-        ...base,
-        ...parsed,
-        offline: liveOffline,
-        facilityConfig: parsed.facilityConfig || base.facilityConfig,
-        facilities: parsed.facilities || base.facilities,
-        activePermissions: parsed.activePermissions || base.activePermissions,
-      };
+      return hydrateState(parsed, liveOffline);
     }
   } catch {
     // Ignore storage read failures
@@ -158,15 +245,7 @@ export default function App() {
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as Partial<CareSyncState>;
-          const base = createInitialState();
-          setState((prev) => ({
-            ...base,
-            ...parsed,
-            offline: prev.offline,
-            facilityConfig: parsed.facilityConfig || base.facilityConfig,
-            facilities: parsed.facilities || base.facilities,
-            activePermissions: parsed.activePermissions || base.activePermissions,
-          }));
+          setState((prev) => hydrateState(parsed, prev.offline));
         } catch {
           // Ignore malformed native storage
         }
@@ -351,13 +430,45 @@ export default function App() {
     (route: ScreenRoute, reset = false, overridePatientId?: string) => {
       const perms = state.activePermissions;
 
-      if (route !== 'login' && route !== 'splash' && route !== 'home' && route !== 'more') {
-        if (state.position === 'creator') {
-          if (route !== 'adm') {
-            showToast('Admin view is scoped to facility setup & staff governance');
+      if (route !== 'login' && route !== 'splash' && route !== 'home') {
+        if (isAdminRole(state.position)) {
+          const allowedByAdminRole: Record<string, ScreenRoute[]> = {
+            supreme_admin: [
+              'admin_facilities',
+              'admin_geo',
+              'admin_accounts',
+              'admin_surveillance',
+              'admin_settings',
+              'admin_facility_preview',
+              'adm',
+            ],
+            lga_admin: ['admin_facilities', 'admin_surveillance', 'admin_facility_preview'],
+            state_admin: ['admin_geo', 'admin_surveillance'],
+            fmoh_admin: ['admin_geo', 'admin_facilities'],
+            ncdc_admin: ['admin_geo', 'admin_surveillance'],
+            facility_admin: ['admin_accounts', 'stf'],
+            creator: ['admin_accounts', 'stf'],
+          };
+          const allowed = allowedByAdminRole[state.position] || [];
+          if (!allowed.includes(route)) {
+            showToast('This module is not part of your current administrative scope.');
             return;
           }
         } else {
+          if (
+            [
+              'adm',
+              'admin_facilities',
+              'admin_geo',
+              'admin_accounts',
+              'admin_surveillance',
+              'admin_settings',
+              'admin_facility_preview',
+            ].includes(route)
+          ) {
+            showToast('Restricted to Administrative Roles.');
+            return;
+          }
           if (
             ['search', 'register', 'verify', 'profile', 'hist', 'shr'].includes(route) &&
             !perms.patients
@@ -390,15 +501,12 @@ export default function App() {
             showToast('Staff management is restricted to the Officer in Charge.');
             return;
           }
-          if (route === 'adm') {
-            showToast('Restricted to Facility / System Admin.');
-            return;
-          }
         }
       }
 
       const targetPid = overridePatientId || selectedPatientId;
       if (
+        !isAdminRole(state.position) &&
         state.ninGateEnabled &&
         GATED_ROUTES.includes(route) &&
         perms.clinicalEncounters &&
@@ -440,61 +548,6 @@ export default function App() {
     performSync();
   }, [performSync, showToast, state.offline]);
 
-  const handleConfigureFacility = useCallback(
-    (payload: {
-      adminUsername: string;
-      adminPassword: string;
-      name: string;
-      type: 'PHC' | 'Hospital';
-      lga: string;
-      stateName: string;
-      ward: string;
-    }): boolean => {
-      const cleanName = payload.name.trim();
-      if (!cleanName) {
-        showToast('Enter a valid facility name');
-        return false;
-      }
-
-      const actor = payload.adminUsername.trim() || 'Admin';
-
-      const nextConfig: FacilityConfig = {
-        configured: true,
-        name: cleanName,
-        type: payload.type,
-        lga: payload.lga.trim() || 'Katagum',
-        stateName: payload.stateName.trim() || 'Bauchi State',
-        ward: payload.ward.trim() || 'Central Ward',
-      };
-
-      setState((prev) => {
-        const oldName = prev.facilityConfig.name;
-        const shouldMigrate = (fac: string) =>
-          fac === oldName || fac === DEFAULT_FACILITY_CONFIG.name;
-
-        return {
-          ...prev,
-          facilityConfig: nextConfig,
-          activeFacility: shouldMigrate(prev.activeFacility) ? cleanName : prev.activeFacility,
-          staffList: prev.staffList.map((s) =>
-            shouldMigrate(s.fac) ? { ...s, fac: cleanName } : s
-          ),
-          referrals: prev.referrals.map((r) =>
-            shouldMigrate(r.from) ? { ...r, from: cleanName } : r
-          ),
-          auditLog: [
-            `${actor} configured facility as ${cleanName} (${nextConfig.type}, ${nextConfig.lga})`,
-            ...prev.auditLog,
-          ],
-        };
-      });
-
-      showToast(`Facility setup saved: ${cleanName}`);
-      return true;
-    },
-    [showToast]
-  );
-
   const handleAdminSaveFacilityConfig = useCallback(
     (config: Omit<FacilityConfig, 'configured'>) => {
       const cleanName = config.name.trim();
@@ -504,11 +557,16 @@ export default function App() {
       }
       const nextConfig: FacilityConfig = {
         configured: true,
+        facilityId: config.facilityId,
+        code: config.code,
         name: cleanName,
         type: config.type,
+        lgaId: config.lgaId,
         lga: config.lga,
+        stateId: config.stateId,
         stateName: config.stateName,
         ward: config.ward,
+        address: config.address,
       };
       setState((prev) => {
         const oldName = prev.facilityConfig.name;
@@ -519,18 +577,234 @@ export default function App() {
           facilityConfig: nextConfig,
           activeFacility: shouldMigrate(prev.activeFacility) ? cleanName : prev.activeFacility,
           staffList: prev.staffList.map((s) =>
-            shouldMigrate(s.fac) ? { ...s, fac: cleanName } : s
+            shouldMigrate(s.fac) ? { ...s, fac: cleanName, facilityId: config.facilityId || s.facilityId } : s
           ),
           referrals: prev.referrals.map((r) =>
             shouldMigrate(r.from) ? { ...r, from: cleanName } : r
           ),
-          auditLog: [`Admin updated facility configuration to ${cleanName}`, ...prev.auditLog],
+          auditLog: [`Supreme Admin bound device facility to ${cleanName}`, ...prev.auditLog],
         };
       });
-      showToast(`Active facility set to ${cleanName}`);
+      showToast(`Device facility bound to ${cleanName}`);
     },
     [showToast]
   );
+
+  const handleCreateFacility = useCallback(
+    (payload: Omit<Facility, 'id' | 'isSample'>) => {
+      const newId = `fac-${Date.now()}`;
+      const newFac: Facility = {
+        ...payload,
+        id: newId,
+        isSample: false,
+      };
+      setState((prev) => ({
+        ...prev,
+        facilities: [newFac, ...prev.facilities],
+        facilityMetrics: {
+          ...prev.facilityMetrics,
+          [newId]: {
+            facilityId: newId,
+            isSampleData: false,
+            periodLabel: 'Newly registered facility',
+            patientsRegistered: 0,
+            clinicalEncounters: 0,
+            opdVisits: 0,
+            ancVisits: 0,
+            immunizations: 0,
+            maternalHealthVisits: 0,
+            childHealthVisits: 0,
+            deliveries: 0,
+            referralsOut: 0,
+            referralsIn: 0,
+            labTests: 0,
+            pharmacyDispensed: 0,
+            reportingPerformancePct: newFac.status === 'Active' ? 100 : 0,
+            monthlyTrend: [
+              { label: 'Jul', opd: 0, anc: 0, imm: 0 },
+              { label: 'Aug', opd: 0, anc: 0, imm: 0 },
+              { label: 'Sep', opd: 0, anc: 0, imm: 0 },
+              { label: 'Oct', opd: 0, anc: 0, imm: 0 },
+            ],
+          },
+        },
+        auditLog: [
+          `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName})`,
+          ...prev.auditLog,
+        ],
+      }));
+      showToast(`Facility registered: ${newFac.name}`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateFacility = useCallback(
+    (facilityId: string, updates: Partial<Facility>) => {
+      setState((prev) => {
+        const existing = prev.facilities.find((f) => f.id === facilityId);
+        if (!existing) return prev;
+        const nextName = updates.name?.trim() || existing.name;
+        const isDeviceBound =
+          prev.facilityConfig.facilityId === facilityId ||
+          prev.facilityConfig.name === existing.name;
+
+        return {
+          ...prev,
+          facilities: prev.facilities.map((f) =>
+            f.id === facilityId ? { ...f, ...updates, name: nextName } : f
+          ),
+          facilityConfig: isDeviceBound
+            ? {
+                ...prev.facilityConfig,
+                name: nextName,
+                type: updates.type || prev.facilityConfig.type,
+                lga: updates.lga || prev.facilityConfig.lga,
+                lgaId: updates.lgaId || prev.facilityConfig.lgaId,
+                stateName: updates.stateName || prev.facilityConfig.stateName,
+                stateId: updates.stateId || prev.facilityConfig.stateId,
+                ward: updates.ward || prev.facilityConfig.ward,
+                code: updates.code || prev.facilityConfig.code,
+                address: updates.address || prev.facilityConfig.address,
+              }
+            : prev.facilityConfig,
+          staffList: prev.staffList.map((s) =>
+            s.facilityId === facilityId || s.fac === existing.name
+              ? { ...s, fac: nextName, facilityId }
+              : s
+          ),
+          auditLog: [`${prev.staffName} updated facility ${nextName}`, ...prev.auditLog],
+        };
+      });
+      showToast('Facility details updated');
+    },
+    [showToast]
+  );
+
+  const handleChangeFacilityStatus = useCallback(
+    (facilityId: string, status: FacilityStatus) => {
+      setState((prev) => {
+        const target = prev.facilities.find((f) => f.id === facilityId);
+        return {
+          ...prev,
+          facilities: prev.facilities.map((f) =>
+            f.id === facilityId ? { ...f, status } : f
+          ),
+          auditLog: [
+            `${prev.staffName} set ${target?.name || facilityId} status to ${status}`,
+            ...prev.auditLog,
+          ],
+        };
+      });
+      showToast(`Facility status updated to ${status}`);
+    },
+    [showToast]
+  );
+
+  const handleCreateAdminAccount = useCallback(
+    (payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>) => {
+      const prefixMap: Record<AdminAccount['role'], string> = {
+        supreme_admin: 'SUP',
+        lga_admin: 'LGA',
+        state_admin: 'STA',
+        fmoh_admin: 'FMO',
+        ncdc_admin: 'NCD',
+        facility_admin: 'FAD',
+      };
+      const newId = `${prefixMap[payload.role]}-${String(state.adminAccounts.length + 1).padStart(
+        4,
+        '0'
+      )}`;
+      const account: AdminAccount = {
+        ...payload,
+        id: newId,
+        status: 'Active',
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+      setState((prev) => ({
+        ...prev,
+        adminAccounts: [...prev.adminAccounts, account],
+        auditLog: [
+          `${prev.staffName} created ${ROLE_LABELS[payload.role]} account (${account.username})`,
+          ...prev.auditLog,
+        ],
+      }));
+      showToast(`Admin account created: @${account.username}`);
+    },
+    [showToast, state.adminAccounts.length]
+  );
+
+  const handleSetAdminStatus = useCallback(
+    (adminId: string, status: StaffStatus) => {
+      setState((prev) => ({
+        ...prev,
+        adminAccounts: prev.adminAccounts.map((a) =>
+          a.id === adminId ? { ...a, status } : a
+        ),
+        auditLog: [`${prev.staffName} updated admin ${adminId} status to ${status}`, ...prev.auditLog],
+      }));
+      showToast(`Administrative account status: ${status}`);
+    },
+    [showToast]
+  );
+
+  const handleUpdateSurveillanceCase = useCallback(
+    (
+      id: string,
+      updates: {
+        caseClassification?: SurveillanceCaseClassification;
+        investigationStatus?: InvestigationStatus;
+        confirmationStatus?: SurveillanceNotification['confirmationStatus'];
+        note?: string;
+      }
+    ) => {
+      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      setState((prev) => ({
+        ...prev,
+        surveillanceNotifications: prev.surveillanceNotifications.map((n) => {
+          if (n.id !== id) return n;
+          const nextClass = updates.caseClassification || n.caseClassification;
+          const nextInv = updates.investigationStatus || n.investigationStatus;
+          const nextConf = updates.confirmationStatus || n.confirmationStatus;
+          const actionSummary = `Updated: ${nextClass} · ${nextInv} · ${nextConf}${
+            updates.note ? ` — ${updates.note}` : ''
+          }`;
+          return {
+            ...n,
+            caseClassification: nextClass,
+            investigationStatus: nextInv,
+            confirmationStatus: nextConf,
+            isNewAlert: nextInv === 'Closed' ? false : n.isNewAlert,
+            history: [
+              ...n.history,
+              {
+                time: stamp,
+                actor: `${prev.staffName} (${ROLE_LABELS[prev.position]})`,
+                action: actionSummary,
+              },
+            ],
+          };
+        }),
+      }));
+      showToast(`Case ${id} investigation updated`);
+    },
+    [showToast]
+  );
+
+  const handleOpenFacilityPreview = useCallback((facilityId: string) => {
+    setState((prev) => ({ ...prev, viewingFacilityId: facilityId }));
+    setStack((prev) =>
+      prev[prev.length - 1] === 'admin_facility_preview'
+        ? prev
+        : [...prev, 'admin_facility_preview']
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleCloseFacilityPreview = useCallback(() => {
+    setState((prev) => ({ ...prev, viewingFacilityId: null }));
+    setStack(['home']);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const handleSignIn = useCallback(
     (username: string, password: string) => {
@@ -543,7 +817,40 @@ export default function App() {
 
       const q = u.toLowerCase();
 
-      // Check enrolled staff first so OC-determined permissions and Active/Suspended status apply
+      // 1. Check Administrative Accounts (supreme_admin, lga_admin, state_admin, fmoh_admin, ncdc_admin, facility_admin)
+      const matchedAdmin = state.adminAccounts.find(
+        (a) =>
+          a.username.toLowerCase() === q ||
+          a.id.toLowerCase() === q ||
+          a.email.toLowerCase() === q
+      );
+
+      if (matchedAdmin) {
+        if (matchedAdmin.status !== 'Active') {
+          showToast(`Administrative account is ${matchedAdmin.status}. Contact Supreme Admin.`);
+          return;
+        }
+        const assignedFac = state.facilities.find(
+          (f) => f.id === matchedAdmin.assignedFacilityId
+        );
+        setState((prev) => ({
+          ...prev,
+          position: matchedAdmin.role,
+          effectiveRole: 'admin',
+          activePermissions: defaultPermissionsForRole(matchedAdmin.role),
+          staffName: matchedAdmin.name,
+          staffId: matchedAdmin.id,
+          activeAdminAccountId: matchedAdmin.id,
+          viewingFacilityId: null,
+          activeFacility: assignedFac?.name || prev.facilityConfig.name,
+          verifiedPatients: {},
+          emergencyOverrides: {},
+        }));
+        setStack(['home']);
+        return;
+      }
+
+      // 2. Check enrolled clinical staff so OC-determined permissions and Active/Suspended status apply
       const matched = state.staffList.find(
         (s) =>
           s.username.toLowerCase() === q ||
@@ -582,6 +889,8 @@ export default function App() {
           activePermissions: matched.permissions,
           staffName: matched.name,
           staffId: matched.id,
+          activeAdminAccountId: null,
+          viewingFacilityId: null,
           activeFacility: matched.fac,
           verifiedPatients: {},
           emergencyOverrides: {},
@@ -590,15 +899,18 @@ export default function App() {
         return;
       }
 
-      // Admin login check (any password accepted until backend is connected)
-      if (q === 'admin' || q === 'adm-0001' || q === 'dev-0001' || q.includes('admin') || q.includes('creator')) {
+      // 3. Demonstration fallback for generic admin keyword -> Supreme Admin
+      if (q === 'admin' || q === 'adm-0001' || q === 'dev-0001' || q.includes('supreme')) {
+        const sup = state.adminAccounts.find((a) => a.role === 'supreme_admin');
         setState((prev) => ({
           ...prev,
-          position: 'creator',
+          position: 'supreme_admin',
           effectiveRole: 'admin',
-          activePermissions: defaultPermissionsForRole('creator'),
-          staffName: u,
-          staffId: 'ADM-0001',
+          activePermissions: defaultPermissionsForRole('supreme_admin'),
+          staffName: sup?.name || u,
+          staffId: sup?.id || 'SUP-0001',
+          activeAdminAccountId: sup?.id || null,
+          viewingFacilityId: null,
           activeFacility: prev.facilityConfig.name,
           verifiedPatients: {},
           emergencyOverrides: {},
@@ -607,7 +919,7 @@ export default function App() {
         return;
       }
 
-      // Allow any custom username/ID and password until backend auth is connected
+      // 4. Demonstration fallback for arbitrary clinical staff username until MTN Cloud auth is connected
       const customRole =
         q.includes('lab')
           ? 'lab'
@@ -635,17 +947,20 @@ export default function App() {
         activePermissions: defaultPermissionsForRole(customRole),
         staffName: u,
         staffId: u.toUpperCase().slice(0, 12),
+        activeAdminAccountId: null,
+        viewingFacilityId: null,
         activeFacility: prev.facilityConfig.name,
         verifiedPatients: {},
         emergencyOverrides: {},
       }));
       setStack(['home']);
     },
-    [showToast, state.staffList]
+    [showToast, state.adminAccounts, state.facilities, state.staffList]
   );
 
   const handleLogout = useCallback(() => {
     setDraftEncounter(null);
+    setState((prev) => ({ ...prev, viewingFacilityId: null }));
     setStack(['login']);
   }, []);
 
@@ -1019,7 +1334,7 @@ export default function App() {
 
   const handleUpdatePatientNin = useCallback(
     (patientId: string, rawNin: string): boolean => {
-      if (!state.activePermissions.patients || state.position === 'creator') {
+      if (!state.activePermissions.patients || isAdminRole(state.position)) {
         showToast('You are not authorized to add or update a patient NIN.');
         return false;
       }
@@ -1093,9 +1408,13 @@ export default function App() {
         <LoginScreen
           darkMode={darkMode}
           facilityConfig={state.facilityConfig}
+          facilities={state.facilities}
+          states={state.states}
+          lgas={state.lgas}
+          staffList={state.staffList}
+          adminAccounts={state.adminAccounts}
           onToggleDark={() => setDarkMode((d) => !d)}
           onSignIn={handleSignIn}
-          onConfigureFacility={handleConfigureFacility}
           onToast={showToast}
         />
         {toastMessage && (
@@ -1107,12 +1426,15 @@ export default function App() {
     );
   }
 
+  const isAdmin = isAdminRole(state.position);
+  const viewingFacility = state.facilities.find((f) => f.id === state.viewingFacilityId);
+
   const headerMeta: Record<ScreenRoute, { title: string; subtitle?: string }> = {
     splash: { title: 'MaKSET' },
     login: { title: 'Sign In' },
     home: {
-      title: 'MaKSET',
-      subtitle: state.activeFacility,
+      title: isAdmin ? ROLE_LABELS[state.position] || 'Administration' : 'MaKSET',
+      subtitle: isAdmin ? state.staffName : state.activeFacility,
     },
     search: { title: 'Find or Register Patient', subtitle: 'Local device index' },
     register: { title: 'Register Patient', subtitle: 'Capture identity once' },
@@ -1164,7 +1486,40 @@ export default function App() {
     },
     more: { title: 'Sync & Settings', subtitle: state.activeFacility },
     stf: { title: 'Staff & Access Control', subtitle: state.activeFacility },
-    adm: { title: 'Facility Setup & Governance', subtitle: 'Admin configuration' },
+    adm: { title: 'Administration', subtitle: ROLE_LABELS[state.position] },
+    admin_facilities: {
+      title:
+        state.position === 'fmoh_admin'
+          ? 'Comparisons & Performance'
+          : 'Facilities',
+      subtitle: ROLE_LABELS[state.position],
+    },
+    admin_geo: {
+      title:
+        state.position === 'state_admin'
+          ? 'Local Government Areas'
+          : state.position === 'ncdc_admin'
+            ? 'Geographical Surveillance'
+            : 'States & LGAs',
+      subtitle: ROLE_LABELS[state.position],
+    },
+    admin_accounts: {
+      title:
+        state.position === 'facility_admin' || state.position === 'creator'
+          ? 'Facility Staff'
+          : 'Administrative Accounts',
+      subtitle: ROLE_LABELS[state.position],
+    },
+    admin_surveillance: {
+      title:
+        state.position === 'ncdc_admin' ? 'Case Investigation' : 'Surveillance',
+      subtitle: ROLE_LABELS[state.position],
+    },
+    admin_settings: { title: 'System Settings', subtitle: 'Supreme Admin' },
+    admin_facility_preview: {
+      title: viewingFacility?.name || 'Facility Preview',
+      subtitle: `Viewing context · ${ROLE_LABELS[state.position]}`,
+    },
   };
 
   const { title, subtitle } = headerMeta[currentScreen];
@@ -1173,6 +1528,31 @@ export default function App() {
   const isRegisteredReferralDest = activeReferral
     ? state.facilities.some((f) => f.name === activeReferral.to)
     : false;
+
+  const isAdminRoute =
+    isAdmin &&
+    [
+      'home',
+      'adm',
+      'admin_facilities',
+      'admin_geo',
+      'admin_accounts',
+      'admin_surveillance',
+      'admin_settings',
+      'admin_facility_preview',
+      'stf',
+    ].includes(currentScreen);
+
+  const resetDemoDataHandler = () => {
+    window.localStorage.removeItem(STORAGE_KEY);
+    removeNativeStorage(STORAGE_KEY);
+    const fresh = createInitialState();
+    setState(fresh);
+    setSelectedPatientId(fresh.patients[0].id);
+    setDraftEncounter(null);
+    setStack(['home']);
+    showToast('Local data restored to initial state');
+  };
 
   return (
     <AppShell
@@ -1212,7 +1592,104 @@ export default function App() {
       onLogout={handleLogout}
       onToast={showToast}
     >
-      {currentScreen === 'home' && (
+      {isAdminRoute && state.position === 'supreme_admin' && (
+        <SupremeAdminDashboard
+          state={state}
+          currentScreen={currentScreen}
+          onNavigate={(r, reset) => navigate(r, reset)}
+          onOpenFacilityPreview={handleOpenFacilityPreview}
+          onCloseFacilityPreview={handleCloseFacilityPreview}
+          onCreateFacility={handleCreateFacility}
+          onUpdateFacility={handleUpdateFacility}
+          onChangeFacilityStatus={handleChangeFacilityStatus}
+          onCreateAdminAccount={handleCreateAdminAccount}
+          onSetAdminStatus={handleSetAdminStatus}
+          onSetStaffStatus={(staffId, status) => {
+            setState((prev) => ({
+              ...prev,
+              staffList: prev.staffList.map((s) =>
+                s.id === staffId ? { ...s, status } : s
+              ),
+            }));
+            const target = state.staffList.find((s) => s.id === staffId);
+            showToast(`${target?.name || 'Account'}: ${status}`);
+          }}
+          onBindDeviceFacility={handleAdminSaveFacilityConfig}
+          onToggleNinGate={() => {
+            setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
+            showToast(
+              !state.ninGateEnabled
+                ? 'NIN biometric verification gate enabled'
+                : 'NIN biometric verification gate disabled'
+            );
+          }}
+          onToggleMute={() => {
+            setState((prev) => ({ ...prev, muteSound: !prev.muteSound }));
+            showToast(state.muteSound ? 'Alert sound enabled' : 'Alert sound muted');
+          }}
+          onUpdateSurveillanceCase={handleUpdateSurveillanceCase}
+          onResetDemoData={resetDemoDataHandler}
+          onToast={showToast}
+        />
+      )}
+
+      {isAdminRoute && state.position === 'lga_admin' && (
+        <LgaAdminDashboard
+          state={state}
+          currentScreen={currentScreen}
+          onNavigate={(r, reset) => navigate(r, reset)}
+          onOpenFacilityPreview={handleOpenFacilityPreview}
+          onCloseFacilityPreview={handleCloseFacilityPreview}
+          onUpdateSurveillanceCase={handleUpdateSurveillanceCase}
+        />
+      )}
+
+      {isAdminRoute && state.position === 'state_admin' && (
+        <StateAdminDashboard
+          state={state}
+          currentScreen={currentScreen}
+          onNavigate={(r, reset) => navigate(r, reset)}
+          onUpdateSurveillanceCase={handleUpdateSurveillanceCase}
+        />
+      )}
+
+      {isAdminRoute && state.position === 'fmoh_admin' && (
+        <FmohAdminDashboard
+          state={state}
+          currentScreen={currentScreen}
+          onNavigate={(r, reset) => navigate(r, reset)}
+        />
+      )}
+
+      {isAdminRoute && state.position === 'ncdc_admin' && (
+        <NcdcAdminDashboard
+          state={state}
+          currentScreen={currentScreen}
+          onNavigate={(r, reset) => navigate(r, reset)}
+          onUpdateSurveillanceCase={handleUpdateSurveillanceCase}
+        />
+      )}
+
+      {isAdminRoute &&
+        (state.position === 'facility_admin' || state.position === 'creator') && (
+          <FacilityAdminDashboard
+            state={state}
+            currentScreen={currentScreen}
+            onNavigate={(r, reset) => navigate(r, reset)}
+            onSetStaffStatus={(staffId, status) => {
+              setState((prev) => ({
+                ...prev,
+                staffList: prev.staffList.map((s) =>
+                  s.id === staffId ? { ...s, status } : s
+                ),
+              }));
+              const target = state.staffList.find((s) => s.id === staffId);
+              showToast(`${target?.name || 'Account'}: ${status}`);
+            }}
+          />
+        )}
+
+      {!isAdmin && currentScreen === 'home' && (
         <HomeView
           state={state}
           onNavigate={(r, reset) => navigate(r, reset)}
@@ -1349,7 +1826,7 @@ export default function App() {
           state={state}
           patient={currentPatient}
           activeTab={profileTab}
-          canEditNin={state.activePermissions.patients && state.position !== 'creator'}
+          canEditNin={state.activePermissions.patients && !isAdmin}
           onTabChange={setProfileTab}
           onNavigate={(r) => navigate(r)}
           onContinueEncounter={handleOpenReadyEncounter}
@@ -1579,26 +2056,66 @@ export default function App() {
         <CaseNotificationView
           patient={currentPatient}
           onSubmitCase={({ disease, onsetDate, symptoms, sampleTaken, notes }) => {
-            setState((prev) => ({
-              ...prev,
-              pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
-              syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
-              caseNotifications: [
-                {
-                  uid: `cn-${Date.now()}`,
-                  patientId: currentPatient.id,
-                  patientName: currentPatient.name,
-                  disease,
-                  onsetDate,
-                  symptoms,
-                  sampleTaken,
-                  notes,
-                  time: nowTimeLabel(),
-                  synced: !prev.offline,
-                },
-                ...prev.caseNotifications,
-              ],
-            }));
+            const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+            setState((prev) => {
+              const matchedFac =
+                prev.facilities.find(
+                  (f) =>
+                    f.id === prev.facilityConfig.facilityId ||
+                    f.name === prev.activeFacility
+                ) || prev.facilities[0];
+              const newSurv: SurveillanceNotification = {
+                id: `SURV-${100 + prev.surveillanceNotifications.length + 1}`,
+                disease,
+                onsetDate,
+                reportedAt: stamp,
+                facilityId: matchedFac?.id || prev.facilityConfig.facilityId || 'fac-bau-kat-001',
+                lgaId: matchedFac?.lgaId || prev.facilityConfig.lgaId || 'lga-bau-katagum',
+                stateId: matchedFac?.stateId || prev.facilityConfig.stateId || 'state-bauchi',
+                patientId: currentPatient.id,
+                patientLabel: `${currentPatient.name.split(' ')[0]} · ID ${getDisplayPatientId(currentPatient)}`,
+                ageGroup: currentPatient.age,
+                sex: currentPatient.sex,
+                symptoms: symptoms.length > 0 ? symptoms : ['Clinical suspicion'],
+                sampleTaken,
+                caseClassification: 'Suspected',
+                investigationStatus:
+                  sampleTaken === 'Yes' ? 'Sample Collected' : 'Pending Investigation',
+                confirmationStatus: 'Pending Lab',
+                isNewAlert: true,
+                reportedBy: prev.staffName,
+                notes: notes || 'Reported directly from clinical consultation.',
+                isSampleData: false,
+                history: [
+                  {
+                    time: stamp,
+                    actor: `${prev.staffName} (${matchedFac?.name || prev.activeFacility})`,
+                    action: `Submitted suspected ${disease} notification`,
+                  },
+                ],
+              };
+              return {
+                ...prev,
+                pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+                syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
+                caseNotifications: [
+                  {
+                    uid: `cn-${Date.now()}`,
+                    patientId: currentPatient.id,
+                    patientName: currentPatient.name,
+                    disease,
+                    onsetDate,
+                    symptoms,
+                    sampleTaken,
+                    notes,
+                    time: nowTimeLabel(),
+                    synced: !prev.offline,
+                  },
+                  ...prev.caseNotifications,
+                ],
+                surveillanceNotifications: [newSurv, ...prev.surveillanceNotifications],
+              };
+            });
             showToast(
               state.offline
                 ? 'Case notification saved offline. Reaches LGA surveillance officer when online.'
@@ -1614,16 +2131,7 @@ export default function App() {
           state={state}
           onSyncNow={handleSyncNow}
           onNavigate={(r) => navigate(r)}
-          onResetDemoData={() => {
-            window.localStorage.removeItem(STORAGE_KEY);
-            removeNativeStorage(STORAGE_KEY);
-            const fresh = createInitialState();
-            setState(fresh);
-            setSelectedPatientId(fresh.patients[0].id);
-            setDraftEncounter(null);
-            setStack(['home']);
-            showToast('Local data restored to initial state');
-          }}
+          onResetDemoData={resetDemoDataHandler}
           onLogout={handleLogout}
         />
       )}
@@ -1691,24 +2199,6 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'adm' && (
-        <CreatorAdminView
-          state={state}
-          onSaveFacilityConfig={handleAdminSaveFacilityConfig}
-          onSetStaffStatus={(staffId: string, status: StaffStatus) => {
-            setState((prev) => ({
-              ...prev,
-              staffList: prev.staffList.map((s) =>
-                s.id === staffId ? { ...s, status } : s
-              ),
-              pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
-            }));
-            const target = state.staffList.find((s) => s.id === staffId);
-            showToast(`${target?.name || 'Account'}: ${status}`);
-          }}
-          onToast={showToast}
-        />
-      )}
     </AppShell>
   );
 }

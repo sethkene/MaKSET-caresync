@@ -1,6 +1,7 @@
 import {
   AccessPermissions,
   CareSyncState,
+  ClinicalRole,
   DashboardDataset,
   DashboardLevel,
   Encounter,
@@ -10,25 +11,33 @@ import {
   Patient,
   Referral,
   StaffMember,
+  StaffPosition,
   SurveillanceSignal,
 } from '../types/caresync';
+import {
+  INITIAL_ADMIN_ACCOUNTS,
+  INITIAL_FACILITIES,
+  INITIAL_FACILITY_METRICS,
+  INITIAL_SURVEILLANCE_NOTIFICATIONS,
+  NIGERIA_LGAS,
+  NIGERIA_STATES,
+} from './nigeriaGeoData';
 
 export const DEFAULT_FACILITY_CONFIG: FacilityConfig = {
-  configured: false,
-  name: 'Primary Health Centre (Unconfigured)',
+  configured: true,
+  facilityId: 'fac-bau-kat-001',
+  code: 'NPHCDA-BAU-KAT-001',
+  name: 'Chinade PHC',
   type: 'PHC',
+  lgaId: 'lga-bau-katagum',
   lga: 'Katagum',
+  stateId: 'state-bauchi',
   stateName: 'Bauchi State',
-  ward: 'Central Ward',
+  ward: 'Chinade Central Ward',
+  address: 'Chinade Main Road, Katagum',
 };
 
-export const REGISTERED_FACILITIES: Facility[] = [
-  { name: 'Chinade PHC', type: 'PHC', lga: 'Katagum', stateName: 'Bauchi State' },
-  { name: 'Madara PHC', type: 'PHC', lga: 'Katagum', stateName: 'Bauchi State' },
-  { name: 'Misau PHC', type: 'PHC', lga: 'Misau', stateName: 'Bauchi State' },
-  { name: 'Azare General Hospital', type: 'Hospital', lga: 'Katagum', stateName: 'Bauchi State' },
-  { name: 'Bauchi General Hospital', type: 'Hospital', lga: 'Bauchi', stateName: 'Bauchi State' },
-];
+export const REGISTERED_FACILITIES: Facility[] = INITIAL_FACILITIES;
 
 export const ROLE_LABELS: Record<string, string> = {
   nurse: 'Nurse / CHEW',
@@ -36,13 +45,34 @@ export const ROLE_LABELS: Record<string, string> = {
   asst: 'OC Assistant',
   lab: 'Lab Technician',
   pharm: 'Pharmacist',
-  creator: 'Facility / System Admin',
+  creator: 'Facility Admin',
+  facility_admin: 'Facility Admin',
+  lga_admin: 'LGA Administrator',
+  state_admin: 'State Administrator',
+  fmoh_admin: 'Federal Ministry of Health Admin',
+  ncdc_admin: 'NCDC Surveillance Admin',
+  supreme_admin: 'Supreme Admin',
 };
 
-export function defaultPermissionsForRole(
-  role: StaffMember['role'] | 'creator'
-): AccessPermissions {
-  if (role === 'oc' || role === 'creator') {
+export function isAdminRole(pos: StaffPosition): boolean {
+  return (
+    pos === 'supreme_admin' ||
+    pos === 'lga_admin' ||
+    pos === 'state_admin' ||
+    pos === 'fmoh_admin' ||
+    pos === 'ncdc_admin' ||
+    pos === 'facility_admin' ||
+    pos === 'creator'
+  );
+}
+
+export function defaultPermissionsForRole(role: StaffPosition): AccessPermissions {
+  if (
+    role === 'oc' ||
+    role === 'creator' ||
+    role === 'supreme_admin' ||
+    role === 'facility_admin'
+  ) {
     return {
       patients: true,
       clinicalEncounters: true,
@@ -51,6 +81,22 @@ export function defaultPermissionsForRole(
       referrals: true,
       reportsDashboards: true,
       manageStaff: true,
+    };
+  }
+  if (
+    role === 'lga_admin' ||
+    role === 'state_admin' ||
+    role === 'fmoh_admin' ||
+    role === 'ncdc_admin'
+  ) {
+    return {
+      patients: false,
+      clinicalEncounters: false,
+      laboratory: false,
+      pharmacy: false,
+      referrals: false,
+      reportsDashboards: true,
+      manageStaff: false,
     };
   }
   if (role === 'nurse') {
@@ -195,14 +241,14 @@ export const DASHBOARD_DATA: Record<DashboardLevel, DashboardDataset> = {
     ],
     tableHeaders: ['Referring PHC', 'Received', 'Feedback'],
     tableRows: [
-      ['Primary Health Centre', '14', '11'],
-      ['Chinade PHC', '9', '9'],
-      ['Madara PHC', '7', '5'],
+      ['Chinade PHC', '14', '11'],
+      ['Madara PHC', '9', '9'],
+      ['Misau PHC', '7', '5'],
     ],
   },
   LGA: {
     title: 'Katagum LGA',
-    subtitle: '12 Primary Health Centres',
+    subtitle: 'Sample LGA overview',
     barTitle: 'OPD (all PHCs) by month',
     bars: [
       ['Jun', 2100],
@@ -219,14 +265,14 @@ export const DASHBOARD_DATA: Record<DashboardLevel, DashboardDataset> = {
     ],
     tableHeaders: ['PHC', 'OPD', 'Report'],
     tableRows: [
-      ['Facility 1', '215', 'On time'],
-      ['Chinade PHC', '198', 'On time'],
-      ['Madara PHC', 'n/a', 'Late'],
+      ['Chinade PHC', '215', 'On time'],
+      ['Madara PHC', '198', 'On time'],
+      ['Azare General Hospital', '512', 'On time'],
     ],
   },
   State: {
     title: 'Bauchi State',
-    subtitle: '20 Local Government Areas',
+    subtitle: '20 Local Government Areas (Sample)',
     barTitle: 'Reporting rate by month (%)',
     bars: [
       ['Jun', 88],
@@ -250,7 +296,7 @@ export const DASHBOARD_DATA: Record<DashboardLevel, DashboardDataset> = {
   },
   FMOH: {
     title: 'Federal Ministry of Health',
-    subtitle: 'National routine data (NHMIS / DHIS2)',
+    subtitle: 'National routine data (Sample / NHMIS)',
     barTitle: 'Penta3 coverage by quarter (%)',
     bars: [
       ['Q1', 68],
@@ -273,7 +319,7 @@ export const DASHBOARD_DATA: Record<DashboardLevel, DashboardDataset> = {
   },
   NCDC: {
     title: 'NCDC',
-    subtitle: 'Surveillance and early warning',
+    subtitle: 'Surveillance and early warning (Sample)',
     barTitle: 'Suspected case reports by week',
     bars: [
       ['W1', 14],
@@ -318,16 +364,16 @@ export const SURVEILLANCE_SIGNALS: SurveillanceSignal[] = [
   {
     disease: 'Lassa fever',
     location: 'Bauchi State',
-    detail: '0 cases',
-    status: 'Normal',
+    detail: '1 confirmed case',
+    status: 'Watch',
     threshold: '1 confirmed or 2 linked suspected VHF cases',
-    affectedFacilities: ['None'],
-    recommendedAction: 'Maintain routine IPC screening at triage.',
+    affectedFacilities: ['Bauchi General Hospital'],
+    recommendedAction: 'Maintain strict VHF IPC screening and contact tracing.',
   },
   {
     disease: 'Meningitis',
     location: 'Bauchi State',
-    detail: '1 case',
+    detail: '1 ruled out case',
     status: 'Normal',
     threshold: '3 cases per 100,000 population per week',
     affectedFacilities: ['Azare General Hospital'],
@@ -350,6 +396,7 @@ const initialPatients: Patient[] = [
     uuid: '11111111-1111-4111-8111-000000002431',
     shortId: '02431',
     shortIdStatus: 'confirmed',
+    facilityId: 'fac-bau-kat-001',
     name: 'Amina Musa',
     sex: 'Female',
     age: '28 years',
@@ -368,6 +415,7 @@ const initialPatients: Patient[] = [
     uuid: '11111111-1111-4111-8111-000000002377',
     shortId: '02377',
     shortIdStatus: 'confirmed',
+    facilityId: 'fac-bau-kat-001',
     name: 'Ibrahim Sani',
     sex: 'Male',
     age: '4 years',
@@ -386,6 +434,7 @@ const initialPatients: Patient[] = [
     uuid: '11111111-1111-4111-8111-000000002402',
     shortId: '02402',
     shortIdStatus: 'confirmed',
+    facilityId: 'fac-bau-kat-001',
     name: 'Zainab Bello',
     sex: 'Female',
     age: '31 years',
@@ -405,6 +454,7 @@ const initialEncounters: Encounter[] = [
   {
     uid: 'enc-seed-1',
     patientId: 'MAK-002431',
+    facilityId: 'fac-bau-kat-001',
     type: 'ANC',
     time: '02 Apr 2025, 09:10',
     recordedBy: 'Nurse Amina',
@@ -422,6 +472,7 @@ const initialEncounters: Encounter[] = [
   {
     uid: 'enc-seed-2',
     patientId: 'MAK-002431',
+    facilityId: 'fac-bau-kat-001',
     type: 'OPD',
     time: '15 May 2025, 10:20',
     recordedBy: 'Nurse Amina',
@@ -439,6 +490,7 @@ const initialEncounters: Encounter[] = [
   {
     uid: 'enc-seed-3',
     patientId: 'MAK-002377',
+    facilityId: 'fac-bau-kat-001',
     type: 'Immunization',
     time: '20 Mar 2022, 10:00',
     recordedBy: 'Nurse Amina',
@@ -495,6 +547,7 @@ const initialStaffList: StaffMember[] = [
     name: 'Dr. Halima Yusuf',
     email: 'halima@makset.phc',
     role: 'oc',
+    facilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     fac: DEFAULT_FACILITY_CONFIG.name,
     status: 'Active',
     permissions: defaultPermissionsForRole('oc'),
@@ -506,6 +559,7 @@ const initialStaffList: StaffMember[] = [
     name: 'Ibrahim Danladi',
     email: 'ibrahim@makset.phc',
     role: 'asst',
+    facilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     fac: DEFAULT_FACILITY_CONFIG.name,
     status: 'Active',
     permissions: defaultPermissionsForRole('asst'),
@@ -517,6 +571,7 @@ const initialStaffList: StaffMember[] = [
     name: 'Nurse Amina',
     email: 'amina@makset.phc',
     role: 'nurse',
+    facilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     fac: DEFAULT_FACILITY_CONFIG.name,
     status: 'Active',
     permissions: defaultPermissionsForRole('nurse'),
@@ -528,6 +583,7 @@ const initialStaffList: StaffMember[] = [
     name: 'Lab Technician Musa',
     email: 'musa@makset.phc',
     role: 'lab',
+    facilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     fac: DEFAULT_FACILITY_CONFIG.name,
     status: 'Active',
     permissions: defaultPermissionsForRole('lab'),
@@ -539,21 +595,25 @@ const initialStaffList: StaffMember[] = [
     name: 'Pharmacist Hauwa',
     email: 'hauwa@makset.phc',
     role: 'pharm',
+    facilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     fac: DEFAULT_FACILITY_CONFIG.name,
     status: 'Active',
     permissions: defaultPermissionsForRole('pharm'),
   },
-  ...REGISTERED_FACILITIES.map((f, idx) => ({
-    id: `OC-1${idx + 1}`,
-    username: `oc${idx + 1}`,
-    password: 'password',
-    name: `Officer in Charge, ${f.name}`,
-    email: `oc${idx + 1}@makset.ng`,
-    role: 'oc' as const,
-    fac: f.name,
-    status: 'Active' as const,
-    permissions: defaultPermissionsForRole('oc'),
-  })),
+  ...INITIAL_FACILITIES.filter((f) => f.id !== DEFAULT_FACILITY_CONFIG.facilityId).map(
+    (f, idx) => ({
+      id: `OC-1${idx + 1}`,
+      username: `oc${idx + 1}`,
+      password: 'password',
+      name: `Officer in Charge, ${f.name}`,
+      email: `oc${idx + 1}@makset.ng`,
+      role: 'oc' as ClinicalRole,
+      facilityId: f.id,
+      fac: f.name,
+      status: 'Active' as const,
+      permissions: defaultPermissionsForRole('oc'),
+    })
+  ),
 ];
 
 const initialReferrals: Referral[] = [
@@ -562,7 +622,9 @@ const initialReferrals: Referral[] = [
     patientId: 'MAK-002402',
     patientName: 'Zainab Bello',
     from: DEFAULT_FACILITY_CONFIG.name,
+    fromFacilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     to: 'Bauchi General Hospital',
+    toFacilityId: 'fac-bau-bau-001',
     reason: 'Severe malaria with persistent vomiting',
     urgency: 'Urgent',
     treatmentGiven: 'Artesunate IM, first dose',
@@ -576,7 +638,9 @@ const initialReferrals: Referral[] = [
     patientId: 'MAK-002377',
     patientName: 'Ibrahim Sani',
     from: DEFAULT_FACILITY_CONFIG.name,
+    fromFacilityId: DEFAULT_FACILITY_CONFIG.facilityId,
     to: 'Azare General Hospital',
+    toFacilityId: 'fac-bau-kat-003',
     reason: 'Persistent fever for review',
     urgency: 'Routine',
     treatmentGiven: 'Paracetamol',
@@ -597,7 +661,14 @@ export function createInitialState(): CareSyncState {
     muteSound: false,
     ninGateEnabled: false,
     facilityConfig: { ...DEFAULT_FACILITY_CONFIG },
-    facilities: [...REGISTERED_FACILITIES],
+    states: [...NIGERIA_STATES],
+    lgas: [...NIGERIA_LGAS],
+    facilities: [...INITIAL_FACILITIES],
+    facilityMetrics: { ...INITIAL_FACILITY_METRICS },
+    surveillanceNotifications: [...INITIAL_SURVEILLANCE_NOTIFICATIONS],
+    adminAccounts: [...INITIAL_ADMIN_ACCOUNTS],
+    activeAdminAccountId: null,
+    viewingFacilityId: null,
     position: 'nurse',
     effectiveRole: 'nurse',
     activePermissions: defaultPermissionsForRole('nurse'),

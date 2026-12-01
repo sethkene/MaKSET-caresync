@@ -1,4 +1,14 @@
-export type StaffPosition = 'nurse' | 'oc' | 'asst' | 'lab' | 'pharm' | 'creator';
+export type ClinicalRole = 'nurse' | 'oc' | 'asst' | 'lab' | 'pharm';
+
+export type AdminRole =
+  | 'supreme_admin'
+  | 'lga_admin'
+  | 'state_admin'
+  | 'fmoh_admin'
+  | 'ncdc_admin'
+  | 'facility_admin';
+
+export type StaffPosition = ClinicalRole | AdminRole | 'creator';
 export type EffectiveRole = 'nurse' | 'lab' | 'pharm' | 'asst' | 'admin';
 export type StaffStatus = 'Active' | 'Suspended' | 'Terminated' | 'Blocked';
 
@@ -50,22 +60,59 @@ export type ScreenRoute =
   | 'cs'
   | 'more'
   | 'stf'
-  | 'adm';
+  | 'adm'
+  | 'admin_facilities'
+  | 'admin_geo'
+  | 'admin_accounts'
+  | 'admin_surveillance'
+  | 'admin_settings'
+  | 'admin_facility_preview';
+
+export interface StateRecord {
+  id: string;
+  name: string;
+  code: string;
+  zone: string;
+}
+
+export interface LgaRecord {
+  id: string;
+  stateId: string;
+  name: string;
+  code: string;
+}
+
+export type FacilityType = 'PHC' | 'Hospital' | 'Other';
+export type FacilityStatus = 'Active' | 'Inactive' | 'Suspended' | 'Maintenance';
 
 export interface Facility {
+  id: string;
+  code: string;
   name: string;
-  type: 'PHC' | 'Hospital';
+  type: FacilityType;
+  customTypeLabel?: string;
+  stateId: string;
+  stateName: string;
+  lgaId: string;
   lga: string;
-  stateName?: string;
+  ward: string;
+  address: string;
+  status: FacilityStatus;
+  isSample?: boolean;
 }
 
 export interface FacilityConfig {
   configured: boolean;
+  facilityId?: string;
+  code?: string;
   name: string;
-  type: 'PHC' | 'Hospital';
+  type: FacilityType;
+  lgaId?: string;
   lga: string;
+  stateId?: string;
   stateName: string;
   ward: string;
+  address?: string;
 }
 
 export interface StaffMember {
@@ -74,10 +121,82 @@ export interface StaffMember {
   password: string;
   name: string;
   email: string;
-  role: Exclude<StaffPosition, 'creator'>;
+  role: ClinicalRole;
+  facilityId?: string;
   fac: string;
   status: StaffStatus;
   permissions: AccessPermissions;
+}
+
+export interface AdminAccount {
+  id: string;
+  username: string;
+  password: string;
+  name: string;
+  email: string;
+  role: AdminRole;
+  status: StaffStatus;
+  assignedStateId?: string;
+  assignedLgaId?: string;
+  assignedFacilityId?: string;
+  createdAt: string;
+}
+
+export interface FacilityHealthMetrics {
+  facilityId: string;
+  isSampleData: boolean;
+  periodLabel: string;
+  patientsRegistered: number;
+  clinicalEncounters: number;
+  opdVisits: number;
+  ancVisits: number;
+  immunizations: number;
+  maternalHealthVisits: number;
+  childHealthVisits: number;
+  deliveries: number;
+  referralsOut: number;
+  referralsIn: number;
+  labTests: number;
+  pharmacyDispensed: number;
+  reportingPerformancePct: number;
+  monthlyTrend: { label: string; opd: number; anc: number; imm: number }[];
+}
+
+export type SurveillanceCaseClassification =
+  | 'Suspected'
+  | 'Confirmed'
+  | 'Probable'
+  | 'Ruled Out';
+
+export type InvestigationStatus =
+  | 'Pending Investigation'
+  | 'Under Investigation'
+  | 'Sample Collected'
+  | 'Closed';
+
+export interface SurveillanceNotification {
+  id: string;
+  disease: string;
+  onsetDate: string;
+  reportedAt: string;
+  facilityId: string;
+  lgaId: string;
+  stateId: string;
+  patientId?: string;
+  patientLabel: string;
+  ageGroup: string;
+  sex: string;
+  symptoms: string[];
+  sampleTaken: string;
+  labResult?: string;
+  caseClassification: SurveillanceCaseClassification;
+  investigationStatus: InvestigationStatus;
+  confirmationStatus: 'Pending Lab' | 'Confirmed Positive' | 'Negative' | 'Clinical Match';
+  isNewAlert: boolean;
+  reportedBy: string;
+  notes: string;
+  isSampleData?: boolean;
+  history: { time: string; actor: string; action: string }[];
 }
 
 export interface Patient {
@@ -86,6 +205,7 @@ export interface Patient {
   shortId?: string;
   shortIdStatus?: 'local-provisional' | 'confirmed';
   linkedMotherId?: string;
+  facilityId?: string;
   name: string;
   sex: string;
   age: string;
@@ -120,6 +240,7 @@ export interface MedicationOrder {
 export interface Encounter {
   uid: string;
   patientId: string;
+  facilityId?: string;
   type: EncounterType;
   time: string;
   recordedBy: string;
@@ -167,7 +288,9 @@ export interface Referral {
   patientId: string;
   patientName: string;
   from: string;
+  fromFacilityId?: string;
   to: string;
+  toFacilityId?: string;
   reason: string;
   urgency: 'Emergency' | 'Urgent' | 'Routine';
   treatmentGiven: string;
@@ -203,6 +326,7 @@ export interface CaseNotification {
   uid: string;
   patientName: string;
   patientId: string;
+  facilityId?: string;
   disease: string;
   onsetDate: string;
   symptoms: string[];
@@ -240,7 +364,14 @@ export interface CareSyncState {
   muteSound: boolean;
   ninGateEnabled: boolean;
   facilityConfig: FacilityConfig;
+  states: StateRecord[];
+  lgas: LgaRecord[];
   facilities: Facility[];
+  facilityMetrics: Record<string, FacilityHealthMetrics>;
+  surveillanceNotifications: SurveillanceNotification[];
+  adminAccounts: AdminAccount[];
+  activeAdminAccountId: string | null;
+  viewingFacilityId: string | null;
   position: StaffPosition;
   effectiveRole: EffectiveRole;
   activePermissions: AccessPermissions;

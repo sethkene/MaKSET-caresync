@@ -7,12 +7,17 @@ import {
   ChevronLeft,
   ClipboardList,
   FileBarChart2,
+  FileSearch,
+  Globe2,
   Home,
+  LayoutDashboard,
   LogOut,
+  MapPin,
   Menu,
   Moon,
   MoreHorizontal,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Sun,
   UserCheck,
@@ -23,8 +28,14 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { ROLE_LABELS } from '../data/initialData';
+import { isAdminRole, ROLE_LABELS } from '../data/initialData';
 import { CareSyncState, ScreenRoute } from '../types/caresync';
+import {
+  getActiveAdminAccount,
+  getFacilityById,
+  getLgaById,
+  getStateById,
+} from '../utils/adminSelectors';
 
 interface AppShellProps {
   state: CareSyncState;
@@ -79,9 +90,33 @@ export const AppShell: React.FC<AppShellProps> = ({
     .join('')
     .toUpperCase();
 
+  const isAdmin = isAdminRole(state.position);
+  const adminAccount = getActiveAdminAccount(state);
+
+  const adminScopeText = (() => {
+    if (state.position === 'supreme_admin') return 'National System Governance';
+    if (state.position === 'fmoh_admin') return 'Federal Ministry of Health · National';
+    if (state.position === 'ncdc_admin') return 'NCDC Surveillance · National';
+    if (state.position === 'state_admin') {
+      return getStateById(state, adminAccount?.assignedStateId)?.name || 'Assigned State';
+    }
+    if (state.position === 'lga_admin') {
+      const lga = getLgaById(state, adminAccount?.assignedLgaId);
+      const st = getStateById(state, adminAccount?.assignedStateId || lga?.stateId);
+      return `${lga?.name || 'Assigned'} LGA · ${st?.name || ''}`;
+    }
+    if (state.position === 'facility_admin' || state.position === 'creator') {
+      return (
+        getFacilityById(state, adminAccount?.assignedFacilityId)?.name ||
+        state.facilityConfig.name
+      );
+    }
+    return state.activeFacility;
+  })();
+
   const homeFacilityName = state.facilityConfig.name;
   const isReceivingFacilityDemo =
-    state.position !== 'creator' && state.activeFacility !== homeFacilityName;
+    !isAdmin && state.activeFacility !== homeFacilityName;
   const activeFacilityStaffCount = state.staffList.filter(
     (s) => s.fac === state.activeFacility && s.status === 'Active'
   ).length;
@@ -98,7 +133,137 @@ export const AppShell: React.FC<AppShellProps> = ({
     visible: boolean;
   };
 
-  const allNavItems: NavItem[] = [
+  const adminNavItems: NavItem[] = (() => {
+    if (state.position === 'supreme_admin') {
+      return [
+        { id: 'Overview', label: 'Overview', route: 'home', icon: LayoutDashboard, visible: true },
+        {
+          id: 'Facilities',
+          label: 'Facilities',
+          route: 'admin_facilities',
+          icon: Building2,
+          visible: true,
+        },
+        {
+          id: 'StatesLGAs',
+          label: 'States & LGAs',
+          route: 'admin_geo',
+          icon: MapPin,
+          visible: true,
+        },
+        {
+          id: 'Accounts',
+          label: 'Accounts',
+          route: 'admin_accounts',
+          icon: UserCheck,
+          visible: true,
+        },
+        {
+          id: 'Surveillance',
+          label: 'Surveillance',
+          route: 'admin_surveillance',
+          icon: Activity,
+          visible: true,
+        },
+        {
+          id: 'Settings',
+          label: 'Settings',
+          route: 'admin_settings',
+          icon: Settings,
+          visible: true,
+        },
+      ];
+    }
+    if (state.position === 'lga_admin') {
+      return [
+        { id: 'Overview', label: 'LGA Overview', route: 'home', icon: LayoutDashboard, visible: true },
+        {
+          id: 'Facilities',
+          label: 'Facilities',
+          route: 'admin_facilities',
+          icon: Building2,
+          visible: true,
+        },
+        {
+          id: 'Surveillance',
+          label: 'Surveillance',
+          route: 'admin_surveillance',
+          icon: Activity,
+          visible: true,
+        },
+      ];
+    }
+    if (state.position === 'state_admin') {
+      return [
+        { id: 'Overview', label: 'State Overview', route: 'home', icon: LayoutDashboard, visible: true },
+        {
+          id: 'StatesLGAs',
+          label: 'LGAs',
+          route: 'admin_geo',
+          icon: MapPin,
+          visible: true,
+        },
+        {
+          id: 'Surveillance',
+          label: 'Surveillance',
+          route: 'admin_surveillance',
+          icon: Activity,
+          visible: true,
+        },
+      ];
+    }
+    if (state.position === 'fmoh_admin') {
+      return [
+        { id: 'Overview', label: 'National Overview', route: 'home', icon: LayoutDashboard, visible: true },
+        {
+          id: 'StatesLGAs',
+          label: 'State Breakdown',
+          route: 'admin_geo',
+          icon: Globe2,
+          visible: true,
+        },
+        {
+          id: 'Facilities',
+          label: 'Comparisons',
+          route: 'admin_facilities',
+          icon: BarChart3,
+          visible: true,
+        },
+      ];
+    }
+    if (state.position === 'ncdc_admin') {
+      return [
+        { id: 'Overview', label: 'Surveillance', route: 'home', icon: Activity, visible: true },
+        {
+          id: 'StatesLGAs',
+          label: 'Geography',
+          route: 'admin_geo',
+          icon: MapPin,
+          visible: true,
+        },
+        {
+          id: 'Surveillance',
+          label: 'Investigations',
+          route: 'admin_surveillance',
+          icon: FileSearch,
+          visible: true,
+        },
+      ];
+    }
+    // facility_admin / creator
+    return [
+      { id: 'Overview', label: 'Facility Overview', route: 'home', icon: LayoutDashboard, visible: true },
+      {
+        id: 'Accounts',
+        label: 'Facility Staff',
+        route: 'admin_accounts',
+        icon: Users,
+        visible: true,
+      },
+    ];
+  })();
+
+  const clinicalNavCandidates: NavItem[] = [
     {
       id: 'Home',
       label: 'Home',
@@ -133,20 +298,22 @@ export const AppShell: React.FC<AppShellProps> = ({
       label: 'More',
       route: 'more',
       icon: MoreHorizontal,
-      visible: !isReceivingFacilityDemo && state.position !== 'creator',
+      visible: !isReceivingFacilityDemo,
     },
   ];
+  const clinicalNavItems: NavItem[] = clinicalNavCandidates.filter((item) => item.visible);
 
-  const navItems = allNavItems.filter((item) => item.visible);
+  const navItems = isAdmin ? adminNavItems : clinicalNavItems;
+  const mobileBottomNavItems = isAdmin ? adminNavItems.slice(0, 5) : clinicalNavItems;
 
   const navTabMap: Record<ScreenRoute, string> = {
     splash: '',
     login: '',
-    home: 'Home',
+    home: isAdmin ? 'Overview' : 'Home',
     notif: 'Home',
     rfo: 'Home',
-    stf: 'Home',
-    adm: 'Home',
+    stf: isAdmin ? 'Accounts' : 'Home',
+    adm: 'Overview',
     search: 'Patients',
     register: 'Patients',
     verify: 'Patients',
@@ -165,10 +332,16 @@ export const AppShell: React.FC<AppShellProps> = ({
     more: 'More',
     surv: 'More',
     cs: 'More',
+    admin_facilities: 'Facilities',
+    admin_geo: 'StatesLGAs',
+    admin_accounts: 'Accounts',
+    admin_surveillance: 'Surveillance',
+    admin_settings: 'Settings',
+    admin_facility_preview: 'Facilities',
   };
 
-  const activeNavId = navTabMap[currentScreen] || 'Home';
-  const showBottomNav = state.position !== 'creator' && !isReceivingFacilityDemo;
+  const activeNavId = navTabMap[currentScreen] || (isAdmin ? 'Overview' : 'Home');
+  const showBottomNav = !isReceivingFacilityDemo && mobileBottomNavItems.length > 1;
 
   const drawerContent = (
     <div className="flex h-full flex-col bg-white dark:bg-[#15221B]">
@@ -190,7 +363,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           {state.staffName}
         </div>
         <div className="text-xs text-emerald-100/85 font-mono-tabular">
-          Staff ID: {state.staffId}
+          ID: {state.staffId}
         </div>
       </div>
 
@@ -203,19 +376,23 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
           </div>
           <div>
-            <div className="text-[#6B7C72] dark:text-[#84998D]">Facility</div>
+            <div className="text-[#6B7C72] dark:text-[#84998D]">
+              {isAdmin ? 'Assigned Scope' : 'Facility'}
+            </div>
             <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-              {state.activeFacility}
+              {isAdmin ? adminScopeText : state.activeFacility}
             </div>
           </div>
-          <div>
-            <div className="text-[#6B7C72] dark:text-[#84998D]">Last synced</div>
-            <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED] tabular-nums">
-              {state.lastSyncedLabel}
+          {!isAdmin && (
+            <div>
+              <div className="text-[#6B7C72] dark:text-[#84998D]">Last synced</div>
+              <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED] tabular-nums">
+                {state.lastSyncedLabel}
+              </div>
             </div>
-          </div>
+          )}
 
-          {(perms.manageStaff || state.position === 'oc') && state.position !== 'creator' && (
+          {!isAdmin && (perms.manageStaff || state.position === 'oc') && (
             <button
               type="button"
               onClick={() => {
@@ -235,7 +412,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           )}
         </div>
 
-        <nav className="hidden lg:block space-y-1">
+        <nav className="space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeNavId === item.id;
@@ -243,7 +420,10 @@ export const AppShell: React.FC<AppShellProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onNavigate(item.route, true)}
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onNavigate(item.route, true);
+                }}
                 className={`flex w-full min-h-[44px] items-center justify-between rounded-xl px-3 py-2 text-sm font-semibold transition ${
                   active
                     ? 'bg-[#E6F3EC] text-[#0B5D34] dark:bg-[#1B3326] dark:text-[#39C27A]'
@@ -252,7 +432,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               >
                 <span className="flex items-center gap-3">
                   <Icon className="h-4 w-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="whitespace-nowrap">{item.label}</span>
                 </span>
                 {item.badge ? (
                   <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-md bg-[#C62828] px-1.5 text-[11px] font-bold text-white tabular-nums">
@@ -265,7 +445,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </nav>
 
         <div className="space-y-1 pt-1 border-t border-[#E3ECE6] dark:border-[#24352B]">
-          {perms.reportsDashboards && (
+          {!isAdmin && perms.reportsDashboards && (
             <>
               <button
                 type="button"
@@ -292,7 +472,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </>
           )}
 
-          {state.position !== 'creator' && (
+          {!isAdmin && (
             <button
               type="button"
               onClick={() => {
@@ -306,7 +486,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
           )}
 
-          {perms.referrals && (
+          {!isAdmin && perms.referrals && (
             <button
               type="button"
               onClick={() => {
@@ -320,7 +500,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
           )}
 
-          {perms.patients && (
+          {!isAdmin && perms.patients && (
             <button
               type="button"
               onClick={onToggleNinGate}
@@ -336,23 +516,25 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleMute}
-            className="flex w-full min-h-[44px] items-center justify-between rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
-          >
-            <span className="flex items-center gap-3">
-              {state.muteSound ? (
-                <VolumeX className="h-4 w-4 text-[#6B7C72]" />
-              ) : (
-                <Volume2 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
-              )}
-              <span>Alert Sound</span>
-            </span>
-            <span className="text-xs font-bold text-[#5D6E64] dark:text-[#98AEA1]">
-              {state.muteSound ? 'Off' : 'On'}
-            </span>
-          </button>
+          {!isAdmin && (
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className="flex w-full min-h-[44px] items-center justify-between rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
+            >
+              <span className="flex items-center gap-3">
+                {state.muteSound ? (
+                  <VolumeX className="h-4 w-4 text-[#6B7C72]" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
+                )}
+                <span>Alert Sound</span>
+              </span>
+              <span className="text-xs font-bold text-[#5D6E64] dark:text-[#98AEA1]">
+                {state.muteSound ? 'Off' : 'On'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -372,17 +554,19 @@ export const AppShell: React.FC<AppShellProps> = ({
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setDrawerOpen(false);
-              onToast(`Device registered to ${state.facilityConfig.name}`);
-            }}
-            className="flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
-          >
-            <Building2 className="h-4 w-4 text-[#6B7C72]" />
-            <span>Device Profile</span>
-          </button>
+          {!isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerOpen(false);
+                onToast(`Device registered to ${state.facilityConfig.name}`);
+              }}
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
+            >
+              <Building2 className="h-4 w-4 text-[#6B7C72]" />
+              <span>Device Profile</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -454,7 +638,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {state.position !== 'creator' && (
+              {!isAdmin && (
                 <button
                   type="button"
                   onClick={onSyncNow}
@@ -487,7 +671,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </button>
               )}
 
-              {perms.clinicalEncounters && !isReceivingFacilityDemo && (
+              {!isAdmin && perms.clinicalEncounters && !isReceivingFacilityDemo && (
                 <button
                   type="button"
                   onClick={() => onNavigate('notif')}
@@ -506,7 +690,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </header>
 
-        {state.position !== 'creator' && currentScreen === 'home' && (
+        {!isAdmin && currentScreen === 'home' && (
           <div
             className={`w-full border-b px-4 py-1.5 text-xs font-medium ${
               state.offline
@@ -550,16 +734,18 @@ export const AppShell: React.FC<AppShellProps> = ({
         </main>
       </div>
 
-      {showBottomNav && navItems.length > 1 && (
+      {showBottomNav && (
         <nav
           aria-label="Mobile navigation"
           className="fixed bottom-0 left-0 right-0 z-40 border-t border-[#D9E3DD] dark:border-[#24352B] bg-white/95 dark:bg-[#15221B]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden"
         >
           <div
             className="grid h-14 items-center"
-            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+            style={{
+              gridTemplateColumns: `repeat(${mobileBottomNavItems.length}, minmax(0, 1fr))`,
+            }}
           >
-            {navItems.map((item) => {
+            {mobileBottomNavItems.map((item) => {
               const Icon = item.icon;
               const active = activeNavId === item.id;
               return (
@@ -581,7 +767,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       </span>
                     ) : null}
                   </div>
-                  <span>{item.label}</span>
+                  <span className="truncate max-w-[72px]">{item.label}</span>
                 </button>
               );
             })}
