@@ -92,6 +92,8 @@ import {
   normalizeNin,
 } from './utils/patientIdentity';
 import {
+  FACILITY_ONBOARDING_DISABLED_FOR_DEMO,
+  getPostSplashRoute,
   hydrateCareSyncState,
   resolveSignInAttempt,
   verifyStaffOnboarding,
@@ -570,41 +572,101 @@ export default function App() {
         id: newId,
         isSample: false,
       };
-      setState((prev) => ({
-        ...prev,
-        facilities: [newFac, ...prev.facilities],
-        facilityMetrics: {
-          ...prev.facilityMetrics,
-          [newId]: {
+      const cleanAdminName = payload.adminName?.trim() || '';
+      const cleanAdminEmail = payload.adminEmail?.trim() || '';
+
+      setState((prev) => {
+        let nextAdminAccounts = prev.adminAccounts;
+        let nextStaffList = prev.staffList;
+
+        if (cleanAdminName && cleanAdminEmail) {
+          const emailPrefix = cleanAdminEmail.split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+          const nameSlug = cleanAdminName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14);
+          const baseUsername = emailPrefix || nameSlug || `facadmin`;
+          const usedUsernames = new Set([
+            ...prev.adminAccounts.map((a) => a.username.toLowerCase()),
+            ...prev.staffList.map((s) => s.username.toLowerCase()),
+          ]);
+          let uniqueUsername = baseUsername;
+          let suffix = 2;
+          while (usedUsernames.has(uniqueUsername.toLowerCase())) {
+            uniqueUsername = `${baseUsername}${suffix}`;
+            suffix += 1;
+          }
+
+          const adminAccountId = `FAD-${String(prev.adminAccounts.length + 1).padStart(4, '0')}`;
+          const newFacilityAdminAccount: AdminAccount = {
+            id: adminAccountId,
+            username: uniqueUsername,
+            password: 'password',
+            name: cleanAdminName,
+            email: cleanAdminEmail,
+            role: 'facility_admin',
+            status: 'Active',
+            assignedStateId: newFac.stateId,
+            assignedLgaId: newFac.lgaId,
+            assignedFacilityId: newId,
+            createdAt: new Date().toISOString().slice(0, 10),
+          };
+
+          const ocStaffId = `OC-${String(prev.staffList.length + 1).padStart(4, '0')}`;
+          const newFacilityOcStaff = {
+            id: ocStaffId,
+            username: `${uniqueUsername}.oc`,
+            password: 'password',
+            name: cleanAdminName,
+            email: cleanAdminEmail,
+            role: 'oc' as const,
             facilityId: newId,
-            isSampleData: false,
-            periodLabel: 'Newly registered facility',
-            patientsRegistered: 0,
-            clinicalEncounters: 0,
-            opdVisits: 0,
-            ancVisits: 0,
-            immunizations: 0,
-            maternalHealthVisits: 0,
-            childHealthVisits: 0,
-            deliveries: 0,
-            referralsOut: 0,
-            referralsIn: 0,
-            labTests: 0,
-            pharmacyDispensed: 0,
-            reportingPerformancePct: newFac.status === 'Active' ? 100 : 0,
-            monthlyTrend: [
-              { label: 'Jul', opd: 0, anc: 0, imm: 0 },
-              { label: 'Aug', opd: 0, anc: 0, imm: 0 },
-              { label: 'Sep', opd: 0, anc: 0, imm: 0 },
-              { label: 'Oct', opd: 0, anc: 0, imm: 0 },
-            ],
+            fac: newFac.name,
+            status: 'Active' as const,
+            permissions: defaultPermissionsForRole('oc'),
+          };
+
+          nextAdminAccounts = [...prev.adminAccounts, newFacilityAdminAccount];
+          nextStaffList = [...prev.staffList, newFacilityOcStaff];
+        }
+
+        return {
+          ...prev,
+          facilities: [newFac, ...prev.facilities],
+          adminAccounts: nextAdminAccounts,
+          staffList: nextStaffList,
+          facilityMetrics: {
+            ...prev.facilityMetrics,
+            [newId]: {
+              facilityId: newId,
+              isSampleData: false,
+              periodLabel: 'Newly registered facility',
+              patientsRegistered: 0,
+              clinicalEncounters: 0,
+              opdVisits: 0,
+              ancVisits: 0,
+              immunizations: 0,
+              maternalHealthVisits: 0,
+              childHealthVisits: 0,
+              deliveries: 0,
+              referralsOut: 0,
+              referralsIn: 0,
+              labTests: 0,
+              pharmacyDispensed: 0,
+              reportingPerformancePct: newFac.status === 'Active' ? 100 : 0,
+              monthlyTrend: [
+                { label: 'Jul', opd: 0, anc: 0, imm: 0 },
+                { label: 'Aug', opd: 0, anc: 0, imm: 0 },
+                { label: 'Sep', opd: 0, anc: 0, imm: 0 },
+                { label: 'Oct', opd: 0, anc: 0, imm: 0 },
+              ],
+            },
           },
-        },
-        auditLog: [
-          `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName})`,
-          ...prev.auditLog,
-        ],
-      }));
+          auditLog: [
+            cleanAdminName
+              ? `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName}) · Facility Admin/OC: ${cleanAdminName}`
+              : `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName})`,
+            ...prev.auditLog,
+          ],
+        };
+      });
       showToast(`Facility registered: ${newFac.name}`);
     },
     [showToast]
@@ -946,7 +1008,7 @@ export default function App() {
       viewingFacilityId: null,
       adminViewContext: null,
     }));
-    setStack([stateRef.current.facilityConfig.configured ? 'login' : 'onboarding']);
+    setStack([getPostSplashRoute(stateRef.current.facilityConfig)]);
   }, []);
 
   const handlePromptAutoAccept = useCallback(
@@ -1386,14 +1448,12 @@ export default function App() {
   if (currentScreen === 'splash') {
     return (
       <SplashScreen
-        onContinue={() =>
-          setStack([stateRef.current.facilityConfig.configured ? 'login' : 'onboarding'])
-        }
+        onContinue={() => setStack([getPostSplashRoute(stateRef.current.facilityConfig)])}
       />
     );
   }
 
-  if (currentScreen === 'onboarding') {
+  if (currentScreen === 'onboarding' && !FACILITY_ONBOARDING_DISABLED_FOR_DEMO) {
     return (
       <>
         <FacilityOnboardingScreen
@@ -1413,7 +1473,7 @@ export default function App() {
     );
   }
 
-  if (currentScreen === 'login') {
+  if (currentScreen === 'login' || currentScreen === 'onboarding') {
     return (
       <>
         <LoginScreen
@@ -1427,7 +1487,9 @@ export default function App() {
           onToggleDark={() => setDarkMode((d) => !d)}
           onSignIn={handleSignIn}
           onOpenOnboarding={
-            !state.facilityConfig.configured ? () => setStack(['onboarding']) : undefined
+            !FACILITY_ONBOARDING_DISABLED_FOR_DEMO && !state.facilityConfig.configured
+              ? () => setStack(['onboarding'])
+              : undefined
           }
           onToast={showToast}
         />
@@ -1578,7 +1640,7 @@ export default function App() {
     setOnboardingNotice(null);
     setSelectedPatientId(fresh.patients[0].id);
     setDraftEncounter(null);
-    setStack(['onboarding']);
+    setStack([getPostSplashRoute(fresh.facilityConfig)]);
     showToast('Local data restored to initial unconfigured state');
   };
 

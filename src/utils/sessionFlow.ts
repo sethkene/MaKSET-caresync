@@ -1,5 +1,6 @@
 import {
   createInitialState,
+  DEFAULT_FACILITY_CONFIG,
   defaultPermissionsForRole,
   UNCONFIGURED_FACILITY_CONFIG,
 } from '../data/initialData';
@@ -157,7 +158,107 @@ export type OnboardingVerificationResult =
       error: string;
     };
 
-export function verifyStaffOnboarding(
+/**
+ * TEMPORARY ADMINISTRATIVE DEMO TESTING MODE:
+ * Disables the first-time Facility Configuration / Staff Onboarding screen so the app
+ * opens directly from the splash screen to the login screen during admin demo testing.
+ * Set to false after testing to reactivate the original FacilityOnboardingScreen flow.
+ */
+export const FACILITY_ONBOARDING_DISABLED_FOR_DEMO = true;
+
+export function getPostSplashRoute(facilityConfig: FacilityConfig): 'login' | 'onboarding' {
+  if (FACILITY_ONBOARDING_DISABLED_FOR_DEMO) {
+    return 'login';
+  }
+  return facilityConfig.configured ? 'login' : 'onboarding';
+}
+
+/**
+ * TEMPORARY DEMONSTRATION BEHAVIOUR:
+ * While backend/MTN Cloud staff registry integration is pending, onboarding accepts any
+ * email address and full name and binds the device once to Chinade PHC without creating
+ * permanent staff accounts in `staffList`.
+ * Set to false when switching to strict production staff-record verification.
+ */
+export const DEMO_ONBOARDING_ENABLED = true;
+
+export function verifyDemoStaffOnboarding(
+  state: CareSyncState,
+  email: string,
+  fullName: string
+): OnboardingVerificationResult {
+  const trimmedEmail = email.trim();
+  const trimmedName = fullName.trim();
+
+  if (!trimmedEmail || !trimmedName) {
+    return {
+      ok: false,
+      error: 'Enter both an email address and your full name to continue.',
+    };
+  }
+
+  const demoFacility: Facility =
+    state.facilities.find(
+      (f) =>
+        f.id === DEFAULT_FACILITY_CONFIG.facilityId ||
+        f.name.trim().toLowerCase() === DEFAULT_FACILITY_CONFIG.name.toLowerCase()
+    ) || {
+      id: DEFAULT_FACILITY_CONFIG.facilityId || 'fac-bau-kat-001',
+      code: DEFAULT_FACILITY_CONFIG.code || 'NPHCDA-BAU-KAT-001',
+      name: DEFAULT_FACILITY_CONFIG.name,
+      type: DEFAULT_FACILITY_CONFIG.type,
+      stateId: DEFAULT_FACILITY_CONFIG.stateId || 'state-bauchi',
+      stateName: DEFAULT_FACILITY_CONFIG.stateName,
+      lgaId: DEFAULT_FACILITY_CONFIG.lgaId || 'lga-bau-katagum',
+      lga: DEFAULT_FACILITY_CONFIG.lga,
+      ward: DEFAULT_FACILITY_CONFIG.ward || 'Chinade Central Ward',
+      address: DEFAULT_FACILITY_CONFIG.address || 'Chinade Main Road, Katagum',
+      status: 'Active',
+      isSample: true,
+    };
+
+  const facilityConfig: FacilityConfig = {
+    configured: true,
+    facilityId: demoFacility.id,
+    code: demoFacility.code,
+    name: demoFacility.name,
+    type: demoFacility.type,
+    lgaId: demoFacility.lgaId,
+    lga: demoFacility.lga,
+    stateId: demoFacility.stateId,
+    stateName: demoFacility.stateName,
+    ward: demoFacility.ward,
+    address: demoFacility.address,
+  };
+
+  // Ephemeral descriptor used only for the onboarding audit log (never added to state.staffList)
+  const demoStaffDescriptor: StaffMember = {
+    id: 'DEMO-ONBOARDING',
+    username: trimmedEmail.split('@')[0] || 'demo',
+    password: '',
+    name: trimmedName,
+    email: trimmedEmail,
+    role: 'nurse',
+    facilityId: demoFacility.id,
+    fac: demoFacility.name,
+    status: 'Active',
+    permissions: defaultPermissionsForRole('nurse'),
+  };
+
+  return {
+    ok: true,
+    facilityConfig,
+    staff: demoStaffDescriptor,
+    facility: demoFacility,
+  };
+}
+
+/**
+ * FUTURE PRODUCTION STAFF VERIFICATION:
+ * Strictly validates email + full name against registered active staff records and derives
+ * the assigned facility from the staff registry. Kept separate from temporary demo mode.
+ */
+export function verifyRegisteredStaffOnboarding(
   state: CareSyncState,
   email: string,
   fullName: string
@@ -233,6 +334,17 @@ export function verifyStaffOnboarding(
     staff: matched,
     facility: matchedFacility,
   };
+}
+
+export function verifyStaffOnboarding(
+  state: CareSyncState,
+  email: string,
+  fullName: string
+): OnboardingVerificationResult {
+  if (DEMO_ONBOARDING_ENABLED) {
+    return verifyDemoStaffOnboarding(state, email, fullName);
+  }
+  return verifyRegisteredStaffOnboarding(state, email, fullName);
 }
 
 export type SignInResolution =

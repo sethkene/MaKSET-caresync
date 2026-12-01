@@ -57,6 +57,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
   const [facAddress, setFacAddress] = useState('');
   const [facCode, setFacCode] = useState('');
   const [facStatus, setFacStatus] = useState<FacilityStatus>('Active');
+  const [adminName, setAdminName] = useState('');
+  const [adminEmail, setAdminEmail] = useState('');
 
   const filterLgas = useMemo(() => {
     if (filterStateId === 'All') return state.lgas;
@@ -96,6 +98,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     setFacAddress('');
     setFacCode('');
     setFacStatus('Active');
+    setAdminName('');
+    setAdminEmail('');
     setFormOpen(true);
   };
 
@@ -110,6 +114,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     setFacAddress(fac.address);
     setFacCode(fac.code);
     setFacStatus(fac.status);
+    setAdminName(fac.adminName || '');
+    setAdminEmail(fac.adminEmail || '');
     setFormOpen(true);
   };
 
@@ -132,6 +138,17 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       return;
     }
 
+    const cleanAdminName = adminName.trim();
+    const cleanAdminEmail = adminEmail.trim();
+    if (!editingId && (!cleanAdminName || !cleanAdminEmail)) {
+      onToast('Enter the Administrator / Officer-in-Charge full name and email address');
+      return;
+    }
+    if (editingId && ((cleanAdminName && !cleanAdminEmail) || (!cleanAdminName && cleanAdminEmail))) {
+      onToast('Enter both Administrator / OC full name and email address');
+      return;
+    }
+
     const payload: Omit<Facility, 'id' | 'isSample'> = {
       name: facName.trim(),
       type: facType,
@@ -149,6 +166,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
           '0'
         )}`,
       status: facStatus,
+      adminName: cleanAdminName || undefined,
+      adminEmail: cleanAdminEmail || undefined,
     };
 
     if (editingId) {
@@ -208,6 +227,12 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                 {metrics.opdVisits.toLocaleString()} OPD · {metrics.patientsRegistered.toLocaleString()} patients
               </span>
             </div>
+            {fac.adminName && (
+              <div className="text-xs text-[#0B5D34] dark:text-[#39C27A] font-medium">
+                Facility Admin / OC: {fac.adminName}
+                {fac.adminEmail ? ` (${fac.adminEmail})` : ''}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -580,6 +605,54 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                   placeholder="Street, community, or landmark"
                   className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
                 />
+              </div>
+
+              <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#F7FAF8] dark:bg-[#192820] p-3.5 space-y-3">
+                <div>
+                  <div className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                    Facility Administrator / Officer-in-Charge (OC)
+                  </div>
+                  <p className="text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
+                    Designated person in charge of this facility who can manage staff registration
+                    for the facility.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="fac_admin_name"
+                      className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                    >
+                      Administrator / OC Full Name
+                    </label>
+                    <input
+                      id="fac_admin_name"
+                      type="text"
+                      value={adminName}
+                      onChange={(e) => setAdminName(e.target.value)}
+                      placeholder="e.g. Dr. Musa Abdullahi"
+                      className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="fac_admin_email"
+                      className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                    >
+                      Administrator / OC Email Address
+                    </label>
+                    <input
+                      id="fac_admin_email"
+                      type="email"
+                      value={adminEmail}
+                      onChange={(e) => setAdminEmail(e.target.value)}
+                      placeholder="e.g. oc@facility.ng"
+                      className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3 text-sm"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

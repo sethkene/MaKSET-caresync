@@ -110,6 +110,8 @@ export interface Facility {
   address: string;
   status: FacilityStatus;
   isSample?: boolean;
+  adminName?: string;
+  adminEmail?: string;
 }
 
 export interface FacilityConfig {

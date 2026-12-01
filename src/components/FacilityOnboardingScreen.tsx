@@ -44,11 +44,11 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
     const cleanName = fullName.trim();
 
     if (!cleanEmail) {
-      setErrorMsg('Enter your registered staff email address.');
+      setErrorMsg('Enter an email address.');
       return;
     }
     if (!cleanName) {
-      setErrorMsg('Enter your full name as registered by your Officer-in-Charge.');
+      setErrorMsg('Enter your full name.');
       return;
     }
 
@@ -85,24 +85,24 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             First-Time Device Setup
           </h1>
           <p className="text-base leading-relaxed text-emerald-50/90">
-            Verify your registered staff identity once to bind this device to your assigned
-            healthcare facility. After configuration, clinical staff sign in directly.
+            Configure this device once for demonstration testing. Any entered email address and
+            full name will bind the device to Chinade PHC.
           </p>
           <div className="grid grid-cols-2 gap-4 pt-2 border-t border-white/15">
             <div>
-              <div className="font-display text-xl font-bold">Staff Verified</div>
-              <div className="text-xs text-emerald-100/80">Matched against OC records</div>
+              <div className="font-display text-xl font-bold">Demo Mode</div>
+              <div className="text-xs text-emerald-100/80">Flexible tester onboarding</div>
             </div>
             <div>
-              <div className="font-display text-xl font-bold">Auto-Assigned</div>
-              <div className="text-xs text-emerald-100/80">Derived from facility registry</div>
+              <div className="font-display text-xl font-bold">Chinade PHC</div>
+              <div className="text-xs text-emerald-100/80">Katagum LGA · Bauchi State</div>
             </div>
           </div>
         </div>
 
         <div className="relative z-10 flex items-center gap-2 text-xs text-emerald-100/80">
           <ShieldCheck className="h-4 w-4 shrink-0" />
-          <span>Device onboarding requires an active staff record enrolled by your OC</span>
+          <span>Temporary demonstration onboarding — production will verify OC staff records</span>
         </div>
       </div>
 
@@ -138,8 +138,8 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               Configure Your Facility
             </h2>
             <p className="mt-1.5 text-xs leading-relaxed text-[#5D6E64] dark:text-[#98AEA1]">
-              You must be registered by your facility&apos;s Officer-in-Charge before configuring
-              this device.
+              Frontend demonstration onboarding: enter any email address and full name to assign
+              this device to <strong>Chinade PHC</strong>.
             </p>
           </div>
 
@@ -149,9 +149,9 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             </div>
             <div className="min-w-0 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
               <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                Automatic Facility Binding
+                Demo Facility Assignment: Chinade PHC
               </div>
-              <div>Your assigned facility will be detected from your registered staff account.</div>
+              <div>Saved locally so onboarding runs once before clinical sign-in.</div>
             </div>
           </div>
 
@@ -165,13 +165,13 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} noValidate className="space-y-4">
             <div>
               <label
                 htmlFor="onb_email"
                 className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
               >
-                Registered Email Address
+                Email Address
               </label>
               <input
                 id="onb_email"
@@ -212,7 +212,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               type="submit"
               className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition"
             >
-              <span>Continue &amp; Verify Staff Record</span>
+              <span>Continue to Chinade PHC Login</span>
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
