@@ -19,6 +19,7 @@
 		}
 	},
 	"packageClassList": [
+		"CapacitorSQLitePlugin",
 		"AppPlugin",
 		"CAPNetworkPlugin",
 		"PreferencesPlugin",
