@@ -62,6 +62,18 @@ function findVaccineAgeStage(vaccineName: string): string | null {
 
 export const encounterRepository = {
   /**
+   * Lists all non-deleted encounters across all patients and facilities.
+   */
+  async listAll(): Promise<Encounter[]> {
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT * FROM encounters
+       WHERE deleted_at IS NULL
+       ORDER BY occurred_at ASC;`
+    );
+    return rows.map(mapEncounterRow);
+  },
+
+  /**
    * Returns a patient's complete longitudinal clinical history across ALL MaKSET facilities.
    */
   async listByPatient(patientId: string): Promise<Encounter[]> {
@@ -82,6 +94,12 @@ export const encounterRepository = {
     return rows.length > 0 ? mapEncounterRow(rows[0]) : null;
   },
 
+  async markAllSynced(): Promise<void> {
+    await sqliteClient.run(
+      `UPDATE encounters SET synced = 1 WHERE synced = 0 AND deleted_at IS NULL;`
+    );
+  },
+
   async saveEncounter(
     encounter: Encounter,
     options: {
@@ -89,6 +107,12 @@ export const encounterRepository = {
       actorId?: string;
       actorName: string;
       motherForNewborn?: Patient;
+      newbornIds?: {
+        id: string;
+        shortId: string;
+        shortIdStatus?: 'local-provisional' | 'confirmed';
+        pin?: string;
+      };
     }
   ): Promise<{ encounter: Encounter; createdNewborn?: Patient }> {
     const now = new Date().toISOString();
@@ -206,6 +230,10 @@ export const encounterRepository = {
         createdNewborn = await insertPatientTx(
           tx,
           {
+            id: options.newbornIds?.id,
+            shortId: options.newbornIds?.shortId,
+            shortIdStatus: options.newbornIds?.shortIdStatus,
+            pin: options.newbornIds?.pin,
             originFacilityId: options.facilityId,
             linkedMotherId: mother.id,
             name: `Baby of ${mother.name}`,

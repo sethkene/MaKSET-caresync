@@ -1,3 +1,4 @@
+import { bootstrapSqliteMigration } from '../db/legacyMigration';
 import { platformKeyProvider } from '../db/platformKeyProvider';
 import { sqliteClient, type SqliteDiagnostics } from '../db/sqliteClient';
 import { adminGeoRepository } from './adminGeoRepository';
@@ -8,6 +9,11 @@ import { outboxRepository } from './outboxRepository';
 import { patientRepository } from './patientRepository';
 import { queueRepository } from './queueRepository';
 import { referralRepository } from './referralRepository';
+import {
+  loadCareSyncStateFromSqlite,
+  persistLocalSyncCompletionToSqlite,
+  resetSqliteDemoDatabase,
+} from './stateHydrator';
 import { surveillanceRepository } from './surveillanceRepository';
 
 export * from './types';
@@ -15,12 +21,16 @@ export {
   adminGeoRepository,
   auditRepository,
   authCacheRepository,
+  bootstrapSqliteMigration,
   encounterRepository,
+  loadCareSyncStateFromSqlite,
   outboxRepository,
   patientRepository,
+  persistLocalSyncCompletionToSqlite,
   platformKeyProvider,
   queueRepository,
   referralRepository,
+  resetSqliteDemoDatabase,
   sqliteClient,
   surveillanceRepository,
 };

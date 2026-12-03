@@ -406,7 +406,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       type="button"
                       onClick={() => {
                         setUsername(acc.username);
-                        setPassword(acc.password);
+                        setPassword(acc.password || 'password');
                         setGuideOpen(false);
                       }}
                       className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
@@ -466,7 +466,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           type="button"
                           onClick={() => {
                             setUsername(stf.username);
-                            setPassword(stf.password);
+                            setPassword(stf.password || 'password');
                             setGuideOpen(false);
                           }}
                           className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"

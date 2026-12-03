@@ -73,19 +73,31 @@ import {
   SurveillanceCaseClassification,
   SurveillanceNotification,
 } from './types/caresync';
+import {
+  adminGeoRepository,
+  auditRepository,
+  authCacheRepository,
+  bootstrapSqliteMigration,
+  encounterRepository,
+  loadCareSyncStateFromSqlite,
+  patientRepository,
+  persistLocalSyncCompletionToSqlite,
+  queueRepository,
+  referralRepository,
+  resetSqliteDemoDatabase,
+  surveillanceRepository,
+} from './repositories';
 import { playAlertChime } from './utils/audio';
 import {
   getInitialNetworkConnected,
   initNativeShell,
-  readNativeStorage,
-  removeNativeStorage,
   subscribeNativeBackButton,
   subscribeNetworkStatus,
   syncNativeStatusBar,
-  writeNativeStorage,
 } from './utils/mobile';
 import {
   createNewPatientIdentifiers,
+  generatePatientUuid,
   getDisplayPatientId,
   isValidNin,
   maskNin,
@@ -158,10 +170,41 @@ export default function App() {
   const [pendingNextRoute, setPendingNextRoute] = useState<ScreenRoute | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const hydratedNativeRef = useRef(false);
+  const sqliteReadyRef = useRef(false);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stackRef = useRef<ScreenRoute[]>(stack);
   const offlineRef = useRef(state.offline);
   const stateRef = useRef<CareSyncState>(state);
+
+  const enqueuePersist = useCallback((task: () => Promise<void>) => {
+    const run = async () => {
+      try {
+        await task();
+      } catch (err) {
+        console.error('[MaKSET SQLite] Persistence operation error:', err);
+      }
+    };
+    writeQueueRef.current = writeQueueRef.current.then(run, run);
+  }, []);
+
+  const resolveFacilityId = useCallback(
+    (cur: CareSyncState, facilityName?: string): string => {
+      const targetName = (facilityName || cur.activeFacility || '').trim().toLowerCase();
+      if (targetName) {
+        const byName = cur.facilities.find(
+          (f) => f.name.trim().toLowerCase() === targetName
+        );
+        if (byName) return byName.id;
+      }
+      return (
+        cur.facilityConfig.facilityId ||
+        cur.facilities[0]?.id ||
+        DEFAULT_FACILITY_CONFIG.facilityId ||
+        'fac-bau-kat-001'
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     stackRef.current = stack;
@@ -178,38 +221,53 @@ export default function App() {
   useEffect(() => {
     let active = true;
     initNativeShell(false);
-    readNativeStorage(STORAGE_KEY).then((raw) => {
-      if (!active) return;
-      hydratedNativeRef.current = true;
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as Partial<CareSyncState>;
-          const res = hydrateCareSyncState(parsed, offlineRef.current);
-          setState(res.state);
-          if (res.invalidStoredFacilityNotice) {
-            setOnboardingNotice(res.invalidStoredFacilityNotice);
+
+    (async () => {
+      try {
+        const migrationReport = await bootstrapSqliteMigration();
+        if (!active) return;
+
+        const cur = stateRef.current;
+        const hydrated = await loadCareSyncStateFromSqlite(offlineRef.current, {
+          position: cur.position,
+          effectiveRole: cur.effectiveRole,
+          activePermissions: cur.activePermissions,
+          staffName: cur.staffName,
+          staffId: cur.staffId,
+          activeAdminAccountId: cur.activeAdminAccountId,
+          viewingFacilityId: cur.viewingFacilityId,
+          adminViewContext: cur.adminViewContext,
+          activeFacility: cur.facilityConfig.configured ? cur.activeFacility : undefined,
+          assistantGranted: cur.assistantGranted,
+        });
+        if (!active) return;
+
+        sqliteReadyRef.current = true;
+        setState(hydrated.state);
+        setSelectedPatientId((prevPid) => {
+          const mapped = migrationReport.patientIdMappings[prevPid] || prevPid;
+          if (hydrated.state.patients.some((p) => p.id === mapped)) {
+            return mapped;
           }
-        } catch {
-          // Ignore malformed native storage
+          return hydrated.state.patients[0]?.id || mapped;
+        });
+        setActiveReferralId((prevRef) =>
+          hydrated.state.referrals.some((r) => r.id === prevRef)
+            ? prevRef
+            : hydrated.state.referrals[0]?.id || ''
+        );
+        if (hydrated.invalidStoredFacilityNotice) {
+          setOnboardingNotice(hydrated.invalidStoredFacilityNotice);
         }
+      } catch (err) {
+        console.error('[MaKSET SQLite] Startup migration/hydration error:', err);
       }
-    });
+    })();
+
     return () => {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    const serialized = JSON.stringify(state);
-    try {
-      window.localStorage.setItem(STORAGE_KEY, serialized);
-    } catch {
-      // Ignore storage write failures
-    }
-    if (hydratedNativeRef.current) {
-      writeNativeStorage(STORAGE_KEY, serialized);
-    }
-  }, [state]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -233,53 +291,63 @@ export default function App() {
 
   const performSync = useCallback(
     (customMessage?: string) => {
+      const cur = stateRef.current;
+      const registeredNames = new Set(cur.facilities.map((f) => f.name));
+      const newNotifications: NotificationItem[] = [];
+      const syncLabel = nowTimeLabel();
       let autoAcceptedCount = 0;
-      setState((prev) => {
-        const registeredNames = new Set(prev.facilities.map((f) => f.name));
-        const newNotifications: NotificationItem[] = [];
 
-        const nextReferrals = prev.referrals.map((r) => {
-          const isRegistered = registeredNames.has(r.to);
-          if (
-            isRegistered &&
-            r.autoAcceptPrompted &&
-            (r.status === 'Queued' || r.status === 'Delivered')
-          ) {
-            autoAcceptedCount += 1;
-            const stamp = nowTimeLabel();
-            newNotifications.push({
-              uid: `notif-auto-${r.id}-${Date.now()}`,
-              kind: 'ref',
-              patientId: r.patientId,
-              patientName: r.patientName,
-              text: `Referral notification automatically accepted by ${r.to}`,
-              read: false,
-              time: stamp,
-            });
-            return {
-              ...r,
-              status: 'Accepted' as const,
-              acceptedAt: r.acceptedAt || stamp,
-            };
-          }
-          if (r.status === 'Queued') {
-            return { ...r, status: 'Delivered' as const };
-          }
-          return r;
-        });
-
-        return {
-          ...prev,
-          offline: false,
-          syncedCount: prev.syncedCount + prev.pendingCount,
-          pendingCount: 0,
-          lastSyncedLabel: nowTimeLabel(),
-          encounters: prev.encounters.map((e) => ({ ...e, synced: true })),
-          referrals: nextReferrals,
-          caseNotifications: prev.caseNotifications.map((c) => ({ ...c, synced: true })),
-          notifications: [...newNotifications, ...prev.notifications],
-        };
+      const nextReferrals = cur.referrals.map((r) => {
+        const isRegistered = registeredNames.has(r.to);
+        if (
+          isRegistered &&
+          r.autoAcceptPrompted &&
+          (r.status === 'Queued' || r.status === 'Delivered')
+        ) {
+          autoAcceptedCount += 1;
+          newNotifications.push({
+            uid: `notif-auto-${r.id}-${Date.now()}`,
+            kind: 'ref',
+            patientId: r.patientId,
+            patientName: r.patientName,
+            text: `Referral notification automatically accepted by ${r.to}`,
+            read: false,
+            time: syncLabel,
+          });
+          return {
+            ...r,
+            status: 'Accepted' as const,
+            acceptedAt: r.acceptedAt || syncLabel,
+          };
+        }
+        if (r.status === 'Queued') {
+          return { ...r, status: 'Delivered' as const };
+        }
+        return r;
       });
+
+      const nextSyncedCount = cur.syncedCount + cur.pendingCount;
+
+      setState((prev) => ({
+        ...prev,
+        offline: false,
+        syncedCount: prev.syncedCount + prev.pendingCount,
+        pendingCount: 0,
+        lastSyncedLabel: syncLabel,
+        encounters: prev.encounters.map((e) => ({ ...e, synced: true })),
+        referrals: nextReferrals,
+        caseNotifications: prev.caseNotifications.map((c) => ({ ...c, synced: true })),
+        notifications: [...newNotifications, ...prev.notifications],
+      }));
+
+      enqueuePersist(() =>
+        persistLocalSyncCompletionToSqlite({
+          nextSyncedCount,
+          lastSyncedLabel: syncLabel,
+          updatedReferrals: nextReferrals,
+          newNotifications,
+        })
+      );
 
       if (autoAcceptedCount > 0) {
         playAlertChime(state.muteSound);
@@ -290,7 +358,7 @@ export default function App() {
         showToast(customMessage || 'All records synced');
       }
     },
-    [showToast, state.muteSound]
+    [enqueuePersist, showToast, state.muteSound]
   );
 
   // Automatic real-connectivity offline/online detection (Capacitor Network + Web)
@@ -542,6 +610,7 @@ export default function App() {
         ward: config.ward,
         address: config.address,
       };
+      const cur = stateRef.current;
       setState((prev) => {
         const oldName = prev.facilityConfig.name;
         const shouldMigrate = (fac: string) =>
@@ -559,13 +628,20 @@ export default function App() {
           auditLog: [`Supreme Admin bound device facility to ${cleanName}`, ...prev.auditLog],
         };
       });
+      enqueuePersist(() =>
+        adminGeoRepository.saveDeviceConfig(nextConfig, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        })
+      );
       showToast(`Device facility bound to ${cleanName}`);
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleCreateFacility = useCallback(
     (payload: Omit<Facility, 'id' | 'isSample'>) => {
+      const cur = stateRef.current;
       const newId = `fac-${Date.now()}`;
       const newFac: Facility = {
         ...payload,
@@ -575,147 +651,208 @@ export default function App() {
       const cleanAdminName = payload.adminName?.trim() || '';
       const cleanAdminEmail = payload.adminEmail?.trim() || '';
 
-      setState((prev) => {
-        let nextAdminAccounts = prev.adminAccounts;
-        let nextStaffList = prev.staffList;
+      let createdAdminAcc: AdminAccount | null = null;
+      let createdOcStaff: CareSyncState['staffList'][number] | null = null;
 
-        if (cleanAdminName && cleanAdminEmail) {
-          const emailPrefix = cleanAdminEmail.split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '');
-          const nameSlug = cleanAdminName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14);
-          const baseUsername = emailPrefix || nameSlug || `facadmin`;
-          const usedUsernames = new Set([
-            ...prev.adminAccounts.map((a) => a.username.toLowerCase()),
-            ...prev.staffList.map((s) => s.username.toLowerCase()),
-          ]);
-          let uniqueUsername = baseUsername;
-          let suffix = 2;
-          while (usedUsernames.has(uniqueUsername.toLowerCase())) {
-            uniqueUsername = `${baseUsername}${suffix}`;
-            suffix += 1;
-          }
-
-          const adminAccountId = `FAD-${String(prev.adminAccounts.length + 1).padStart(4, '0')}`;
-          const newFacilityAdminAccount: AdminAccount = {
-            id: adminAccountId,
-            username: uniqueUsername,
-            password: 'password',
-            name: cleanAdminName,
-            email: cleanAdminEmail,
-            role: 'facility_admin',
-            status: 'Active',
-            assignedStateId: newFac.stateId,
-            assignedLgaId: newFac.lgaId,
-            assignedFacilityId: newId,
-            createdAt: new Date().toISOString().slice(0, 10),
-          };
-
-          const ocStaffId = `OC-${String(prev.staffList.length + 1).padStart(4, '0')}`;
-          const newFacilityOcStaff = {
-            id: ocStaffId,
-            username: `${uniqueUsername}.oc`,
-            password: 'password',
-            name: cleanAdminName,
-            email: cleanAdminEmail,
-            role: 'oc' as const,
-            facilityId: newId,
-            fac: newFac.name,
-            status: 'Active' as const,
-            permissions: defaultPermissionsForRole('oc'),
-          };
-
-          nextAdminAccounts = [...prev.adminAccounts, newFacilityAdminAccount];
-          nextStaffList = [...prev.staffList, newFacilityOcStaff];
+      if (cleanAdminName && cleanAdminEmail) {
+        const emailPrefix = cleanAdminEmail.split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+        const nameSlug = cleanAdminName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14);
+        const baseUsername = emailPrefix || nameSlug || `facadmin`;
+        const usedUsernames = new Set([
+          ...cur.adminAccounts.map((a) => a.username.toLowerCase()),
+          ...cur.staffList.map((s) => s.username.toLowerCase()),
+        ]);
+        let uniqueUsername = baseUsername;
+        let suffix = 2;
+        while (usedUsernames.has(uniqueUsername.toLowerCase())) {
+          uniqueUsername = `${baseUsername}${suffix}`;
+          suffix += 1;
         }
 
-        return {
-          ...prev,
-          facilities: [newFac, ...prev.facilities],
-          adminAccounts: nextAdminAccounts,
-          staffList: nextStaffList,
-          facilityMetrics: {
-            ...prev.facilityMetrics,
-            [newId]: {
-              facilityId: newId,
-              isSampleData: false,
-              periodLabel: 'Newly registered facility',
-              patientsRegistered: 0,
-              clinicalEncounters: 0,
-              opdVisits: 0,
-              ancVisits: 0,
-              immunizations: 0,
-              maternalHealthVisits: 0,
-              childHealthVisits: 0,
-              deliveries: 0,
-              referralsOut: 0,
-              referralsIn: 0,
-              labTests: 0,
-              pharmacyDispensed: 0,
-              reportingPerformancePct: newFac.status === 'Active' ? 100 : 0,
-              monthlyTrend: [
-                { label: 'Jul', opd: 0, anc: 0, imm: 0 },
-                { label: 'Aug', opd: 0, anc: 0, imm: 0 },
-                { label: 'Sep', opd: 0, anc: 0, imm: 0 },
-                { label: 'Oct', opd: 0, anc: 0, imm: 0 },
-              ],
-            },
-          },
-          auditLog: [
-            cleanAdminName
-              ? `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName}) · Facility Admin/OC: ${cleanAdminName}`
-              : `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName})`,
-            ...prev.auditLog,
-          ],
+        const adminAccountId = `FAD-${String(cur.adminAccounts.length + 1).padStart(4, '0')}`;
+        createdAdminAcc = {
+          id: adminAccountId,
+          username: uniqueUsername,
+          password: 'password',
+          name: cleanAdminName,
+          email: cleanAdminEmail,
+          role: 'facility_admin',
+          status: 'Active',
+          assignedStateId: newFac.stateId,
+          assignedLgaId: newFac.lgaId,
+          assignedFacilityId: newId,
+          createdAt: new Date().toISOString().slice(0, 10),
         };
+
+        const ocStaffId = `OC-${String(cur.staffList.length + 1).padStart(4, '0')}`;
+        createdOcStaff = {
+          id: ocStaffId,
+          username: `${uniqueUsername}.oc`,
+          password: 'password',
+          name: cleanAdminName,
+          email: cleanAdminEmail,
+          role: 'oc',
+          facilityId: newId,
+          fac: newFac.name,
+          status: 'Active',
+          permissions: defaultPermissionsForRole('oc'),
+        };
+      }
+
+      const initialMetrics = {
+        facilityId: newId,
+        isSampleData: false,
+        periodLabel: 'Newly registered facility',
+        patientsRegistered: 0,
+        clinicalEncounters: 0,
+        opdVisits: 0,
+        ancVisits: 0,
+        immunizations: 0,
+        maternalHealthVisits: 0,
+        childHealthVisits: 0,
+        deliveries: 0,
+        referralsOut: 0,
+        referralsIn: 0,
+        labTests: 0,
+        pharmacyDispensed: 0,
+        reportingPerformancePct: newFac.status === 'Active' ? 100 : 0,
+        monthlyTrend: [
+          { label: 'Jul', opd: 0, anc: 0, imm: 0 },
+          { label: 'Aug', opd: 0, anc: 0, imm: 0 },
+          { label: 'Sep', opd: 0, anc: 0, imm: 0 },
+          { label: 'Oct', opd: 0, anc: 0, imm: 0 },
+        ],
+      };
+
+      setState((prev) => ({
+        ...prev,
+        facilities: [newFac, ...prev.facilities],
+        adminAccounts: createdAdminAcc
+          ? [...prev.adminAccounts, createdAdminAcc]
+          : prev.adminAccounts,
+        staffList: createdOcStaff ? [...prev.staffList, createdOcStaff] : prev.staffList,
+        facilityMetrics: {
+          ...prev.facilityMetrics,
+          [newId]: initialMetrics,
+        },
+        auditLog: [
+          cleanAdminName
+            ? `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName}) · Facility Admin/OC: ${cleanAdminName}`
+            : `${prev.staffName} registered facility ${newFac.name} (${newFac.lga}, ${newFac.stateName})`,
+          ...prev.auditLog,
+        ],
+      }));
+
+      enqueuePersist(async () => {
+        await adminGeoRepository.createFacility(newFac, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        });
+        await adminGeoRepository.upsertFacilityMetrics(initialMetrics);
+        if (createdAdminAcc) {
+          await authCacheRepository.upsertAccount(
+            {
+              id: createdAdminAcc.id,
+              staffCode: createdAdminAcc.id,
+              username: createdAdminAcc.username,
+              fullName: createdAdminAcc.name,
+              contactEmail: createdAdminAcc.email,
+              role: createdAdminAcc.role,
+              status: createdAdminAcc.status,
+              assignedStateId: createdAdminAcc.assignedStateId,
+              assignedLgaId: createdAdminAcc.assignedLgaId,
+              assignedFacilityId: createdAdminAcc.assignedFacilityId,
+              facilityName: newFac.name,
+              createdAt: createdAdminAcc.createdAt,
+            },
+            createdAdminAcc.password,
+            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+          );
+        }
+        if (createdOcStaff) {
+          await authCacheRepository.upsertAccount(
+            {
+              id: createdOcStaff.id,
+              staffCode: createdOcStaff.id,
+              username: createdOcStaff.username,
+              fullName: createdOcStaff.name,
+              contactEmail: createdOcStaff.email,
+              role: createdOcStaff.role,
+              status: createdOcStaff.status,
+              assignedFacilityId: createdOcStaff.facilityId,
+              facilityName: createdOcStaff.fac,
+              permissions: createdOcStaff.permissions,
+            },
+            createdOcStaff.password,
+            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+          );
+        }
       });
+
       showToast(`Facility registered: ${newFac.name}`);
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleUpdateFacility = useCallback(
     (facilityId: string, updates: Partial<Facility>) => {
-      setState((prev) => {
-        const existing = prev.facilities.find((f) => f.id === facilityId);
-        if (!existing) return prev;
-        const nextName = updates.name?.trim() || existing.name;
-        const isDeviceBound =
-          prev.facilityConfig.facilityId === facilityId ||
-          prev.facilityConfig.name === existing.name;
+      const cur = stateRef.current;
+      const existing = cur.facilities.find((f) => f.id === facilityId);
+      if (!existing) return;
+      const nextName = updates.name?.trim() || existing.name;
+      const isDeviceBound =
+        cur.facilityConfig.facilityId === facilityId ||
+        cur.facilityConfig.name === existing.name;
+      const updatedConfig: FacilityConfig = isDeviceBound
+        ? {
+            ...cur.facilityConfig,
+            name: nextName,
+            type: updates.type || cur.facilityConfig.type,
+            lga: updates.lga || cur.facilityConfig.lga,
+            lgaId: updates.lgaId || cur.facilityConfig.lgaId,
+            stateName: updates.stateName || cur.facilityConfig.stateName,
+            stateId: updates.stateId || cur.facilityConfig.stateId,
+            ward: updates.ward || cur.facilityConfig.ward,
+            code: updates.code || cur.facilityConfig.code,
+            address: updates.address || cur.facilityConfig.address,
+          }
+        : cur.facilityConfig;
 
-        return {
-          ...prev,
-          facilities: prev.facilities.map((f) =>
-            f.id === facilityId ? { ...f, ...updates, name: nextName } : f
-          ),
-          facilityConfig: isDeviceBound
-            ? {
-                ...prev.facilityConfig,
-                name: nextName,
-                type: updates.type || prev.facilityConfig.type,
-                lga: updates.lga || prev.facilityConfig.lga,
-                lgaId: updates.lgaId || prev.facilityConfig.lgaId,
-                stateName: updates.stateName || prev.facilityConfig.stateName,
-                stateId: updates.stateId || prev.facilityConfig.stateId,
-                ward: updates.ward || prev.facilityConfig.ward,
-                code: updates.code || prev.facilityConfig.code,
-                address: updates.address || prev.facilityConfig.address,
-              }
-            : prev.facilityConfig,
-          staffList: prev.staffList.map((s) =>
-            s.facilityId === facilityId || s.fac === existing.name
-              ? { ...s, fac: nextName, facilityId }
-              : s
-          ),
-          auditLog: [`${prev.staffName} updated facility ${nextName}`, ...prev.auditLog],
-        };
+      setState((prev) => ({
+        ...prev,
+        facilities: prev.facilities.map((f) =>
+          f.id === facilityId ? { ...f, ...updates, name: nextName } : f
+        ),
+        facilityConfig: isDeviceBound ? updatedConfig : prev.facilityConfig,
+        staffList: prev.staffList.map((s) =>
+          s.facilityId === facilityId || s.fac === existing.name
+            ? { ...s, fac: nextName, facilityId }
+            : s
+        ),
+        auditLog: [`${prev.staffName} updated facility ${nextName}`, ...prev.auditLog],
+      }));
+
+      enqueuePersist(async () => {
+        await adminGeoRepository.updateFacility(facilityId, { ...updates, name: nextName }, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        });
+        if (isDeviceBound) {
+          await adminGeoRepository.saveDeviceConfig(updatedConfig, {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          });
+        }
       });
+
       showToast('Facility details updated');
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleChangeFacilityStatus = useCallback(
     (facilityId: string, status: FacilityStatus) => {
+      const cur = stateRef.current;
       setState((prev) => {
         const target = prev.facilities.find((f) => f.id === facilityId);
         return {
@@ -729,13 +866,20 @@ export default function App() {
           ],
         };
       });
+      enqueuePersist(() =>
+        adminGeoRepository.changeFacilityStatus(facilityId, status, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        })
+      );
       showToast(`Facility status updated to ${status}`);
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleCreateAdminAccount = useCallback(
     (payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>) => {
+      const cur = stateRef.current;
       const prefixMap: Record<AdminAccount['role'], string> = {
         supreme_admin: 'SUP',
         lga_admin: 'LGA',
@@ -744,7 +888,7 @@ export default function App() {
         ncdc_admin: 'NCD',
         facility_admin: 'FAD',
       };
-      const newId = `${prefixMap[payload.role]}-${String(state.adminAccounts.length + 1).padStart(
+      const newId = `${prefixMap[payload.role]}-${String(cur.adminAccounts.length + 1).padStart(
         4,
         '0'
       )}`;
@@ -754,6 +898,8 @@ export default function App() {
         status: 'Active',
         createdAt: new Date().toISOString().slice(0, 10),
       };
+      const assignedFacName =
+        cur.facilities.find((f) => f.id === account.assignedFacilityId)?.name || '';
       setState((prev) => ({
         ...prev,
         adminAccounts: [...prev.adminAccounts, account],
@@ -762,13 +908,34 @@ export default function App() {
           ...prev.auditLog,
         ],
       }));
+      enqueuePersist(async () => {
+        await authCacheRepository.upsertAccount(
+          {
+            id: account.id,
+            staffCode: account.id,
+            username: account.username,
+            fullName: account.name,
+            contactEmail: account.email,
+            role: account.role,
+            status: account.status,
+            assignedStateId: account.assignedStateId,
+            assignedLgaId: account.assignedLgaId,
+            assignedFacilityId: account.assignedFacilityId,
+            facilityName: assignedFacName,
+            createdAt: account.createdAt,
+          },
+          payload.password,
+          { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+        );
+      });
       showToast(`Admin account created: @${account.username}`);
     },
-    [showToast, state.adminAccounts.length]
+    [enqueuePersist, showToast]
   );
 
   const handleSetAdminStatus = useCallback(
     (adminId: string, status: StaffStatus) => {
+      const cur = stateRef.current;
       setState((prev) => ({
         ...prev,
         adminAccounts: prev.adminAccounts.map((a) =>
@@ -776,9 +943,15 @@ export default function App() {
         ),
         auditLog: [`${prev.staffName} updated admin ${adminId} status to ${status}`, ...prev.auditLog],
       }));
+      enqueuePersist(() =>
+        authCacheRepository.setAccountStatus(adminId, status, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        })
+      );
       showToast(`Administrative account status: ${status}`);
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleUpdateSurveillanceCase = useCallback(
@@ -791,37 +964,60 @@ export default function App() {
         note?: string;
       }
     ) => {
+      const cur = stateRef.current;
+      const existing = cur.surveillanceNotifications.find((n) => n.id === id);
       const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nextClass = updates.caseClassification || existing?.caseClassification;
+      const nextInv = updates.investigationStatus || existing?.investigationStatus;
+      const nextConf = updates.confirmationStatus || existing?.confirmationStatus;
+      const actionSummary = `Updated: ${nextClass} · ${nextInv} · ${nextConf}${
+        updates.note ? ` — ${updates.note}` : ''
+      }`;
+      const actorLabel = `${cur.staffName} (${ROLE_LABELS[cur.position]})`;
+
       setState((prev) => ({
         ...prev,
         surveillanceNotifications: prev.surveillanceNotifications.map((n) => {
           if (n.id !== id) return n;
-          const nextClass = updates.caseClassification || n.caseClassification;
-          const nextInv = updates.investigationStatus || n.investigationStatus;
-          const nextConf = updates.confirmationStatus || n.confirmationStatus;
-          const actionSummary = `Updated: ${nextClass} · ${nextInv} · ${nextConf}${
-            updates.note ? ` — ${updates.note}` : ''
-          }`;
           return {
             ...n,
-            caseClassification: nextClass,
-            investigationStatus: nextInv,
-            confirmationStatus: nextConf,
+            caseClassification: nextClass || n.caseClassification,
+            investigationStatus: nextInv || n.investigationStatus,
+            confirmationStatus: nextConf || n.confirmationStatus,
             isNewAlert: nextInv === 'Closed' ? false : n.isNewAlert,
             history: [
               ...n.history,
               {
                 time: stamp,
-                actor: `${prev.staffName} (${ROLE_LABELS[prev.position]})`,
+                actor: actorLabel,
                 action: actionSummary,
               },
             ],
           };
         }),
       }));
+
+      enqueuePersist(() =>
+        surveillanceRepository.updateSurveillanceCase(
+          id,
+          {
+            caseClassification: nextClass,
+            investigationStatus: nextInv,
+            confirmationStatus: nextConf,
+            isNewAlert: nextInv === 'Closed' ? false : undefined,
+            historyAction: actionSummary,
+          },
+          {
+            actorId: cur.staffId,
+            actorName: actorLabel,
+            facilityId: existing?.facilityId,
+            displayTime: stamp,
+          }
+        )
+      );
       showToast(`Case ${id} investigation updated`);
     },
-    [showToast]
+    [enqueuePersist, showToast]
   );
 
   const handleOpenFacilityPreview = useCallback((facilityId: string) => {
@@ -894,6 +1090,7 @@ export default function App() {
   }, []);
 
   const handleClearDeviceFacility = useCallback(() => {
+    const cur = stateRef.current;
     setState((prev) => ({
       ...prev,
       facilityConfig: { ...UNCONFIGURED_FACILITY_CONFIG },
@@ -903,9 +1100,15 @@ export default function App() {
         ...prev.auditLog,
       ],
     }));
+    enqueuePersist(() =>
+      adminGeoRepository.clearDeviceConfig({
+        actorId: cur.staffId,
+        actorName: cur.staffName,
+      })
+    );
     setOnboardingNotice(null);
     showToast('Device facility assignment cleared. Clinical onboarding will prompt on next clinical sign-in.');
-  }, [showToast]);
+  }, [enqueuePersist, showToast]);
 
   const handleVerifyOnboarding = useCallback(
     (
@@ -926,12 +1129,18 @@ export default function App() {
           ...prev.auditLog,
         ],
       }));
+      enqueuePersist(() =>
+        adminGeoRepository.saveDeviceConfig(result.facilityConfig, {
+          actorId: result.staff.id,
+          actorName: result.staff.name,
+        })
+      );
       setOnboardingNotice(null);
       showToast(`Device configured for ${result.facility.name}`);
       setStack(['login']);
       return { ok: true, facilityName: result.facility.name };
     },
-    [showToast, state]
+    [enqueuePersist, showToast, state]
   );
 
   const handleSignIn = useCallback(
@@ -1013,26 +1222,29 @@ export default function App() {
 
   const handlePromptAutoAccept = useCallback(
     (referralId: string) => {
-      const ref = state.referrals.find((r) => r.id === referralId);
+      const cur = stateRef.current;
+      const ref = cur.referrals.find((r) => r.id === referralId);
       if (!ref) return;
-      const isRegistered = state.facilities.some((f) => f.name === ref.to);
+      const isRegistered = cur.facilities.some((f) => f.name === ref.to);
       if (!isRegistered) {
         showToast(`${ref.to} is not registered on MaKSET.`);
         return;
       }
 
-      if (state.offline) {
+      if (cur.offline) {
         setState((prev) => ({
           ...prev,
           referrals: prev.referrals.map((r) =>
             r.id === referralId ? { ...r, autoAcceptPrompted: true } : r
           ),
         }));
+        enqueuePersist(() => referralRepository.promptAutoAccept(referralId));
         showToast('Offline: Auto-accept prompt queued and will trigger when online.');
         return;
       }
 
       const stamp = nowTimeLabel();
+      const notifyMsg = `Referral notification automatically accepted by ${ref.to}`;
       setState((prev) => ({
         ...prev,
         referrals: prev.referrals.map((r) =>
@@ -1051,28 +1263,39 @@ export default function App() {
             kind: 'ref',
             patientId: ref.patientId,
             patientName: ref.patientName,
-            text: `Referral notification automatically accepted by ${ref.to}`,
+            text: notifyMsg,
             read: false,
             time: stamp,
           },
           ...prev.notifications,
         ],
       }));
-      playAlertChime(state.muteSound);
-      showToast(`Referral notification automatically accepted by ${ref.to}`);
+      enqueuePersist(() =>
+        referralRepository.acceptReferral(referralId, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+          facilityId: resolveFacilityId(cur, ref.to),
+          displayTime: stamp,
+          notifyMessage: notifyMsg,
+        })
+      );
+      playAlertChime(cur.muteSound);
+      showToast(notifyMsg);
     },
-    [showToast, state.facilities, state.muteSound, state.offline, state.referrals]
+    [enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleStartEncounterType = useCallback(
     (type: EncounterType) => {
+      const cur = stateRef.current;
       const hasLab = (ENCOUNTER_FLAGS[type] || 'LDR').includes('L');
       const newDraft: Encounter = {
         uid: `enc-${Date.now()}`,
         patientId: currentPatient.id,
+        facilityId: resolveFacilityId(cur),
         type,
         time: nowTimeLabel(),
-        recordedBy: state.staffName,
+        recordedBy: cur.staffName,
         complaint: '',
         labs: [],
         results: [],
@@ -1082,7 +1305,7 @@ export default function App() {
         rxStatus: '',
         outcome: '',
         notes: '',
-        synced: !state.offline,
+        synced: !cur.offline,
         status: '',
         stage: hasLab ? 1 : 2,
         extra: {},
@@ -1090,11 +1313,21 @@ export default function App() {
       setDraftEncounter(newDraft);
       navigate('encounter');
     },
-    [currentPatient.id, navigate, state.offline, state.staffName]
+    [currentPatient.id, navigate, resolveFacilityId]
   );
 
   const handleSendLabOrder = useCallback(
     (tests: string[], updatedDraft: Encounter) => {
+      const cur = stateRef.current;
+      const facilityId = resolveFacilityId(cur);
+      const labUid = `lab-${Date.now()}`;
+      const createdAt = nowTimeLabel();
+      const draftToPersist: Encounter = {
+        ...updatedDraft,
+        facilityId: updatedDraft.facilityId || facilityId,
+        status: 'open',
+      };
+
       setDraftEncounter(updatedDraft);
       setState((prev) => {
         const exists = prev.encounters.some((e) => e.uid === updatedDraft.uid);
@@ -1106,28 +1339,55 @@ export default function App() {
           encounters: nextEncounters,
           labQueue: [
             {
-              uid: `lab-${Date.now()}`,
+              uid: labUid,
               patientId: currentPatient.id,
               patientName: currentPatient.name,
               tests: tests.join(', '),
               items: tests,
               encounterUid: updatedDraft.uid,
-              createdAt: nowTimeLabel(),
+              createdAt,
             },
             ...prev.labQueue,
           ],
           pendingCount: prev.pendingCount + 1,
         };
       });
+
+      enqueuePersist(async () => {
+        const existingEnc = await encounterRepository.findById(draftToPersist.uid);
+        if (!existingEnc || existingEnc.status === 'open') {
+          await encounterRepository.saveEncounter(draftToPersist, {
+            facilityId,
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          });
+        }
+        await queueRepository.createLabOrder({
+          id: labUid,
+          encounterId: draftToPersist.uid,
+          patientId: currentPatient.id,
+          patientName: currentPatient.name,
+          facilityId,
+          items: tests,
+          displayCreatedAt: createdAt,
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        });
+        await adminGeoRepository.setSetting('pendingCount', cur.pendingCount + 1);
+      });
+
       showToast('Lab order sent. The laboratory is alerted.');
     },
-    [currentPatient.id, currentPatient.name, showToast]
+    [currentPatient.id, currentPatient.name, enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleSaveAndWaitForLab = useCallback(
     (updatedDraft: Encounter) => {
+      const cur = stateRef.current;
+      const facilityId = resolveFacilityId(cur);
       const openRecord: Encounter = {
         ...updatedDraft,
+        facilityId: updatedDraft.facilityId || facilityId,
         status: 'open',
         stage: 1,
         synced: false,
@@ -1143,11 +1403,19 @@ export default function App() {
           pendingCount: prev.pendingCount + 1,
         };
       });
+      enqueuePersist(async () => {
+        await encounterRepository.saveEncounter(openRecord, {
+          facilityId,
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        });
+        await adminGeoRepository.setSetting('pendingCount', cur.pendingCount + 1);
+      });
       setDraftEncounter(null);
       showToast('Encounter saved. You will be notified when lab results arrive.');
       setStack(['home']);
     },
-    [showToast]
+    [enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleSendPharmacyOrder = useCallback(
@@ -1160,9 +1428,19 @@ export default function App() {
         showToast('Add at least one medication before sending to pharmacy.');
         return;
       }
+      const cur = stateRef.current;
+      const facilityId = resolveFacilityId(cur);
+      const phUid = `ph-${Date.now()}`;
+      const createdAt = nowTimeLabel();
       const labels = orders.map((o) => o.displayLabel);
       const queuePatientName =
         target === 'newborn' ? `${currentPatient.name} (Newborn)` : currentPatient.name;
+      const draftToPersist: Encounter = {
+        ...updatedDraft,
+        facilityId: updatedDraft.facilityId || facilityId,
+        status: 'open',
+      };
+
       setDraftEncounter(updatedDraft);
       setState((prev) => {
         const exists = prev.encounters.some((e) => e.uid === updatedDraft.uid);
@@ -1174,56 +1452,85 @@ export default function App() {
           encounters: nextEncounters,
           pharmQueue: [
             {
-              uid: `ph-${Date.now()}`,
+              uid: phUid,
               patientId: currentPatient.id,
               patientName: queuePatientName,
               meds: labels.join('; '),
               items: labels,
               medicationOrders: orders,
               encounterUid: updatedDraft.uid,
-              createdAt: nowTimeLabel(),
+              createdAt,
             },
             ...prev.pharmQueue,
           ],
           pendingCount: prev.pendingCount + 1,
         };
       });
+
+      enqueuePersist(async () => {
+        const existingEnc = await encounterRepository.findById(draftToPersist.uid);
+        if (!existingEnc || existingEnc.status === 'open') {
+          await encounterRepository.saveEncounter(draftToPersist, {
+            facilityId,
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          });
+        }
+        await queueRepository.createPharmacyOrder({
+          id: phUid,
+          encounterId: draftToPersist.uid,
+          patientId: currentPatient.id,
+          patientName: queuePatientName,
+          facilityId,
+          targetRecipient: target,
+          medicationOrders: orders,
+          displayCreatedAt: createdAt,
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+        });
+        await adminGeoRepository.setSetting('pendingCount', cur.pendingCount + 1);
+      });
+
       showToast(
         target === 'newborn'
           ? 'Newborn medication order sent to pharmacy. Pharmacy is alerted.'
           : 'Prescription sent to pharmacy. Pharmacy is alerted.'
       );
     },
-    [currentPatient.id, currentPatient.name, showToast]
+    [currentPatient.id, currentPatient.name, enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleCompleteEncounter = useCallback(
     (finalDraft: Encounter) => {
-      let toastMsg = state.offline
+      const cur = stateRef.current;
+      const facilityId = resolveFacilityId(cur);
+      let toastMsg = cur.offline
         ? 'Saved offline on this device. Will sync when online.'
         : 'Encounter saved and synced.';
       const isLiveBirth =
         finalDraft.type === 'Labour/Delivery' &&
         finalDraft.extra?.['Newborn outcome'] === 'Live birth';
       const newbornIds = isLiveBirth
-        ? createNewPatientIdentifiers(state.patients)
+        ? createNewPatientIdentifiers(cur.patients)
         : null;
+
+      const recordToSave: Encounter = {
+        ...finalDraft,
+        facilityId: finalDraft.facilityId || facilityId,
+        status: '',
+        synced: !cur.offline,
+      };
 
       setState((prev) => {
         const nextPatients = [...prev.patients];
         if (isLiveBirth && newbornIds) {
-          const safeIds = prev.patients.some((p) => p.shortId === newbornIds.shortId)
-            ? {
-                ...newbornIds,
-                shortId: createNewPatientIdentifiers(prev.patients).shortId,
-              }
-            : newbornIds;
           nextPatients.push({
-            id: safeIds.id,
-            uuid: safeIds.uuid,
-            shortId: safeIds.shortId,
-            shortIdStatus: safeIds.shortIdStatus,
+            id: newbornIds.id,
+            uuid: newbornIds.uuid,
+            shortId: newbornIds.shortId,
+            shortIdStatus: newbornIds.shortIdStatus,
             linkedMotherId: currentPatient.id,
+            facilityId,
             name: `Baby of ${currentPatient.name}`,
             sex: finalDraft.extra?.['Newborn sex'] || 'Unknown',
             age: '0 days',
@@ -1234,10 +1541,6 @@ export default function App() {
             pin: '1234',
           });
         }
-        const recordToSave: Encounter = {
-          ...finalDraft,
-          synced: !prev.offline,
-        };
         const exists = prev.encounters.some((e) => e.uid === recordToSave.uid);
         const nextEncounters = exists
           ? prev.encounters.map((e) => (e.uid === recordToSave.uid ? recordToSave : e))
@@ -1252,6 +1555,22 @@ export default function App() {
         };
       });
 
+      enqueuePersist(async () => {
+        await encounterRepository.saveEncounter(recordToSave, {
+          facilityId,
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+          motherForNewborn: isLiveBirth ? currentPatient : undefined,
+          newbornIds: newbornIds ? { ...newbornIds, pin: '1234' } : undefined,
+        });
+        if (!cur.offline) {
+          await encounterRepository.markAllSynced();
+          await adminGeoRepository.setSetting('syncedCount', cur.syncedCount + 1);
+        } else {
+          await adminGeoRepository.setSetting('pendingCount', cur.pendingCount + 1);
+        }
+      });
+
       if (isLiveBirth && newbornIds) {
         toastMsg = `Saved. Linked newborn record created (MaKSET ID ${newbornIds.shortId}).`;
       }
@@ -1261,27 +1580,25 @@ export default function App() {
       setStack(['home', 'search', 'profile']);
     },
     [
-      currentPatient.address,
-      currentPatient.id,
-      currentPatient.name,
-      currentPatient.ward,
+      currentPatient,
+      enqueuePersist,
+      resolveFacilityId,
       showToast,
-      state.offline,
-      state.patients,
     ]
   );
 
   const handleTaskSubmit = useCallback(
     (entries: string[]) => {
       if (!activeTask) return;
+      const cur = stateRef.current;
       const isLab = activeTask.kind === 'lab';
+      const task = isLab
+        ? cur.labQueue.find((t) => t.uid === activeTask.uid)
+        : cur.pharmQueue.find((t) => t.uid === activeTask.uid);
+      if (!task) return;
+      const stamp = nowTimeLabel();
 
       setState((prev) => {
-        const task = isLab
-          ? prev.labQueue.find((t) => t.uid === activeTask.uid)
-          : prev.pharmQueue.find((t) => t.uid === activeTask.uid);
-        if (!task) return prev;
-
         const nextEncounters = prev.encounters.map((e) => {
           if (e.uid !== task.encounterUid) return e;
           if (isLab) {
@@ -1307,7 +1624,7 @@ export default function App() {
             encounterUid: task.encounterUid,
             text: `${isLab ? 'Result' : 'Pharmacy'}: ${entries.join('; ')}`,
             read: false,
-            time: nowTimeLabel(),
+            time: stamp,
           },
           ...prev.notifications,
         ];
@@ -1327,7 +1644,50 @@ export default function App() {
         };
       });
 
-      playAlertChime(state.muteSound);
+      enqueuePersist(async () => {
+        if (isLab) {
+          const parsedResults = task.items.map((testName, idx) => {
+            const entry = entries[idx] || '';
+            const rawOutcome = entry.slice(testName.length + 2).trim();
+            let resultStatus: 'Negative' | 'Positive' | 'Recorded' = 'Recorded';
+            if (rawOutcome.startsWith('Negative')) resultStatus = 'Negative';
+            else if (rawOutcome.startsWith('Positive')) resultStatus = 'Positive';
+            const matchVal = rawOutcome.match(/\((.+)\)$/);
+            return {
+              testName,
+              resultStatus,
+              resultValue: matchVal ? matchVal[1] : rawOutcome || resultStatus,
+            };
+          });
+          await queueRepository.completeLabOrder(task.uid, parsedResults, {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+            displayTime: stamp,
+          });
+        } else {
+          const pharmTask = cur.pharmQueue.find((t) => t.uid === activeTask.uid);
+          const parsedStatuses = task.items.map((label, idx) => {
+            const entry = entries[idx] || '';
+            const rawStatus = entry.slice(label.length + 2).trim();
+            const status: 'Fully dispensed' | 'Partially dispensed' | 'Not available' =
+              rawStatus === 'Partially dispensed' || rawStatus === 'Not available'
+                ? rawStatus
+                : 'Fully dispensed';
+            return {
+              medicationOrderId: pharmTask?.medicationOrders?.[idx]?.id,
+              displayLabel: label,
+              status,
+            };
+          });
+          await queueRepository.completePharmacyOrder(task.uid, parsedStatuses, {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+            displayTime: stamp,
+          });
+        }
+      });
+
+      playAlertChime(cur.muteSound);
       showToast(
         isLab
           ? 'Lab results sent. The clinician has been notified.'
@@ -1336,29 +1696,39 @@ export default function App() {
       setActiveTask(null);
       goBack();
     },
-    [activeTask, goBack, showToast, state.muteSound]
+    [activeTask, enqueuePersist, goBack, showToast]
   );
 
   const handleOpenReadyEncounter = useCallback(
     (encounterUid: string) => {
-      const enc = state.encounters.find((e) => e.uid === encounterUid);
+      const cur = stateRef.current;
+      const enc = cur.encounters.find((e) => e.uid === encounterUid);
       if (!enc) return;
+      const matchingNotifs = cur.notifications.filter((n) => n.encounterUid === encounterUid);
       setState((prev) => ({
         ...prev,
         notifications: prev.notifications.map((n) =>
           n.encounterUid === encounterUid ? { ...n, read: true } : n
         ),
       }));
+      if (matchingNotifs.length > 0) {
+        enqueuePersist(async () => {
+          for (const n of matchingNotifs) {
+            await queueRepository.markNotificationRead(n.uid);
+          }
+        });
+      }
       setSelectedPatientId(enc.patientId);
       setDraftEncounter({ ...enc, stage: 2 });
       navigate('encounter', false, enc.patientId);
     },
-    [navigate, state.encounters]
+    [enqueuePersist, navigate]
   );
 
   const handleOpenNotification = useCallback(
     (uid: string) => {
-      const notif = state.notifications.find((n) => n.uid === uid);
+      const cur = stateRef.current;
+      const notif = cur.notifications.find((n) => n.uid === uid);
       if (!notif) return;
       setState((prev) => ({
         ...prev,
@@ -1366,8 +1736,9 @@ export default function App() {
           n.uid === uid ? { ...n, read: true } : n
         ),
       }));
+      enqueuePersist(() => queueRepository.markNotificationRead(uid));
       setSelectedPatientId(notif.patientId);
-      const enc = state.encounters.find((e) => e.uid === notif.encounterUid);
+      const enc = cur.encounters.find((e) => e.uid === notif.encounterUid);
       if (enc && enc.status === 'open' && notif.kind === 'lab') {
         setDraftEncounter({ ...enc, stage: 2 });
         navigate('encounter', false, notif.patientId);
@@ -1376,12 +1747,13 @@ export default function App() {
         navigate('profile', false, notif.patientId);
       }
     },
-    [navigate, state.encounters, state.notifications]
+    [enqueuePersist, navigate]
   );
 
   const handleUpdatePatientNin = useCallback(
     (patientId: string, rawNin: string): boolean => {
-      if (!state.activePermissions.patients || isAdminRole(state.position)) {
+      const cur = stateRef.current;
+      if (!cur.activePermissions.patients || isAdminRole(cur.position)) {
         showToast('You are not authorized to add or update a patient NIN.');
         return false;
       }
@@ -1392,13 +1764,13 @@ export default function App() {
         return false;
       }
 
-      const targetPatient = state.patients.find((p) => p.id === patientId);
+      const targetPatient = cur.patients.find((p) => p.id === patientId);
       if (!targetPatient) {
         showToast('Patient record not found.');
         return false;
       }
 
-      const existingOwner = state.patients.find(
+      const existingOwner = cur.patients.find(
         (p) => p.id !== patientId && p.nin === cleanNin
       );
       if (existingOwner) {
@@ -1435,14 +1807,26 @@ export default function App() {
         ],
       }));
 
+      enqueuePersist(async () => {
+        await patientRepository.updatePatientNin(patientId, cleanNin, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+          facilityId: resolveFacilityId(cur),
+        });
+        await adminGeoRepository.setSetting(
+          cur.offline ? 'pendingCount' : 'syncedCount',
+          cur.offline ? cur.pendingCount + 1 : cur.syncedCount + 1
+        );
+      });
+
       showToast(
-        state.offline
+        cur.offline
           ? `Patient NIN ${actionVerb} locally. Will sync when online.`
           : `Patient NIN ${actionVerb} on profile.`
       );
       return true;
     },
-    [showToast, state.activePermissions.patients, state.offline, state.patients, state.position]
+    [enqueuePersist, resolveFacilityId, showToast]
   );
 
   if (currentScreen === 'splash') {
@@ -1633,15 +2017,16 @@ export default function App() {
     ].includes(currentScreen);
 
   const resetDemoDataHandler = () => {
-    window.localStorage.removeItem(STORAGE_KEY);
-    removeNativeStorage(STORAGE_KEY);
-    const fresh = createInitialState();
-    setState(fresh);
     setOnboardingNotice(null);
-    setSelectedPatientId(fresh.patients[0].id);
     setDraftEncounter(null);
-    setStack([getPostSplashRoute(fresh.facilityConfig)]);
-    showToast('Local data restored to initial unconfigured state');
+    enqueuePersist(async () => {
+      const fresh = await resetSqliteDemoDatabase(offlineRef.current);
+      setState(fresh);
+      setSelectedPatientId(fresh.patients[0]?.id || '');
+      setActiveReferralId(fresh.referrals[0]?.id || '');
+      setStack([getPostSplashRoute(fresh.facilityConfig)]);
+    });
+    showToast('Local SQLite database restored to initial unconfigured state');
   };
 
   return (
@@ -1662,13 +2047,17 @@ export default function App() {
       onNavigate={(r, reset) => navigate(r, reset)}
       onSyncNow={handleSyncNow}
       onToggleMute={() => {
+        const nextMute = !stateRef.current.muteSound;
         setState((prev) => ({ ...prev, muteSound: !prev.muteSound }));
-        showToast(state.muteSound ? 'Alert sound enabled' : 'Alert sound muted');
+        enqueuePersist(() => adminGeoRepository.setSetting('muteSound', nextMute));
+        showToast(nextMute ? 'Alert sound muted' : 'Alert sound enabled');
       }}
       onToggleNinGate={() => {
+        const nextGate = !stateRef.current.ninGateEnabled;
         setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
+        enqueuePersist(() => adminGeoRepository.setSetting('ninGateEnabled', nextGate));
         showToast(
-          !state.ninGateEnabled
+          nextGate
             ? 'NIN biometric verification gate enabled'
             : 'NIN biometric verification gate disabled'
         );
@@ -1703,28 +2092,39 @@ export default function App() {
           onCreateAdminAccount={handleCreateAdminAccount}
           onSetAdminStatus={handleSetAdminStatus}
           onSetStaffStatus={(staffId, status) => {
+            const cur = stateRef.current;
             setState((prev) => ({
               ...prev,
               staffList: prev.staffList.map((s) =>
                 s.id === staffId ? { ...s, status } : s
               ),
             }));
-            const target = state.staffList.find((s) => s.id === staffId);
+            enqueuePersist(() =>
+              authCacheRepository.setAccountStatus(staffId, status, {
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+              })
+            );
+            const target = cur.staffList.find((s) => s.id === staffId);
             showToast(`${target?.name || 'Account'}: ${status}`);
           }}
           onBindDeviceFacility={handleAdminSaveFacilityConfig}
           onClearDeviceFacility={handleClearDeviceFacility}
           onToggleNinGate={() => {
+            const nextGate = !stateRef.current.ninGateEnabled;
             setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
+            enqueuePersist(() => adminGeoRepository.setSetting('ninGateEnabled', nextGate));
             showToast(
-              !state.ninGateEnabled
+              nextGate
                 ? 'NIN biometric verification gate enabled'
                 : 'NIN biometric verification gate disabled'
             );
           }}
           onToggleMute={() => {
+            const nextMute = !stateRef.current.muteSound;
             setState((prev) => ({ ...prev, muteSound: !prev.muteSound }));
-            showToast(state.muteSound ? 'Alert sound enabled' : 'Alert sound muted');
+            enqueuePersist(() => adminGeoRepository.setSetting('muteSound', nextMute));
+            showToast(nextMute ? 'Alert sound muted' : 'Alert sound enabled');
           }}
           onUpdateSurveillanceCase={handleUpdateSurveillanceCase}
           onResetDemoData={resetDemoDataHandler}
@@ -1776,13 +2176,20 @@ export default function App() {
             currentScreen={currentScreen}
             onNavigate={(r, reset) => navigate(r, reset)}
             onSetStaffStatus={(staffId, status) => {
+              const cur = stateRef.current;
               setState((prev) => ({
                 ...prev,
                 staffList: prev.staffList.map((s) =>
                   s.id === staffId ? { ...s, status } : s
                 ),
               }));
-              const target = state.staffList.find((s) => s.id === staffId);
+              enqueuePersist(() =>
+                authCacheRepository.setAccountStatus(staffId, status, {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                })
+              );
+              const target = cur.staffList.find((s) => s.id === staffId);
               showToast(`${target?.name || 'Account'}: ${status}`);
             }}
           />
@@ -1794,9 +2201,11 @@ export default function App() {
           onNavigate={(r, reset) => navigate(r, reset)}
           onSelectService={() => navigate('search')}
           onAcceptReferral={(refId) => {
-            const ref = state.referrals.find((r) => r.id === refId);
+            const cur = stateRef.current;
+            const ref = cur.referrals.find((r) => r.id === refId);
             if (!ref) return;
             const stamp = nowTimeLabel();
+            const msg = `Referral accepted by ${ref.to}`;
             setState((prev) => ({
               ...prev,
               referrals: prev.referrals.map((r) =>
@@ -1808,13 +2217,22 @@ export default function App() {
                   kind: 'ref',
                   patientId: ref.patientId,
                   patientName: ref.patientName,
-                  text: `Referral accepted by ${ref.to}`,
+                  text: msg,
                   read: false,
                   time: stamp,
                 },
                 ...prev.notifications,
               ],
             }));
+            enqueuePersist(() =>
+              referralRepository.acceptReferral(refId, {
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+                facilityId: resolveFacilityId(cur, ref.to),
+                displayTime: stamp,
+                notifyMessage: msg,
+              })
+            );
             showToast(`Accepted. ${ref.from} is notified.`);
           }}
           onOpenReferralOutcome={(refId) => {
@@ -1845,38 +2263,68 @@ export default function App() {
           existingPatients={state.patients}
           ninGateEnabled={state.ninGateEnabled}
           onSavePatient={(patientData) => {
-            const ids = createNewPatientIdentifiers(state.patients);
+            const cur = stateRef.current;
+            const ids = createNewPatientIdentifiers(cur.patients);
             const cleanNin = normalizeNin(patientData.nin);
-            setState((prev) => {
-              const safeShortId = prev.patients.some((p) => p.shortId === ids.shortId)
-                ? createNewPatientIdentifiers(prev.patients).shortId
-                : ids.shortId;
-              const newPatient: CareSyncState['patients'][number] = {
-                ...patientData,
+            const facilityId = resolveFacilityId(cur);
+            const newPatient: CareSyncState['patients'][number] = {
+              ...patientData,
+              id: ids.id,
+              uuid: ids.uuid,
+              shortId: ids.shortId,
+              shortIdStatus: ids.shortIdStatus,
+              facilityId,
+              nin: cleanNin || undefined,
+            };
+
+            setState((prev) => ({
+              ...prev,
+              patients: [...prev.patients, newPatient],
+              verifiedPatients: { ...prev.verifiedPatients, [ids.id]: true },
+              pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+              syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
+              auditLog: [
+                `${prev.staffName} registered ${newPatient.name} (ID ${ids.shortId})${
+                  cleanNin ? ` · NIN ${maskNin(cleanNin)}` : ''
+                }`,
+                ...prev.auditLog,
+              ],
+            }));
+
+            enqueuePersist(async () => {
+              await patientRepository.registerPatient({
                 id: ids.id,
-                uuid: ids.uuid,
-                shortId: safeShortId,
+                shortId: ids.shortId,
                 shortIdStatus: ids.shortIdStatus,
+                originFacilityId: facilityId,
+                name: newPatient.name,
+                sex: newPatient.sex,
+                age: newPatient.age,
+                dob: newPatient.dob,
+                phone: newPatient.phone,
+                ward: newPatient.ward,
+                address: newPatient.address,
+                allergies: newPatient.allergies,
+                bloodGroup: newPatient.bloodGroup,
                 nin: cleanNin || undefined,
-              };
-              return {
-                ...prev,
-                patients: [...prev.patients, newPatient],
-                verifiedPatients: { ...prev.verifiedPatients, [ids.id]: true },
-                pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
-                syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
-                auditLog: [
-                  `${prev.staffName} registered ${newPatient.name} (ID ${safeShortId})${
-                    cleanNin ? ` · NIN ${maskNin(cleanNin)}` : ''
-                  }`,
-                  ...prev.auditLog,
-                ],
-              };
+                pin: patientData.pin,
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+              });
+              await adminGeoRepository.setSetting('verifiedPatients', {
+                ...cur.verifiedPatients,
+                [ids.id]: true,
+              });
+              await adminGeoRepository.setSetting(
+                cur.offline ? 'pendingCount' : 'syncedCount',
+                cur.offline ? cur.pendingCount + 1 : cur.syncedCount + 1
+              );
             });
+
             setSelectedPatientId(ids.id);
             setProfileTab('Summary');
             showToast(
-              state.offline
+              cur.offline
                 ? `Patient saved offline (ID ${ids.shortId}). Pending sync.`
                 : `Patient registered (MaKSET ID ${ids.shortId}).`
             );
@@ -1896,12 +2344,16 @@ export default function App() {
           patient={currentPatient}
           offline={state.offline}
           onVerified={(method, emergencyReason) => {
+            const cur = stateRef.current;
+            const nextVerified = { ...cur.verifiedPatients, [currentPatient.id]: true };
+            const nextOverrides = emergencyReason
+              ? { ...cur.emergencyOverrides, [currentPatient.id]: emergencyReason }
+              : cur.emergencyOverrides;
+
             setState((prev) => ({
               ...prev,
-              verifiedPatients: { ...prev.verifiedPatients, [currentPatient.id]: true },
-              emergencyOverrides: emergencyReason
-                ? { ...prev.emergencyOverrides, [currentPatient.id]: emergencyReason }
-                : prev.emergencyOverrides,
+              verifiedPatients: nextVerified,
+              emergencyOverrides: nextOverrides,
               auditLog: [
                 `${emergencyReason ? 'EMERGENCY override: ' : ''}${prev.staffName} opened ${
                   currentPatient.name
@@ -1909,6 +2361,22 @@ export default function App() {
                 ...prev.auditLog,
               ],
             }));
+
+            enqueuePersist(async () => {
+              await patientRepository.recordVerificationEvent({
+                patientId: currentPatient.id,
+                facilityId: resolveFacilityId(cur),
+                staffId: cur.staffId,
+                staffName: cur.staffName,
+                method,
+                emergencyReason,
+              });
+              await adminGeoRepository.setSetting('verifiedPatients', nextVerified);
+              if (emergencyReason) {
+                await adminGeoRepository.setSetting('emergencyOverrides', nextOverrides);
+              }
+            });
+
             showToast(
               emergencyReason ? 'Emergency access granted and logged.' : 'Identity confirmed'
             );
@@ -1948,6 +2416,8 @@ export default function App() {
           state={state}
           patient={currentPatient}
           onShare={(channel, target, reason) => {
+            const cur = stateRef.current;
+            const displayTime = nowTimeLabel();
             setState((prev) => ({
               ...prev,
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
@@ -1959,11 +2429,26 @@ export default function App() {
                   channel,
                   target,
                   reason,
-                  time: nowTimeLabel(),
+                  time: displayTime,
                 },
                 ...prev.shareLog,
               ],
             }));
+            enqueuePersist(() =>
+              auditRepository
+                .recordShare({
+                  patientId: currentPatient.id,
+                  patientName: currentPatient.name,
+                  facilityId: resolveFacilityId(cur),
+                  channel,
+                  target,
+                  reason,
+                  displayTime,
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                })
+                .then(() => undefined)
+            );
             showToast(`Shared by ${channel}. Recorded in the audit log.`);
           }}
         />
@@ -2044,18 +2529,28 @@ export default function App() {
           state={state}
           patient={currentPatient}
           onCreateReferral={({ to, reason, urgency, treatmentGiven }) => {
+            const cur = stateRef.current;
+            const fromFacilityId = resolveFacilityId(cur);
+            const toFacilityId = resolveFacilityId(cur, to);
+            const summaryLines = buildSummaryLines(currentPatient, cur.encounters);
+            const refCode = `REF-${1001 + cur.referrals.length}-${String(Date.now()).slice(-4)}`;
+            const displayTime = nowTimeLabel();
+            const initialStatus: Referral['status'] = cur.offline ? 'Queued' : 'Delivered';
+
             const newRef: Referral = {
-              id: `REF-${1001 + state.referrals.length}`,
+              id: refCode,
               patientId: currentPatient.id,
               patientName: currentPatient.name,
-              from: state.activeFacility,
+              from: cur.activeFacility,
+              fromFacilityId,
               to,
+              toFacilityId,
               reason,
               urgency,
               treatmentGiven,
-              summaryLines: buildSummaryLines(currentPatient, state.encounters),
-              status: state.offline ? 'Queued' : 'Delivered',
-              time: nowTimeLabel(),
+              summaryLines,
+              status: initialStatus,
+              time: displayTime,
               feedback: '',
             };
             setState((prev) => ({
@@ -2064,9 +2559,32 @@ export default function App() {
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
               syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
             }));
+
+            enqueuePersist(() =>
+              referralRepository
+                .createReferral({
+                  id: refCode,
+                  referralCode: refCode,
+                  patient: currentPatient,
+                  fromFacilityId,
+                  fromFacilityName: cur.activeFacility,
+                  toFacilityId,
+                  toFacilityName: to,
+                  reason,
+                  urgency,
+                  treatmentGiven,
+                  summaryLines,
+                  displayTime,
+                  initialStatus,
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                })
+                .then(() => undefined)
+            );
+
             setActiveReferralId(newRef.id);
             showToast(
-              state.offline
+              cur.offline
                 ? 'Saved offline. Referral will send automatically when online.'
                 : `Referral delivered to ${to}. Prompt auto-accept if immediate confirmation is needed.`
             );
@@ -2104,7 +2622,9 @@ export default function App() {
         <ReferralOutcomeView
           referral={activeReferral}
           onSubmitFeedback={(outcome, note) => {
+            const cur = stateRef.current;
             const fbText = note ? `${outcome}: ${note}` : outcome;
+            const stamp = nowTimeLabel();
             setState((prev) => ({
               ...prev,
               referrals: prev.referrals.map((r) =>
@@ -2118,11 +2638,19 @@ export default function App() {
                   patientName: activeReferral.patientName,
                   text: `Referral feedback from ${activeReferral.to}: ${fbText}`,
                   read: false,
-                  time: nowTimeLabel(),
+                  time: stamp,
                 },
                 ...prev.notifications,
               ],
             }));
+            enqueuePersist(() =>
+              referralRepository.submitReferralFeedback(activeReferral.id, outcome, note, {
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+                facilityId: resolveFacilityId(cur, activeReferral.to),
+                displayTime: stamp,
+              })
+            );
             showToast(`Feedback sent to ${activeReferral.from}`);
             goBack();
           }}
@@ -2155,68 +2683,108 @@ export default function App() {
         <CaseNotificationView
           patient={currentPatient}
           onSubmitCase={({ disease, onsetDate, symptoms, sampleTaken, notes }) => {
+            const cur = stateRef.current;
             const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-            setState((prev) => {
-              const matchedFac =
-                prev.facilities.find(
-                  (f) =>
-                    f.id === prev.facilityConfig.facilityId ||
-                    f.name === prev.activeFacility
-                ) || prev.facilities[0];
-              const newSurv: SurveillanceNotification = {
-                id: `SURV-${100 + prev.surveillanceNotifications.length + 1}`,
-                disease,
-                onsetDate,
-                reportedAt: stamp,
-                facilityId: matchedFac?.id || prev.facilityConfig.facilityId || 'fac-bau-kat-001',
-                lgaId: matchedFac?.lgaId || prev.facilityConfig.lgaId || 'lga-bau-katagum',
-                stateId: matchedFac?.stateId || prev.facilityConfig.stateId || 'state-bauchi',
-                patientId: currentPatient.id,
-                patientLabel: `${currentPatient.name.split(' ')[0]} · ID ${getDisplayPatientId(currentPatient)}`,
-                ageGroup: currentPatient.age,
-                sex: currentPatient.sex,
-                symptoms: symptoms.length > 0 ? symptoms : ['Clinical suspicion'],
-                sampleTaken,
-                caseClassification: 'Suspected',
-                investigationStatus:
-                  sampleTaken === 'Yes' ? 'Sample Collected' : 'Pending Investigation',
-                confirmationStatus: 'Pending Lab',
-                isNewAlert: true,
-                reportedBy: prev.staffName,
-                notes: notes || 'Reported directly from clinical consultation.',
-                isSampleData: false,
-                history: [
-                  {
-                    time: stamp,
-                    actor: `${prev.staffName} (${matchedFac?.name || prev.activeFacility})`,
-                    action: `Submitted suspected ${disease} notification`,
-                  },
-                ],
-              };
-              return {
-                ...prev,
-                pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
-                syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
-                caseNotifications: [
-                  {
-                    uid: `cn-${Date.now()}`,
-                    patientId: currentPatient.id,
-                    patientName: currentPatient.name,
-                    disease,
-                    onsetDate,
-                    symptoms,
-                    sampleTaken,
-                    notes,
-                    time: nowTimeLabel(),
-                    synced: !prev.offline,
-                  },
-                  ...prev.caseNotifications,
-                ],
-                surveillanceNotifications: [newSurv, ...prev.surveillanceNotifications],
-              };
-            });
+            const displayTime = nowTimeLabel();
+            const matchedFac =
+              cur.facilities.find(
+                (f) =>
+                  f.id === cur.facilityConfig.facilityId ||
+                  f.name === cur.activeFacility
+              ) || cur.facilities[0];
+            const facilityId =
+              matchedFac?.id || cur.facilityConfig.facilityId || 'fac-bau-kat-001';
+            const lgaId =
+              matchedFac?.lgaId || cur.facilityConfig.lgaId || 'lga-bau-katagum';
+            const stateId =
+              matchedFac?.stateId || cur.facilityConfig.stateId || 'state-bauchi';
+            const caseId = `cn-${Date.now()}`;
+            const survId = `SURV-${100 + cur.surveillanceNotifications.length + 1}-${String(Date.now()).slice(-4)}`;
+            const patientLabel = `${currentPatient.name.split(' ')[0]} · ID ${getDisplayPatientId(currentPatient)}`;
+            const normalizedSymptoms =
+              symptoms.length > 0 ? symptoms : ['Clinical suspicion'];
+
+            const newSurv: SurveillanceNotification = {
+              id: survId,
+              disease,
+              onsetDate,
+              reportedAt: stamp,
+              facilityId,
+              lgaId,
+              stateId,
+              patientId: currentPatient.id,
+              patientLabel,
+              ageGroup: currentPatient.age,
+              sex: currentPatient.sex,
+              symptoms: normalizedSymptoms,
+              sampleTaken,
+              caseClassification: 'Suspected',
+              investigationStatus:
+                sampleTaken === 'Yes' ? 'Sample Collected' : 'Pending Investigation',
+              confirmationStatus: 'Pending Lab',
+              isNewAlert: true,
+              reportedBy: cur.staffName,
+              notes: notes || 'Reported directly from clinical consultation.',
+              isSampleData: false,
+              history: [
+                {
+                  time: stamp,
+                  actor: `${cur.staffName} (${matchedFac?.name || cur.activeFacility})`,
+                  action: `Submitted suspected ${disease} notification`,
+                },
+              ],
+            };
+
+            setState((prev) => ({
+              ...prev,
+              pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+              syncedCount: prev.offline ? prev.syncedCount : prev.syncedCount + 1,
+              caseNotifications: [
+                {
+                  uid: caseId,
+                  patientId: currentPatient.id,
+                  patientName: currentPatient.name,
+                  facilityId,
+                  disease,
+                  onsetDate,
+                  symptoms: normalizedSymptoms,
+                  sampleTaken,
+                  notes,
+                  time: displayTime,
+                  synced: !prev.offline,
+                },
+                ...prev.caseNotifications,
+              ],
+              surveillanceNotifications: [newSurv, ...prev.surveillanceNotifications],
+            }));
+
+            enqueuePersist(() =>
+              surveillanceRepository
+                .submitCaseNotification({
+                  caseId,
+                  surveillanceId: survId,
+                  patientId: currentPatient.id,
+                  patientName: currentPatient.name,
+                  patientLabel,
+                  ageGroup: currentPatient.age,
+                  sex: currentPatient.sex,
+                  facilityId,
+                  lgaId,
+                  stateId,
+                  disease,
+                  onsetDate,
+                  symptoms: normalizedSymptoms,
+                  sampleTaken,
+                  notes: notes || 'Reported directly from clinical consultation.',
+                  displayTime,
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                })
+                .then(() => undefined)
+            );
+
             showToast(
-              state.offline
+              cur.offline
                 ? 'Case notification saved offline. Reaches LGA surveillance officer when online.'
                 : 'Case notification sent to LGA surveillance officer.'
             );
@@ -2239,6 +2807,7 @@ export default function App() {
         <StaffManagementView
           state={state}
           onSetStaffStatus={(staffId: string, status: StaffStatus) => {
+            const cur = stateRef.current;
             setState((prev) => ({
               ...prev,
               staffList: prev.staffList.map((s) =>
@@ -2246,10 +2815,17 @@ export default function App() {
               ),
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
-            const target = state.staffList.find((s) => s.id === staffId);
+            enqueuePersist(() =>
+              authCacheRepository.setAccountStatus(staffId, status, {
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+              })
+            );
+            const target = cur.staffList.find((s) => s.id === staffId);
             showToast(`${target?.name || 'Staff'}: ${status}`);
           }}
           onUpdateStaffPermissions={(staffId: string, permissions: AccessPermissions) => {
+            const cur = stateRef.current;
             setState((prev) => ({
               ...prev,
               staffList: prev.staffList.map((s) =>
@@ -2265,11 +2841,20 @@ export default function App() {
               ],
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
+            enqueuePersist(() =>
+              authCacheRepository.updateStaffPermissions(staffId, permissions, {
+                actorId: cur.staffId,
+                actorName: cur.staffName,
+              })
+            );
             showToast('Access control permissions updated');
           }}
           onEnrollStaff={({ name, username, password, email, role, permissions }) => {
+            const cur = stateRef.current;
             const prefix = { nurse: 'NRS', lab: 'LAB', pharm: 'PHM', asst: 'AST' }[role];
-            const id = `${prefix}-${1000 + state.staffList.length}`;
+            const id = `${prefix}-${1000 + cur.staffList.length}`;
+            const facId = cur.facilityConfig.facilityId || resolveFacilityId(cur);
+            const facName = cur.facilityConfig.name || cur.activeFacility;
             setState((prev) => ({
               ...prev,
               staffList: [
@@ -2281,8 +2866,8 @@ export default function App() {
                   name,
                   email,
                   role,
-                  fac: prev.facilityConfig.name,
-                  facilityId: prev.facilityConfig.facilityId,
+                  fac: facName,
+                  facilityId: facId,
                   status: 'Active',
                   permissions,
                 },
@@ -2293,6 +2878,26 @@ export default function App() {
               ],
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
+            enqueuePersist(() =>
+              authCacheRepository
+                .upsertAccount(
+                  {
+                    id,
+                    staffCode: id,
+                    username,
+                    fullName: name,
+                    contactEmail: email,
+                    role,
+                    status: 'Active',
+                    assignedFacilityId: facId,
+                    facilityName: facName,
+                    permissions,
+                  },
+                  password,
+                  { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+                )
+                .then(() => undefined)
+            );
             showToast(`${name} enrolled (${id}). Username: ${username}`);
           }}
           onToast={showToast}

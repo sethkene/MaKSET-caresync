@@ -19,6 +19,53 @@ export function generatePatientUuid(): string {
   });
 }
 
+export function isUuid(value?: string | null): boolean {
+  if (!value) return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value.trim()
+  );
+}
+
+/**
+ * Generates a deterministic RFC-4122-shaped UUID from a legacy MaKSET patient ID (e.g. MAK-002431)
+ * so repeated or resumed migrations always map the same legacy ID to the exact same immutable UUID.
+ */
+export function legacyIdToDeterministicUuid(legacyId: string): string {
+  const input = `makset-legacy-patient:${legacyId.trim()}`;
+  const seeds = [0x811c9dc5, 0x9e3779b1, 0x85ebca6b, 0xc2b2ae35];
+  const words = new Uint32Array(4);
+
+  for (let lane = 0; lane < 4; lane += 1) {
+    let h = seeds[lane];
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i) + lane * 31;
+      h = Math.imul(h, 0x01000193);
+    }
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    words[lane] = h >>> 0;
+  }
+
+  const bytes = new Uint8Array(words.buffer);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function resolveCanonicalPatientUuid(
+  patient: Pick<Patient, 'id' | 'uuid'>
+): string {
+  if (isUuid(patient.uuid)) {
+    return patient.uuid!.trim().toLowerCase();
+  }
+  if (isUuid(patient.id)) {
+    return patient.id.trim().toLowerCase();
+  }
+  return legacyIdToDeterministicUuid(patient.id);
+}
+
 export function generateMaksetPatientId(uuid = generatePatientUuid()): string {
   return uuid;
 }
@@ -33,7 +80,7 @@ export function generateShortPatientId(
 ): string {
   const usedIds = new Set<string>();
   for (const p of existingPatients) {
-    if (p.shortId && /^\d{5}$/.test(p.shortId)) {
+    if (p.shortId && /^\d{5,6}$/.test(p.shortId)) {
       usedIds.add(p.shortId);
     }
     const legacyMatch = p.id.match(/(\d{5})$/);
@@ -72,7 +119,14 @@ export function generateShortPatientId(
     }
   }
 
-  throw new Error('Unable to allocate a unique 5-digit local patient ID');
+  for (let n = 100000; n <= 999999; n += 1) {
+    const candidate = String(n);
+    if (!usedIds.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error('Unable to allocate a unique local patient ID');
 }
 
 export function createNewPatientIdentifiers(
@@ -97,7 +151,7 @@ export function getDisplayPatientId(
   patient?: Pick<Patient, 'id' | 'shortId'> | null
 ): string {
   if (!patient) return '';
-  if (patient.shortId && /^\d{5}$/.test(patient.shortId)) {
+  if (patient.shortId && /^\d{5,6}$/.test(patient.shortId)) {
     return patient.shortId;
   }
   return patient.id;

@@ -25,7 +25,11 @@ function mapPatientRow(row: Record<string, unknown>): Patient {
     address: row.address ? String(row.address) : undefined,
     allergies: String(row.allergies ?? ''),
     bloodGroup: String(row.blood_group ?? 'Unknown'),
-    nin: row.nin_masked ? String(row.nin_masked) : undefined,
+    nin: row.nin_local_encrypted
+      ? String(row.nin_local_encrypted)
+      : row.nin_masked
+        ? String(row.nin_masked)
+        : undefined,
     ninUpdatedAt: row.nin_updated_at ? String(row.nin_updated_at) : undefined,
     ninUpdatedBy: row.nin_updated_by ? String(row.nin_updated_by) : undefined,
     idVerified: row.id_verified ? (String(row.id_verified) as Patient['idVerified']) : undefined,
@@ -260,7 +264,7 @@ export async function insertPatientTx(
     address: input.address,
     allergies: input.allergies || '',
     bloodGroup: input.bloodGroup || 'Unknown',
-    nin: ninMasked,
+    nin: isValidNin(cleanNin) ? cleanNin : ninMasked,
     ninUpdatedAt: ninMasked ? now : undefined,
     ninUpdatedBy: ninMasked ? input.actorName : undefined,
   };
@@ -269,18 +273,18 @@ export async function insertPatientTx(
 export const patientRepository = {
   async listAll(): Promise<Patient[]> {
     const rows = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT p.*, s.nin_masked, s.nin_updated_at, s.nin_updated_by
+      `SELECT p.*, s.nin_masked, s.nin_local_encrypted, s.nin_updated_at, s.nin_updated_by
        FROM patients p
        LEFT JOIN patient_sensitive_local s ON s.patient_id = p.id
        WHERE p.deleted_at IS NULL
-       ORDER BY p.created_at DESC;`
+       ORDER BY p.created_at ASC;`
     );
     return rows.map(mapPatientRow);
   },
 
   async findById(id: string): Promise<Patient | null> {
     const rows = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT p.*, s.nin_masked, s.nin_updated_at, s.nin_updated_by
+      `SELECT p.*, s.nin_masked, s.nin_local_encrypted, s.nin_updated_at, s.nin_updated_by
        FROM patients p
        LEFT JOIN patient_sensitive_local s ON s.patient_id = p.id
        WHERE (p.id = ? OR p.legacy_patient_code = ?) AND p.deleted_at IS NULL
@@ -297,7 +301,7 @@ export const patientRepository = {
     }
     const like = `%${trimmed}%`;
     const rows = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT p.*, s.nin_masked, s.nin_updated_at, s.nin_updated_by
+      `SELECT p.*, s.nin_masked, s.nin_local_encrypted, s.nin_updated_at, s.nin_updated_by
        FROM patients p
        LEFT JOIN patient_sensitive_local s ON s.patient_id = p.id
        WHERE p.deleted_at IS NULL

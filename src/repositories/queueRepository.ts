@@ -57,13 +57,19 @@ export async function createNotificationTx(
 }
 
 export const queueRepository = {
-  async listPendingLabOrders(facilityId: string): Promise<LabTask[]> {
-    const orders = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT * FROM lab_orders
-       WHERE facility_id = ? AND status = 'Pending'
-       ORDER BY ordered_at DESC;`,
-      [facilityId]
-    );
+  async listPendingLabOrders(facilityId?: string): Promise<LabTask[]> {
+    const orders = facilityId
+      ? await sqliteClient.query<Record<string, unknown>>(
+          `SELECT * FROM lab_orders
+           WHERE facility_id = ? AND status = 'Pending'
+           ORDER BY ordered_at DESC;`,
+          [facilityId]
+        )
+      : await sqliteClient.query<Record<string, unknown>>(
+          `SELECT * FROM lab_orders
+           WHERE status = 'Pending'
+           ORDER BY ordered_at DESC;`
+        );
 
     const results: LabTask[] = [];
     for (const order of orders) {
@@ -286,13 +292,19 @@ export const queueRepository = {
     });
   },
 
-  async listPendingPharmacyOrders(facilityId: string): Promise<PharmacyTask[]> {
-    const orders = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT * FROM pharmacy_orders
-       WHERE facility_id = ? AND status = 'Pending'
-       ORDER BY ordered_at DESC;`,
-      [facilityId]
-    );
+  async listPendingPharmacyOrders(facilityId?: string): Promise<PharmacyTask[]> {
+    const orders = facilityId
+      ? await sqliteClient.query<Record<string, unknown>>(
+          `SELECT * FROM pharmacy_orders
+           WHERE facility_id = ? AND status = 'Pending'
+           ORDER BY ordered_at DESC;`,
+          [facilityId]
+        )
+      : await sqliteClient.query<Record<string, unknown>>(
+          `SELECT * FROM pharmacy_orders
+           WHERE status = 'Pending'
+           ORDER BY ordered_at DESC;`
+        );
 
     const results: PharmacyTask[] = [];
     for (const order of orders) {

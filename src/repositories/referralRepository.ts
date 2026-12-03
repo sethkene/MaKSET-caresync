@@ -224,7 +224,13 @@ export const referralRepository = {
 
   async acceptReferral(
     referralId: string,
-    actor: { actorId?: string; actorName: string; facilityId: string; displayTime: string }
+    actor: {
+      actorId?: string;
+      actorName: string;
+      facilityId: string;
+      displayTime: string;
+      notifyMessage?: string;
+    }
   ): Promise<void> {
     const now = new Date().toISOString();
 
@@ -253,6 +259,18 @@ export const referralRepository = {
          WHERE id = ?;`,
         [actor.displayTime, now, nextVersion, referralId]
       );
+
+      if (actor.notifyMessage) {
+        await createNotificationTx(tx, {
+          facilityId: String(ref.from_facility_id),
+          kind: 'ref',
+          patientId: String(ref.patient_id),
+          patientName: String(ref.patient_name),
+          referralId,
+          message: actor.notifyMessage,
+          displayTime: actor.displayTime,
+        });
+      }
 
       await enqueueOutboxMutation(tx, {
         entityTable: 'referrals',
