@@ -7,7 +7,6 @@ import {
 import {
   AdminAccount,
   CareSyncState,
-  ClinicalRole,
   EffectiveRole,
   Facility,
   FacilityConfig,
@@ -361,14 +360,6 @@ export type SignInResolution =
       effectiveRole: EffectiveRole;
     }
   | {
-      ok: true;
-      kind: 'demo_clinical';
-      position: ClinicalRole;
-      effectiveRole: EffectiveRole;
-      staffName: string;
-      staffId: string;
-    }
-  | {
       ok: false;
       error: string;
       requireOnboarding?: boolean;
@@ -483,35 +474,8 @@ export function resolveSignInAttempt(
     };
   }
 
-  // 4. Demonstration fallback for arbitrary clinical staff username (never grants admin privileges)
-  const customRole: ClinicalRole = q.includes('lab')
-    ? 'lab'
-    : q.includes('pharm')
-      ? 'pharm'
-      : q.includes('assist')
-        ? 'asst'
-        : q.includes('nurse') || q.includes('chew')
-          ? 'nurse'
-          : 'oc';
-
-  const effectiveRole: EffectiveRole =
-    customRole === 'lab'
-      ? 'lab'
-      : customRole === 'pharm'
-        ? 'pharm'
-        : customRole === 'asst'
-          ? 'asst'
-          : 'nurse';
-
-  // Ensure default permissions helper is exercised
-  defaultPermissionsForRole(customRole);
-
   return {
-    ok: true,
-    kind: 'demo_clinical',
-    position: customRole,
-    effectiveRole,
-    staffName: u,
-    staffId: u.toUpperCase().slice(0, 12),
+    ok: false,
+    error: 'Invalid username, staff ID, or password.',
   };
 }

@@ -1,27 +1,61 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   Building2,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
   HelpCircle,
+  KeyRound,
   Moon,
   ShieldCheck,
+  Smartphone,
   Sun,
   UserCheck,
   X,
 } from 'lucide-react';
 import { ROLE_LABELS } from '../data/initialData';
-import { StaffMember } from '../types/caresync';
+import type {
+  InviteSessionContext,
+  OnboardingFacilityLookupResult,
+} from '../services/supabaseAuthService';
+import { Facility, FacilityConfig, StaffMember } from '../types/caresync';
+import {
+  buildInviteDeepLinkUrl,
+  detectMobileBrowserPlatform,
+  MAKSET_ANDROID_STORE_URL,
+  MAKSET_IOS_STORE_URL,
+} from '../utils/mobile';
 
 interface FacilityOnboardingScreenProps {
   darkMode: boolean;
   staffList: StaffMember[];
   initialNotice?: string | null;
+  inviteContext?: InviteSessionContext | null;
   onToggleDark: () => void;
   onVerifyOnboarding: (
     email: string,
     fullName: string
-  ) => { ok: true; facilityName: string } | { ok: false; error: string };
+  ) =>
+    | ({ ok: true; facilityName: string } | { ok: false; error: string })
+    | Promise<{ ok: true; facilityName: string } | { ok: false; error: string }>;
+  onVerifyInviteFacility?: (
+    email: string,
+    fullName: string
+  ) => Promise<OnboardingFacilityLookupResult>;
+  onCompleteInviteOnboarding?: (payload: {
+    email: string;
+    usernameOrCode: string;
+    initialPassword?: string;
+    newPassword: string;
+    confirmPassword: string;
+    facility: Facility;
+    facilityConfig: FacilityConfig;
+    requireInitialPassword: boolean;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
   onGoToAdminLogin: () => void;
 }
 
@@ -29,22 +63,49 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
   darkMode,
   staffList,
   initialNotice,
+  inviteContext,
   onToggleDark,
   onVerifyOnboarding,
+  onVerifyInviteFacility,
+  onCompleteInviteOnboarding,
   onGoToAdminLogin,
 }) => {
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
+  const [verifiedEmail, setVerifiedEmail] = useState('');
+  const [verifiedLookup, setVerifiedLookup] = useState<
+    Extract<OnboardingFacilityLookupResult, { ok: true }> | null
+  >(null);
+
+  const [usernameOrCode, setUsernameOrCode] = useState('');
+  const [initialPassword, setInitialPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showInitialPass, setShowInitialPass] = useState(false);
+  const [showNewPass, setShowNewPass] = useState(false);
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(initialNotice || null);
   const [sampleModalOpen, setSampleModalOpen] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const isInviteFlow = Boolean(inviteContext);
+  const mobileBrowser = useMemo(() => detectMobileBrowserPlatform(), []);
+  const deepLinkHref = useMemo(() => {
+    if (!isInviteFlow || typeof window === 'undefined') return null;
+    return buildInviteDeepLinkUrl(window.location.href) || 'ng.makset.phc://onboarding';
+  }, [isInviteFlow]);
+
+  const storeHref =
+    mobileBrowser === 'ios' ? MAKSET_IOS_STORE_URL : MAKSET_ANDROID_STORE_URL;
+
+  const handleIdentitySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const cleanEmail = email.trim();
     const cleanName = fullName.trim();
 
     if (!cleanEmail) {
-      setErrorMsg('Enter an email address.');
+      setErrorMsg('Enter your registered email address.');
       return;
     }
     if (!cleanName) {
@@ -52,12 +113,55 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
       return;
     }
 
-    const result = onVerifyOnboarding(cleanEmail, cleanName);
-    if (!result.ok) {
-      setErrorMsg(result.error);
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    try {
+      if (isInviteFlow && onVerifyInviteFacility) {
+        const lookup = await onVerifyInviteFacility(cleanEmail, cleanName);
+        if (!lookup.ok) {
+          setErrorMsg(lookup.error);
+          return;
+        }
+        setVerifiedEmail(cleanEmail.toLowerCase());
+        setVerifiedLookup(lookup);
+        return;
+      }
+
+      const result = await onVerifyOnboarding(cleanEmail, cleanName);
+      if (!result.ok) {
+        setErrorMsg(result.error);
+        return;
+      }
+      setErrorMsg(null);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleInviteCompleteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting || !verifiedLookup || !onCompleteInviteOnboarding || !inviteContext) {
       return;
     }
+    setIsSubmitting(true);
     setErrorMsg(null);
+    try {
+      const result = await onCompleteInviteOnboarding({
+        email: verifiedEmail || email.trim().toLowerCase(),
+        usernameOrCode,
+        initialPassword: inviteContext.hasInitialPasswordHint ? initialPassword : undefined,
+        newPassword,
+        confirmPassword,
+        facility: verifiedLookup.facility,
+        facilityConfig: verifiedLookup.facilityConfig,
+        requireInitialPassword: inviteContext.hasInitialPasswordHint,
+      });
+      if (!result.ok) {
+        setErrorMsg(result.error);
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -82,27 +186,65 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
 
         <div className="relative z-10 max-w-md space-y-6">
           <h1 className="font-display text-4xl font-extrabold leading-tight tracking-tight">
-            First-Time Device Setup
+            {isInviteFlow ? 'Activate Your Staff Account' : 'First-Time Device Setup'}
           </h1>
           <p className="text-base leading-relaxed text-emerald-50/90">
-            Configure this device once for demonstration testing. Any entered email address and
-            full name will bind the device to Chinade PHC.
+            {isInviteFlow
+              ? 'Verify your registered email address and full name to confirm your assigned healthcare facility, validate your credentials, and set your personal MaKSET password.'
+              : 'Configure this device once for demonstration testing. Any entered email address and full name will bind the device to Chinade PHC.'}
           </p>
           <div className="grid grid-cols-2 gap-4 pt-2 border-t border-white/15">
-            <div>
-              <div className="font-display text-xl font-bold">Demo Mode</div>
-              <div className="text-xs text-emerald-100/80">Flexible tester onboarding</div>
-            </div>
-            <div>
-              <div className="font-display text-xl font-bold">Chinade PHC</div>
-              <div className="text-xs text-emerald-100/80">Katagum LGA · Bauchi State</div>
-            </div>
+            {isInviteFlow && verifiedLookup ? (
+              <>
+                <div>
+                  <div className="font-display text-xl font-bold">
+                    {verifiedLookup.facility.name}
+                  </div>
+                  <div className="text-xs text-emerald-100/80">
+                    {verifiedLookup.facility.lga} LGA · {verifiedLookup.facility.stateName}
+                  </div>
+                </div>
+                <div>
+                  <div className="font-display text-xl font-bold">Verified Invite</div>
+                  <div className="text-xs text-emerald-100/80">
+                    Complete password setup to begin
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <div className="font-display text-xl font-bold">
+                    {isInviteFlow ? 'Locked Invite' : 'Demo Mode'}
+                  </div>
+                  <div className="text-xs text-emerald-100/80">
+                    {isInviteFlow
+                      ? 'Restricted to pre-provisioned account'
+                      : 'Flexible tester onboarding'}
+                  </div>
+                </div>
+                <div>
+                  <div className="font-display text-xl font-bold">
+                    {isInviteFlow ? 'One-Time Setup' : 'Chinade PHC'}
+                  </div>
+                  <div className="text-xs text-emerald-100/80">
+                    {isInviteFlow
+                      ? 'Facility saves automatically to device'
+                      : 'Katagum LGA · Bauchi State'}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
         <div className="relative z-10 flex items-center gap-2 text-xs text-emerald-100/80">
           <ShieldCheck className="h-4 w-4 shrink-0" />
-          <span>Temporary demonstration onboarding — production will verify OC staff records</span>
+          <span>
+            {isInviteFlow
+              ? 'Invitation bound strictly to your pre-provisioned MaKSET account'
+              : 'Temporary demonstration onboarding — production will verify OC staff records'}
+          </span>
         </div>
       </div>
 
@@ -135,25 +277,96 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               />
             </div>
             <h2 className="font-display text-2xl font-extrabold text-[#0B5D34] dark:text-[#39C27A]">
-              Configure Your Facility
+              {isInviteFlow
+                ? verifiedLookup
+                  ? 'Complete Account Setup'
+                  : 'Verify Your MaKSET Invitation'
+                : 'Configure Your Facility'}
             </h2>
             <p className="mt-1.5 text-xs leading-relaxed text-[#5D6E64] dark:text-[#98AEA1]">
-              Frontend demonstration onboarding: enter any email address and full name to assign
-              this device to <strong>Chinade PHC</strong>.
+              {isInviteFlow ? (
+                verifiedLookup ? (
+                  <>
+                    Confirm your credentials and set your personal password for{' '}
+                    <strong>{verifiedLookup.facility.name}</strong>.
+                  </>
+                ) : (
+                  <>
+                    Enter the email address and full name registered by your administrator to
+                    identify your assigned facility.
+                  </>
+                )
+              ) : (
+                <>
+                  Frontend demonstration onboarding: enter any email address and full name to
+                  assign this device to <strong>Chinade PHC</strong>.
+                </>
+              )}
             </p>
           </div>
 
-          <div className="mb-5 flex items-center gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-3.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]">
-              <Building2 className="h-5 w-5" />
-            </div>
-            <div className="min-w-0 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-              <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                Demo Facility Assignment: Chinade PHC
+          {isInviteFlow && mobileBrowser && (
+            <div className="mb-4 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                <Smartphone className="h-4 w-4 shrink-0" />
+                <span>Using a mobile browser? Open the MaKSET mobile app</span>
               </div>
-              <div>Saved locally so onboarding runs once before clinical sign-in.</div>
+              <div className="flex flex-wrap gap-2">
+                {deepLinkHref && (
+                  <a
+                    href={deepLinkHref}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0B5D34] px-3 py-1.5 font-bold text-white hover:bg-[#094D2B]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Open in MaKSET App</span>
+                  </a>
+                )}
+                <a
+                  href={storeHref}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#0B5D34] dark:border-[#39C27A] bg-white dark:bg-[#15221B] px-3 py-1.5 font-semibold text-[#0B5D34] dark:text-[#39C27A]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {mobileBrowser === 'ios' ? 'App Store Download' : 'Google Play Download'}
+                  </span>
+                </a>
+              </div>
             </div>
-          </div>
+          )}
+
+          {!isInviteFlow && (
+            <div className="mb-5 flex items-center gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]">
+                <Building2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
+                  Demo Facility Assignment: Chinade PHC
+                </div>
+                <div>Saved locally so onboarding runs once before clinical sign-in.</div>
+              </div>
+            </div>
+          )}
+
+          {isInviteFlow && verifiedLookup && (
+            <div className="mb-5 flex items-start gap-3 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#0B5D34] text-white">
+                <CheckCircle2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 text-xs">
+                <div className="font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                  Assigned Facility Confirmed
+                </div>
+                <div className="mt-0.5 text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                  {verifiedLookup.facility.name}
+                </div>
+                <div className="text-[#4C6155] dark:text-[#98AEA1]">
+                  {verifiedLookup.facility.lga} LGA · {verifiedLookup.facility.stateName} ·{' '}
+                  <span className="font-mono-tabular">{verifiedLookup.facility.code}</span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {errorMsg && (
             <div
@@ -165,57 +378,185 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             </div>
           )}
 
-          <form onSubmit={handleSubmit} noValidate className="space-y-4">
-            <div>
-              <label
-                htmlFor="onb_email"
-                className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
-              >
-                Email Address
-              </label>
-              <input
-                id="onb_email"
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  if (errorMsg) setErrorMsg(null);
-                }}
-                placeholder="e.g. amina@makset.phc"
-                className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
-              />
-            </div>
+          {(!isInviteFlow || !verifiedLookup) ? (
+            <form onSubmit={handleIdentitySubmit} noValidate className="space-y-4">
+              <div>
+                <label
+                  htmlFor="onb_email"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Registered Email Address
+                </label>
+                <input
+                  id="onb_email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  placeholder="e.g. amina@makset.phc"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
 
-            <div>
-              <label
-                htmlFor="onb_name"
-                className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
-              >
-                Full Name
-              </label>
-              <input
-                id="onb_name"
-                type="text"
-                autoComplete="name"
-                value={fullName}
-                onChange={(e) => {
-                  setFullName(e.target.value);
-                  if (errorMsg) setErrorMsg(null);
-                }}
-                placeholder="e.g. Nurse Amina"
-                className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
-              />
-            </div>
+              <div>
+                <label
+                  htmlFor="onb_name"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Full Name
+                </label>
+                <input
+                  id="onb_name"
+                  type="text"
+                  autoComplete="name"
+                  value={fullName}
+                  onChange={(e) => {
+                    setFullName(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  placeholder="e.g. Nurse Amina"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
 
-            <button
-              type="submit"
-              className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition"
-            >
-              <span>Continue to Chinade PHC Login</span>
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition disabled:opacity-60"
+              >
+                <span>
+                  {isSubmitting
+                    ? 'Verifying…'
+                    : isInviteFlow
+                      ? 'Verify Registration & Facility'
+                      : 'Continue to Chinade PHC Login'}
+                </span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleInviteCompleteSubmit} noValidate className="space-y-4">
+              <div>
+                <label
+                  htmlFor="onb_username"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Assigned Username or Staff ID
+                </label>
+                <input
+                  id="onb_username"
+                  type="text"
+                  autoComplete="username"
+                  value={usernameOrCode}
+                  onChange={(e) => {
+                    setUsernameOrCode(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  placeholder="e.g. maryam or NRS-1002"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
+
+              {inviteContext?.hasInitialPasswordHint && (
+                <div>
+                  <label
+                    htmlFor="onb_init_pass"
+                    className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                  >
+                    Initial Password (from your Officer-in-Charge)
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="onb_init_pass"
+                      type={showInitialPass ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={initialPassword}
+                      onChange={(e) => {
+                        setInitialPassword(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      placeholder="Enter initial password"
+                      className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 pr-11 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowInitialPass((v) => !v)}
+                      aria-label={showInitialPass ? 'Hide password' : 'Show password'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1] dark:hover:bg-[#1F3127]"
+                    >
+                      {showInitialPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="onb_new_pass"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  New Personal Password (minimum 8 characters)
+                </label>
+                <div className="relative">
+                  <input
+                    id="onb_new_pass"
+                    type={showNewPass ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
+                    placeholder="Choose a strong personal password"
+                    className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 pr-11 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPass((v) => !v)}
+                    aria-label={showNewPass ? 'Hide password' : 'Show password'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1] dark:hover:bg-[#1F3127]"
+                  >
+                    {showNewPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="onb_confirm_pass"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Confirm New Password
+                </label>
+                <input
+                  id="onb_confirm_pass"
+                  type={showNewPass ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => {
+                    setConfirmPassword(e.target.value);
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  placeholder="Re-enter your new password"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition disabled:opacity-60"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>
+                  {isSubmitting ? 'Completing Setup…' : 'Complete Account Setup & Sign In'}
+                </span>
+              </button>
+            </form>
+          )}
 
           <div className="mt-5 border-t border-[#D9E3DD] dark:border-[#24352B] pt-4 text-center">
             <button
@@ -224,21 +565,25 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:underline"
             >
               <UserCheck className="h-3.5 w-3.5" />
-              Administrative Sign In (National / State / LGA / Facility Admin)
+              {isInviteFlow
+                ? 'Back to Staff & Administrative Sign In'
+                : 'Administrative Sign In (National / State / LGA / Facility Admin)'}
             </button>
           </div>
         </div>
 
         <div className="flex flex-col items-center gap-1.5 text-center text-xs text-[#6B7C72] dark:text-[#84998D]">
           <span>MaKSET · One-Time Facility Device Verification</span>
-          <button
-            type="button"
-            onClick={() => setSampleModalOpen(true)}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A] hover:underline"
-          >
-            <HelpCircle className="h-3.5 w-3.5" />
-            Registered demonstration staff details
-          </button>
+          {!isInviteFlow && (
+            <button
+              type="button"
+              onClick={() => setSampleModalOpen(true)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A] hover:underline"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              Registered demonstration staff details
+            </button>
+          )}
         </div>
       </div>
 

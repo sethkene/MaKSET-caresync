@@ -21,8 +21,6 @@ interface HomeViewProps {
   state: CareSyncState;
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
   onSelectService: (service: string) => void;
-  onAcceptReferral: (referralId: string) => void;
-  onOpenReferralOutcome: (referralId: string) => void;
   onLogout: () => void;
   onToast: (msg: string) => void;
 }
@@ -31,13 +29,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
   state,
   onNavigate,
   onSelectService,
-  onAcceptReferral,
-  onOpenReferralOutcome,
   onLogout,
   onToast,
 }) => {
   const perms = state.activePermissions;
-  const homeFacilityName = state.facilityConfig.name;
 
   // System / Facility Admin Dashboard Home
   if (state.position === 'creator') {
@@ -97,109 +92,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
             >
               Log out
             </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // Receiving Facility View when switched
-  if (state.activeFacility !== homeFacilityName) {
-    const incoming = state.referrals.filter(
-      (r) => r.to === state.activeFacility && r.status !== 'Queued'
-    );
-    const queuedOffline = state.referrals.filter(
-      (r) => r.to === state.activeFacility && r.status === 'Queued'
-    ).length;
-
-    return (
-      <div className="space-y-5">
-        <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
-          <div>
-            <h2 className="font-display text-xl font-bold">
-              Incoming Referrals ({incoming.length})
-            </h2>
-            <p className="text-sm text-[#5D6E64] dark:text-[#98AEA1]">
-              Receiving Facility · {state.activeFacility}
-            </p>
-          </div>
-
-          {queuedOffline > 0 && (
-            <div className="mt-4 rounded-xl border border-amber-200 dark:border-amber-900/50 bg-[#FFF3D6] dark:bg-[#2F250D] p-3 text-xs font-medium text-[#7A5100] dark:text-amber-200">
-              {queuedOffline} additional referral(s) waiting for sender connectivity.
-            </div>
-          )}
-
-          <div className="mt-4 space-y-3">
-            {incoming.length === 0 ? (
-              <div className="rounded-xl border border-[#E3ECE6] dark:border-[#24352B] p-6 text-center text-sm text-[#5D6E64] dark:text-[#98AEA1]">
-                No referrals received at {state.activeFacility} yet.
-              </div>
-            ) : (
-              incoming.map((r) => (
-                <div
-                  key={r.id}
-                  className={`rounded-xl border p-4 ${
-                    r.status === 'Delivered'
-                      ? 'border-rose-300 dark:border-rose-800 bg-rose-50/40 dark:bg-rose-950/10'
-                      : 'border-[#D9E3DD] dark:border-[#24352B] bg-[#F9FBFA] dark:bg-[#192820]'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-display text-base font-bold">{r.patientName}</div>
-                      <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                        From {r.from} · {r.time} · {r.id}
-                      </div>
-                    </div>
-                    <span
-                      className={`text-xs font-bold uppercase tracking-wide ${
-                        r.urgency === 'Emergency'
-                          ? 'text-[#C62828] dark:text-rose-400'
-                          : 'text-[#0B5D34] dark:text-[#39C27A]'
-                      }`}
-                    >
-                      {r.urgency}
-                    </span>
-                  </div>
-
-                  <p className="mt-2 text-sm">
-                    <span className="font-semibold">Reason:</span> {r.reason}
-                  </p>
-                  <div className="mt-2 space-y-0.5 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                    {r.summaryLines.map((line, i) => (
-                      <div key={i}>{line}</div>
-                    ))}
-                  </div>
-
-                  <div className="mt-3">
-                    {r.status === 'Delivered' && (
-                      <button
-                        type="button"
-                        onClick={() => onAcceptReferral(r.id)}
-                        className="inline-flex min-h-[42px] items-center rounded-xl bg-[#0B5D34] px-4 py-2 text-xs font-bold text-white hover:bg-[#094D2B]"
-                      >
-                        Accept referral
-                      </button>
-                    )}
-                    {r.status === 'Accepted' && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenReferralOutcome(r.id)}
-                        className="inline-flex min-h-[42px] items-center rounded-xl bg-[#0B5D34] px-4 py-2 text-xs font-bold text-white hover:bg-[#094D2B]"
-                      >
-                        Record outcome &amp; send feedback
-                      </button>
-                    )}
-                    {r.status === 'Completed' && (
-                      <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                        Completed: {r.feedback}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
           </div>
         </div>
       </div>

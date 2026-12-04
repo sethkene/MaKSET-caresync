@@ -10,7 +10,7 @@ import { runSqliteMigrations, type MigrationExecutionReport } from './migrator';
 import { platformKeyProvider, type StorageProtectionMode } from './platformKeyProvider';
 
 export const MAKSET_SQLITE_DB_NAME = 'makset_local_db';
-export const MAKSET_SQLITE_VERSION = 1;
+export const MAKSET_SQLITE_VERSION = 2;
 
 export interface SqliteDbExecutor {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;

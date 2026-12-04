@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Eye,
   EyeOff,
   Globe,
   HelpCircle,
+  KeyRound,
   Moon,
   ShieldCheck,
   Sun,
@@ -20,6 +22,13 @@ import {
   StateRecord,
 } from '../types/caresync';
 
+export interface PendingPasswordSetup {
+  accountId: string;
+  staffName: string;
+  usernameOrCode: string;
+  facilityName: string;
+}
+
 interface LoginScreenProps {
   darkMode: boolean;
   facilityConfig: FacilityConfig;
@@ -28,8 +37,14 @@ interface LoginScreenProps {
   lgas: LgaRecord[];
   staffList: StaffMember[];
   adminAccounts: AdminAccount[];
+  pendingPasswordSetup?: PendingPasswordSetup | null;
   onToggleDark: () => void;
-  onSignIn: (username: string, password: string) => void;
+  onSignIn: (username: string, password: string) => void | Promise<void>;
+  onCompletePendingPassword?: (payload: {
+    newPassword: string;
+    confirmPassword: string;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
+  onCancelPendingPassword?: () => void;
   onOpenOnboarding?: () => void;
   onToast: (msg: string) => void;
 }
@@ -42,16 +57,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   lgas,
   staffList,
   adminAccounts,
+  pendingPasswordSetup,
   onToggleDark,
   onSignIn,
+  onCompletePendingPassword,
+  onCancelPendingPassword,
   onOpenOnboarding,
   onToast,
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [passError, setPassError] = useState<string | null>(null);
   const [language, setLanguage] = useState('English');
   const [guideOpen, setGuideOpen] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const assignmentPreview = useMemo(() => {
     const q = username.trim().toLowerCase();
@@ -157,9 +179,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     };
   }, [adminAccounts, facilities, facilityConfig, lgas, staffList, states, username]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSignIn(username, password);
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onSignIn(username, password);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -303,60 +331,180 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             )}
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label
-                htmlFor="lg_user"
-                className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
-              >
-                Username or Staff ID
-              </label>
-              <input
-                id="lg_user"
-                type="text"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter username or staff ID"
-                className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="lg_pass"
-                className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
-              >
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  id="lg_pass"
-                  type={showPass ? 'text' : 'password'}
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 pr-11 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPass((v) => !v)}
-                  aria-label={showPass ? 'Hide password' : 'Show password'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1] dark:hover:bg-[#1F3127]"
-                >
-                  {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              className="w-full min-h-[48px] rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition whitespace-nowrap"
+          {pendingPasswordSetup && onCompletePendingPassword ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (isSubmitting) return;
+                setIsSubmitting(true);
+                setPassError(null);
+                try {
+                  const res = await onCompletePendingPassword({
+                    newPassword: newPass,
+                    confirmPassword: confirmPass,
+                  });
+                  if (!res.ok) {
+                    setPassError(res.error);
+                  } else {
+                    setNewPass('');
+                    setConfirmPass('');
+                    setPassword('');
+                  }
+                } finally {
+                  setIsSubmitting(false);
+                }
+              }}
+              className="space-y-4 rounded-2xl border border-[#C6DED0] dark:border-[#254434] bg-white dark:bg-[#15221B] p-5"
             >
-              Sign In
-            </button>
-          </form>
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                  <KeyRound className="h-4 w-4" />
+                  <span>Set Your Personal Password</span>
+                </div>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  Welcome, <strong>{pendingPasswordSetup.staffName}</strong>. Please replace your
+                  initial password before accessing <strong>{pendingPasswordSetup.facilityName}</strong>.
+                </p>
+              </div>
+
+              {passError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{passError}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="lg_new_pass"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  New Password (minimum 8 characters)
+                </label>
+                <div className="relative">
+                  <input
+                    id="lg_new_pass"
+                    type={showPass ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={newPass}
+                    onChange={(e) => {
+                      setNewPass(e.target.value);
+                      if (passError) setPassError(null);
+                    }}
+                    placeholder="Enter your new personal password"
+                    className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 py-2.5 pr-11 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass((v) => !v)}
+                    aria-label={showPass ? 'Hide password' : 'Show password'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1] dark:hover:bg-[#1F3127]"
+                  >
+                    {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="lg_confirm_pass"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Confirm New Password
+                </label>
+                <input
+                  id="lg_confirm_pass"
+                  type={showPass ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmPass}
+                  onChange={(e) => {
+                    setConfirmPass(e.target.value);
+                    if (passError) setPassError(null);
+                  }}
+                  placeholder="Re-enter new password"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full min-h-[48px] rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition whitespace-nowrap disabled:opacity-60"
+                >
+                  {isSubmitting ? 'Saving Password…' : 'Update Password & Continue'}
+                </button>
+                {onCancelPendingPassword && (
+                  <button
+                    type="button"
+                    onClick={onCancelPendingPassword}
+                    className="w-full min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                  >
+                    Cancel &amp; Use Another Account
+                  </button>
+                )}
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="lg_user"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Username or Staff ID
+                </label>
+                <input
+                  id="lg_user"
+                  type="text"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Enter username or staff ID"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="lg_pass"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="lg_pass"
+                    type={showPass ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 pr-11 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass((v) => !v)}
+                    aria-label={showPass ? 'Hide password' : 'Show password'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1] dark:hover:bg-[#1F3127]"
+                  >
+                    {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full min-h-[48px] rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition whitespace-nowrap disabled:opacity-60"
+              >
+                {isSubmitting ? 'Signing In…' : 'Sign In'}
+              </button>
+            </form>
+          )}
         </div>
 
         <div className="flex flex-col items-center gap-1.5 text-center text-xs text-[#6B7C72] dark:text-[#84998D]">

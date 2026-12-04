@@ -3,7 +3,7 @@ import { AppShell } from './components/AppShell';
 import { EncounterFormView } from './components/EncounterFormView';
 import { FacilityOnboardingScreen } from './components/FacilityOnboardingScreen';
 import { HomeView } from './components/HomeView';
-import { LoginScreen } from './components/LoginScreen';
+import { LoginScreen, type PendingPasswordSetup } from './components/LoginScreen';
 import {
   EncounterSelectView,
   PatientHistoryView,
@@ -90,7 +90,9 @@ import {
 import { playAlertChime } from './utils/audio';
 import {
   getInitialNetworkConnected,
+  getInviteRedirectUrl,
   initNativeShell,
+  subscribeAppUrlOpen,
   subscribeNativeBackButton,
   subscribeNetworkStatus,
   syncNativeStatusBar,
@@ -104,12 +106,25 @@ import {
   normalizeNin,
 } from './utils/patientIdentity';
 import {
+  DEMO_ONBOARDING_ENABLED,
   FACILITY_ONBOARDING_DISABLED_FOR_DEMO,
   getPostSplashRoute,
   hydrateCareSyncState,
-  resolveSignInAttempt,
   verifyStaffOnboarding,
 } from './utils/sessionFlow';
+import {
+  type AuthenticatedSessionPayload,
+  authenticateStaffOrAdmin,
+  completeInvitedOnboardingSetup,
+  completePendingPasswordChange,
+  consumeInviteUrlIfPresent,
+  deriveCanonicalStaffAuthEmail,
+  type InviteSessionContext,
+  registerDeviceInSupabase,
+  signOutMaKsetSession,
+  syncStaffAccountProvisioning,
+  verifyStaffFacilityInSupabase,
+} from './services/supabaseAuthService';
 
 const STORAGE_KEY = 'makset_phc_state_v2';
 
@@ -152,6 +167,10 @@ export default function App() {
   const [{ initialState, invalidNotice }] = useState(loadSavedState);
   const [state, setState] = useState<CareSyncState>(initialState);
   const [onboardingNotice, setOnboardingNotice] = useState<string | null>(invalidNotice);
+  const [inviteContext, setInviteContext] = useState<InviteSessionContext | null>(null);
+  const [pendingPasswordSetup, setPendingPasswordSetup] =
+    useState<PendingPasswordSetup | null>(null);
+  const pendingAuthSessionRef = useRef<AuthenticatedSessionPayload | null>(null);
 
   const [darkMode, setDarkMode] = useState(false);
   const [stack, setStack] = useState<ScreenRoute[]>(['splash']);
@@ -171,6 +190,7 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const sqliteReadyRef = useRef(false);
+  const sqliteStartupPromiseRef = useRef<Promise<void> | null>(null);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stackRef = useRef<ScreenRoute[]>(stack);
   const offlineRef = useRef(state.offline);
@@ -222,7 +242,7 @@ export default function App() {
     let active = true;
     initNativeShell(false);
 
-    (async () => {
+    const startupTask = (async () => {
       try {
         const migrationReport = await bootstrapSqliteMigration();
         if (!active) return;
@@ -264,6 +284,8 @@ export default function App() {
       }
     })();
 
+    sqliteStartupPromiseRef.current = startupTask;
+
     return () => {
       active = false;
     };
@@ -288,6 +310,39 @@ export default function App() {
       setToastMessage(null);
     }, 2800);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    const handleIncomingUrl = async (incomingUrl?: string) => {
+      const result = await consumeInviteUrlIfPresent(incomingUrl);
+      if (!active || !result.detected) return;
+      if (result.error) {
+        setInviteContext(null);
+        setOnboardingNotice(result.error);
+        setStack(['login']);
+        showToast(result.error);
+        return;
+      }
+      if (result.invite) {
+        setOnboardingNotice(null);
+        setPendingPasswordSetup(null);
+        pendingAuthSessionRef.current = null;
+        setInviteContext(result.invite);
+        setStack(['onboarding']);
+      }
+    };
+
+    void handleIncomingUrl();
+    const unsubDeepLink = subscribeAppUrlOpen((url) => {
+      void handleIncomingUrl(url);
+    });
+
+    return () => {
+      active = false;
+      unsubDeepLink();
+    };
+  }, [showToast]);
 
   const performSync = useCallback(
     (customMessage?: string) => {
@@ -649,7 +704,7 @@ export default function App() {
         isSample: false,
       };
       const cleanAdminName = payload.adminName?.trim() || '';
-      const cleanAdminEmail = payload.adminEmail?.trim() || '';
+      const cleanAdminEmail = payload.adminEmail?.trim().toLowerCase() || '';
 
       let createdAdminAcc: AdminAccount | null = null;
       let createdOcStaff: CareSyncState['staffList'][number] | null = null;
@@ -672,8 +727,8 @@ export default function App() {
         const adminAccountId = `FAD-${String(cur.adminAccounts.length + 1).padStart(4, '0')}`;
         createdAdminAcc = {
           id: adminAccountId,
-          username: uniqueUsername,
-          password: 'password',
+          username: `${uniqueUsername}.admin`,
+          password: '',
           name: cleanAdminName,
           email: cleanAdminEmail,
           role: 'facility_admin',
@@ -687,8 +742,8 @@ export default function App() {
         const ocStaffId = `OC-${String(cur.staffList.length + 1).padStart(4, '0')}`;
         createdOcStaff = {
           id: ocStaffId,
-          username: `${uniqueUsername}.oc`,
-          password: 'password',
+          username: uniqueUsername,
+          password: '',
           name: cleanAdminName,
           email: cleanAdminEmail,
           role: 'oc',
@@ -743,6 +798,9 @@ export default function App() {
         ],
       }));
 
+      const matchedState = cur.states.find((s) => s.id === newFac.stateId);
+      const matchedLga = cur.lgas.find((l) => l.id === newFac.lgaId);
+
       enqueuePersist(async () => {
         await adminGeoRepository.createFacility(newFac, {
           actorId: cur.staffId,
@@ -753,6 +811,7 @@ export default function App() {
           await authCacheRepository.upsertAccount(
             {
               id: createdAdminAcc.id,
+              authLoginEmail: `${createdAdminAcc.username}@staff.makset.ng`,
               staffCode: createdAdminAcc.id,
               username: createdAdminAcc.username,
               fullName: createdAdminAcc.name,
@@ -765,27 +824,77 @@ export default function App() {
               facilityName: newFac.name,
               createdAt: createdAdminAcc.createdAt,
             },
-            createdAdminAcc.password,
+            undefined,
             { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
           );
         }
         if (createdOcStaff) {
+          const nowIso = new Date().toISOString();
           await authCacheRepository.upsertAccount(
             {
               id: createdOcStaff.id,
+              authLoginEmail: cleanAdminEmail,
               staffCode: createdOcStaff.id,
               username: createdOcStaff.username,
               fullName: createdOcStaff.name,
-              contactEmail: createdOcStaff.email,
+              contactEmail: cleanAdminEmail,
               role: createdOcStaff.role,
               status: createdOcStaff.status,
+              assignedStateId: newFac.stateId,
+              assignedLgaId: newFac.lgaId,
               assignedFacilityId: createdOcStaff.facilityId,
               facilityName: createdOcStaff.fac,
               permissions: createdOcStaff.permissions,
+              invitationStatus: 'invited',
+              invitedAt: nowIso,
+              mustChangePassword: true,
             },
-            createdOcStaff.password,
+            undefined,
             { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
           );
+          if (!cur.offline) {
+            const inviteRes = await syncStaffAccountProvisioning({
+              action: 'provision',
+              accountId: createdOcStaff.id,
+              staffCode: createdOcStaff.id,
+              username: createdOcStaff.username,
+              fullName: createdOcStaff.name,
+              contactEmail: cleanAdminEmail,
+              authLoginEmail: cleanAdminEmail,
+              sendInvite: true,
+              inviteRedirectTo: getInviteRedirectUrl(),
+              role: createdOcStaff.role,
+              status: createdOcStaff.status,
+              assignedStateId: newFac.stateId,
+              assignedLgaId: newFac.lgaId,
+              assignedFacilityId: createdOcStaff.facilityId,
+              facilityName: createdOcStaff.fac,
+              stateRecord: matchedState,
+              lgaRecord: matchedLga,
+              facilityRecord: {
+                id: newFac.id,
+                code: newFac.code,
+                name: newFac.name,
+                type: newFac.type,
+                customTypeLabel: newFac.customTypeLabel || null,
+                stateId: newFac.stateId,
+                stateName: newFac.stateName,
+                lgaId: newFac.lgaId,
+                lgaName: newFac.lga,
+                ward: newFac.ward,
+                address: newFac.address,
+                status: newFac.status,
+                adminName: newFac.adminName || null,
+                adminEmail: newFac.adminEmail || null,
+              },
+              permissions: createdOcStaff.permissions,
+            });
+            if (inviteRes.synced) {
+              showToast(`Facility registered & invitation sent to ${cleanAdminEmail}`);
+            } else if (inviteRes.error) {
+              showToast(`Facility saved locally; OC invitation error: ${inviteRes.error}`);
+            }
+          }
         }
       });
 
@@ -908,10 +1017,17 @@ export default function App() {
           ...prev.auditLog,
         ],
       }));
+      const authLoginEmail = deriveCanonicalStaffAuthEmail({
+        contactEmail: account.email,
+        username: account.username,
+        staffCode: account.id,
+        id: account.id,
+      });
       enqueuePersist(async () => {
         await authCacheRepository.upsertAccount(
           {
             id: account.id,
+            authLoginEmail,
             staffCode: account.id,
             username: account.username,
             fullName: account.name,
@@ -927,6 +1043,24 @@ export default function App() {
           payload.password,
           { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
         );
+        if (!cur.offline) {
+          await syncStaffAccountProvisioning({
+            action: 'provision',
+            accountId: account.id,
+            staffCode: account.id,
+            username: account.username,
+            fullName: account.name,
+            contactEmail: account.email,
+            authLoginEmail,
+            password: payload.password,
+            role: account.role,
+            status: account.status,
+            assignedStateId: account.assignedStateId,
+            assignedLgaId: account.assignedLgaId,
+            assignedFacilityId: account.assignedFacilityId,
+            facilityName: assignedFacName,
+          });
+        }
       });
       showToast(`Admin account created: @${account.username}`);
     },
@@ -943,12 +1077,19 @@ export default function App() {
         ),
         auditLog: [`${prev.staffName} updated admin ${adminId} status to ${status}`, ...prev.auditLog],
       }));
-      enqueuePersist(() =>
-        authCacheRepository.setAccountStatus(adminId, status, {
+      enqueuePersist(async () => {
+        await authCacheRepository.setAccountStatus(adminId, status, {
           actorId: cur.staffId,
           actorName: cur.staffName,
-        })
-      );
+        });
+        if (!cur.offline) {
+          await syncStaffAccountProvisioning({
+            action: 'set_status',
+            accountId: adminId,
+            status,
+          });
+        }
+      });
       showToast(`Administrative account status: ${status}`);
     },
     [enqueuePersist, showToast]
@@ -1110,107 +1251,308 @@ export default function App() {
     showToast('Device facility assignment cleared. Clinical onboarding will prompt on next clinical sign-in.');
   }, [enqueuePersist, showToast]);
 
-  const handleVerifyOnboarding = useCallback(
-    (
-      email: string,
-      fullName: string
-    ): { ok: true; facilityName: string } | { ok: false; error: string } => {
-      const result = verifyStaffOnboarding(state, email, fullName);
-      if (!result.ok) {
-        return result;
-      }
-
+  const applyAuthenticatedSession = useCallback(
+    (res: AuthenticatedSessionPayload) => {
       setState((prev) => ({
         ...prev,
-        facilityConfig: result.facilityConfig,
-        activeFacility: result.facility.name,
+        position: res.role,
+        effectiveRole: res.effectiveRole,
+        activePermissions: res.permissions,
+        staffName: res.staffName,
+        staffId: res.staffId,
+        activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
+        viewingFacilityId: null,
+        adminViewContext: null,
+        activeFacility: res.activeFacility,
+        verifiedPatients: {},
+        emergencyOverrides: {},
+        adminAccounts: res.refreshedAdminAccount
+          ? prev.adminAccounts.some((a) => a.id === res.refreshedAdminAccount!.id)
+            ? prev.adminAccounts.map((a) =>
+                a.id === res.refreshedAdminAccount!.id ? res.refreshedAdminAccount! : a
+              )
+            : [...prev.adminAccounts, res.refreshedAdminAccount]
+          : prev.adminAccounts,
+        staffList: res.refreshedStaffMember
+          ? prev.staffList.some((s) => s.id === res.refreshedStaffMember!.id)
+            ? prev.staffList.map((s) =>
+                s.id === res.refreshedStaffMember!.id ? res.refreshedStaffMember! : s
+              )
+            : [...prev.staffList, res.refreshedStaffMember]
+          : prev.staffList,
+      }));
+
+      setStack(['home']);
+      if (res.kind === 'staff' && stateRef.current.facilityConfig.facilityId) {
+        void registerDeviceInSupabase(
+          stateRef.current.facilityConfig.facilityId,
+          res.userId
+        );
+      }
+      if (res.linkedNow) {
+        showToast(`Supabase Auth linked for ${res.staffName}`);
+      } else if (res.warningMessage) {
+        showToast(res.warningMessage);
+      }
+    },
+    [showToast]
+  );
+
+  const handleVerifyOnboarding = useCallback(
+    async (
+      email: string,
+      fullName: string
+    ): Promise<{ ok: true; facilityName: string } | { ok: false; error: string }> => {
+      const cur = stateRef.current;
+
+      if (DEMO_ONBOARDING_ENABLED) {
+        const result = verifyStaffOnboarding(cur, email, fullName);
+        if (!result.ok) {
+          return result;
+        }
+        setState((prev) => ({
+          ...prev,
+          facilityConfig: result.facilityConfig,
+          activeFacility: result.facility.name,
+          auditLog: [
+            `Device configured for ${result.facility.name} via verified staff ${result.staff.name} (${result.staff.email})`,
+            ...prev.auditLog,
+          ],
+        }));
+        enqueuePersist(() =>
+          adminGeoRepository.saveDeviceConfig(result.facilityConfig, {
+            actorId: result.staff.id,
+            actorName: result.staff.name,
+          })
+        );
+        setOnboardingNotice(null);
+        showToast(`Device configured for ${result.facility.name}`);
+        setStack(['login']);
+        return { ok: true, facilityName: result.facility.name };
+      }
+
+      if (!cur.offline) {
+        const cloudLookup = await verifyStaffFacilityInSupabase(email, fullName);
+        if (!cloudLookup.ok) {
+          return cloudLookup;
+        }
+        await adminGeoRepository.seedGeographyIfEmpty(
+          [
+            {
+              id: cloudLookup.facility.stateId,
+              name: cloudLookup.facility.stateName,
+              code:
+                cloudLookup.facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() ||
+                'ST',
+              zone: 'Nigeria',
+            },
+          ],
+          [
+            {
+              id: cloudLookup.facility.lgaId,
+              stateId: cloudLookup.facility.stateId,
+              name: cloudLookup.facility.lga,
+              code:
+                cloudLookup.facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() ||
+                'LGA',
+            },
+          ],
+          [cloudLookup.facility]
+        );
+        await adminGeoRepository.saveDeviceConfig(cloudLookup.facilityConfig, {
+          actorName: fullName.trim(),
+        });
+        setState((prev) => ({
+          ...prev,
+          facilities: prev.facilities.some((f) => f.id === cloudLookup.facility.id)
+            ? prev.facilities
+            : [cloudLookup.facility, ...prev.facilities],
+          facilityConfig: cloudLookup.facilityConfig,
+          activeFacility: cloudLookup.facility.name,
+          auditLog: [
+            `Device configured for ${cloudLookup.facility.name} via verified registration (${email.trim()})`,
+            ...prev.auditLog,
+          ],
+        }));
+        setOnboardingNotice(null);
+        showToast(`Device configured for ${cloudLookup.facility.name}`);
+        setStack(['login']);
+        return { ok: true, facilityName: cloudLookup.facility.name };
+      }
+
+      const localResult = verifyStaffOnboarding(cur, email, fullName);
+      if (!localResult.ok) {
+        return localResult;
+      }
+      setState((prev) => ({
+        ...prev,
+        facilityConfig: localResult.facilityConfig,
+        activeFacility: localResult.facility.name,
         auditLog: [
-          `Device configured for ${result.facility.name} via verified staff ${result.staff.name} (${result.staff.email})`,
+          `Device configured for ${localResult.facility.name} via verified staff ${localResult.staff.name} (${localResult.staff.email})`,
           ...prev.auditLog,
         ],
       }));
       enqueuePersist(() =>
-        adminGeoRepository.saveDeviceConfig(result.facilityConfig, {
-          actorId: result.staff.id,
-          actorName: result.staff.name,
+        adminGeoRepository.saveDeviceConfig(localResult.facilityConfig, {
+          actorId: localResult.staff.id,
+          actorName: localResult.staff.name,
         })
       );
       setOnboardingNotice(null);
-      showToast(`Device configured for ${result.facility.name}`);
+      showToast(`Device configured for ${localResult.facility.name}`);
       setStack(['login']);
-      return { ok: true, facilityName: result.facility.name };
+      return { ok: true, facilityName: localResult.facility.name };
     },
-    [enqueuePersist, showToast, state]
+    [enqueuePersist, showToast]
+  );
+
+  const handleCompleteInviteOnboarding = useCallback(
+    async (payload: {
+      email: string;
+      usernameOrCode: string;
+      initialPassword?: string;
+      newPassword: string;
+      confirmPassword: string;
+      facility: Facility;
+      facilityConfig: FacilityConfig;
+      requireInitialPassword: boolean;
+    }): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
+      const res = await completeInvitedOnboardingSetup(payload);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        facilities: prev.facilities.some((f) => f.id === res.facility.id)
+          ? prev.facilities
+          : [res.facility, ...prev.facilities],
+        facilityConfig: res.facilityConfig,
+        position: res.role,
+        effectiveRole: res.effectiveRole,
+        activePermissions: res.permissions,
+        staffName: res.staffName,
+        staffId: res.staffId,
+        activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
+        viewingFacilityId: null,
+        adminViewContext: null,
+        activeFacility: res.activeFacility || res.facility.name,
+        verifiedPatients: {},
+        emergencyOverrides: {},
+        adminAccounts: res.refreshedAdminAccount
+          ? prev.adminAccounts.some((a) => a.id === res.refreshedAdminAccount!.id)
+            ? prev.adminAccounts.map((a) =>
+                a.id === res.refreshedAdminAccount!.id ? res.refreshedAdminAccount! : a
+              )
+            : [...prev.adminAccounts, res.refreshedAdminAccount]
+          : prev.adminAccounts,
+        staffList: res.refreshedStaffMember
+          ? prev.staffList.some((s) => s.id === res.refreshedStaffMember!.id)
+            ? prev.staffList.map((s) =>
+                s.id === res.refreshedStaffMember!.id ? res.refreshedStaffMember! : s
+              )
+            : [...prev.staffList, res.refreshedStaffMember]
+          : prev.staffList,
+        auditLog: [
+          `${res.staffName} completed invitation onboarding for ${res.facility.name}`,
+          ...prev.auditLog,
+        ],
+      }));
+
+      setInviteContext(null);
+      setOnboardingNotice(null);
+      setStack(['home']);
+      showToast(`Welcome ${res.staffName}. Device configured for ${res.facility.name}.`);
+      return { ok: true };
+    },
+    [showToast]
   );
 
   const handleSignIn = useCallback(
-    (username: string, password: string) => {
-      const res = resolveSignInAttempt(state, username, password);
+    async (username: string, password: string) => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
+      const res = await authenticateStaffOrAdmin({
+        state: stateRef.current,
+        identifier: username,
+        password,
+      });
+
       if (!res.ok) {
         showToast(res.error);
         return;
       }
 
-      if (res.kind === 'admin') {
-        const matchedAdmin = res.account;
-        setState((prev) => ({
-          ...prev,
-          position: matchedAdmin.role,
-          effectiveRole: 'admin',
-          activePermissions: defaultPermissionsForRole(matchedAdmin.role),
-          staffName: matchedAdmin.name,
-          staffId: matchedAdmin.id,
-          activeAdminAccountId: matchedAdmin.id,
-          viewingFacilityId: null,
-          adminViewContext: null,
-          activeFacility: res.activeFacility,
-          verifiedPatients: {},
-          emergencyOverrides: {},
-        }));
-        setStack(['home']);
+      if (res.mustChangePassword) {
+        pendingAuthSessionRef.current = res;
+        setPendingPasswordSetup({
+          accountId: res.userId,
+          staffName: res.staffName,
+          usernameOrCode: res.refreshedStaffMember?.username || res.staffId,
+          facilityName: res.activeFacility || stateRef.current.facilityConfig.name,
+        });
+        showToast('Please update your initial password before continuing.');
         return;
       }
 
-      if (res.kind === 'staff') {
-        const matched = res.staff;
-        setState((prev) => ({
-          ...prev,
-          position: matched.role,
-          effectiveRole: res.effectiveRole,
-          activePermissions: matched.permissions,
-          staffName: matched.name,
-          staffId: matched.id,
-          activeAdminAccountId: null,
-          viewingFacilityId: null,
-          adminViewContext: null,
-          activeFacility: prev.facilityConfig.name || matched.fac,
-          verifiedPatients: {},
-          emergencyOverrides: {},
-        }));
-        setStack(['home']);
-        return;
-      }
-
-      setState((prev) => ({
-        ...prev,
-        position: res.position,
-        effectiveRole: res.effectiveRole,
-        activePermissions: defaultPermissionsForRole(res.position),
-        staffName: res.staffName,
-        staffId: res.staffId,
-        activeAdminAccountId: null,
-        viewingFacilityId: null,
-        adminViewContext: null,
-        activeFacility: prev.facilityConfig.name,
-        verifiedPatients: {},
-        emergencyOverrides: {},
-      }));
-      setStack(['home']);
+      applyAuthenticatedSession(res);
     },
-    [showToast, state]
+    [applyAuthenticatedSession, showToast]
   );
 
+  const handleCompletePendingPassword = useCallback(
+    async (payload: {
+      newPassword: string;
+      confirmPassword: string;
+    }): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const pendingMeta = pendingPasswordSetup;
+      const pendingSession = pendingAuthSessionRef.current;
+      if (!pendingMeta || !pendingSession) {
+        return { ok: false, error: 'Sign-in session expired. Please sign in again.' };
+      }
+
+      const res = await completePendingPasswordChange({
+        accountId: pendingMeta.accountId,
+        usernameOrCode: pendingMeta.usernameOrCode,
+        newPassword: payload.newPassword,
+        confirmPassword: payload.confirmPassword,
+      });
+      if (!res.ok) {
+        return res;
+      }
+
+      pendingAuthSessionRef.current = null;
+      setPendingPasswordSetup(null);
+      applyAuthenticatedSession({
+        ...pendingSession,
+        mustChangePassword: false,
+        invitationStatus: 'completed',
+        passwordUpdatedAt: res.passwordUpdatedAt,
+      });
+      showToast('Personal password updated.');
+      return { ok: true };
+    },
+    [applyAuthenticatedSession, pendingPasswordSetup, showToast]
+  );
+
+  const handleCancelPendingPassword = useCallback(() => {
+    pendingAuthSessionRef.current = null;
+    setPendingPasswordSetup(null);
+    void signOutMaKsetSession();
+  }, []);
+
   const handleLogout = useCallback(() => {
+    void signOutMaKsetSession();
+    pendingAuthSessionRef.current = null;
+    setPendingPasswordSetup(null);
+    setInviteContext(null);
     setDraftEncounter(null);
     setState((prev) => ({
       ...prev,
@@ -1832,21 +2174,34 @@ export default function App() {
   if (currentScreen === 'splash') {
     return (
       <SplashScreen
-        onContinue={() => setStack([getPostSplashRoute(stateRef.current.facilityConfig)])}
+        onContinue={() =>
+          setStack([
+            inviteContext ? 'onboarding' : getPostSplashRoute(stateRef.current.facilityConfig),
+          ])
+        }
       />
     );
   }
 
-  if (currentScreen === 'onboarding' && !FACILITY_ONBOARDING_DISABLED_FOR_DEMO) {
+  if (
+    currentScreen === 'onboarding' &&
+    (!FACILITY_ONBOARDING_DISABLED_FOR_DEMO || Boolean(inviteContext))
+  ) {
     return (
       <>
         <FacilityOnboardingScreen
           darkMode={darkMode}
           staffList={state.staffList}
           initialNotice={onboardingNotice}
+          inviteContext={inviteContext}
           onToggleDark={() => setDarkMode((d) => !d)}
           onVerifyOnboarding={handleVerifyOnboarding}
-          onGoToAdminLogin={() => setStack(['login'])}
+          onVerifyInviteFacility={verifyStaffFacilityInSupabase}
+          onCompleteInviteOnboarding={handleCompleteInviteOnboarding}
+          onGoToAdminLogin={() => {
+            setInviteContext(null);
+            setStack(['login']);
+          }}
         />
         {toastMessage && (
           <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 max-w-md w-[calc(100%-2rem)] rounded-xl bg-[#13221A] px-4 py-3 text-center text-sm font-medium text-white shadow-xl">
@@ -1868,8 +2223,11 @@ export default function App() {
           lgas={state.lgas}
           staffList={state.staffList}
           adminAccounts={state.adminAccounts}
+          pendingPasswordSetup={pendingPasswordSetup}
           onToggleDark={() => setDarkMode((d) => !d)}
           onSignIn={handleSignIn}
+          onCompletePendingPassword={handleCompletePendingPassword}
+          onCancelPendingPassword={handleCancelPendingPassword}
           onOpenOnboarding={
             !FACILITY_ONBOARDING_DISABLED_FOR_DEMO && !state.facilityConfig.configured
               ? () => setStack(['onboarding'])
@@ -2063,14 +2421,6 @@ export default function App() {
         );
       }}
       onToggleDark={() => setDarkMode((d) => !d)}
-      onSwitchFacilityDemo={() => {
-        const allFacs = [state.facilityConfig.name, ...state.facilities.map((f) => f.name)];
-        const idx = allFacs.indexOf(state.activeFacility);
-        const nextFac = allFacs[(idx + 1) % allFacs.length];
-        setState((prev) => ({ ...prev, activeFacility: nextFac }));
-        showToast(`Viewing facility: ${nextFac}`);
-        setStack(['home']);
-      }}
       onLogout={handleLogout}
       onToast={showToast}
     >
@@ -2200,45 +2550,6 @@ export default function App() {
           state={state}
           onNavigate={(r, reset) => navigate(r, reset)}
           onSelectService={() => navigate('search')}
-          onAcceptReferral={(refId) => {
-            const cur = stateRef.current;
-            const ref = cur.referrals.find((r) => r.id === refId);
-            if (!ref) return;
-            const stamp = nowTimeLabel();
-            const msg = `Referral accepted by ${ref.to}`;
-            setState((prev) => ({
-              ...prev,
-              referrals: prev.referrals.map((r) =>
-                r.id === refId ? { ...r, status: 'Accepted', acceptedAt: stamp } : r
-              ),
-              notifications: [
-                {
-                  uid: `notif-${Date.now()}`,
-                  kind: 'ref',
-                  patientId: ref.patientId,
-                  patientName: ref.patientName,
-                  text: msg,
-                  read: false,
-                  time: stamp,
-                },
-                ...prev.notifications,
-              ],
-            }));
-            enqueuePersist(() =>
-              referralRepository.acceptReferral(refId, {
-                actorId: cur.staffId,
-                actorName: cur.staffName,
-                facilityId: resolveFacilityId(cur, ref.to),
-                displayTime: stamp,
-                notifyMessage: msg,
-              })
-            );
-            showToast(`Accepted. ${ref.from} is notified.`);
-          }}
-          onOpenReferralOutcome={(refId) => {
-            setActiveReferralId(refId);
-            navigate('rfo');
-          }}
           onLogout={handleLogout}
           onToast={showToast}
         />
@@ -2815,12 +3126,19 @@ export default function App() {
               ),
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
-            enqueuePersist(() =>
-              authCacheRepository.setAccountStatus(staffId, status, {
+            enqueuePersist(async () => {
+              await authCacheRepository.setAccountStatus(staffId, status, {
                 actorId: cur.staffId,
                 actorName: cur.staffName,
-              })
-            );
+              });
+              if (!cur.offline) {
+                await syncStaffAccountProvisioning({
+                  action: 'set_status',
+                  accountId: staffId,
+                  status,
+                });
+              }
+            });
             const target = cur.staffList.find((s) => s.id === staffId);
             showToast(`${target?.name || 'Staff'}: ${status}`);
           }}
@@ -2855,6 +3173,14 @@ export default function App() {
             const id = `${prefix}-${1000 + cur.staffList.length}`;
             const facId = cur.facilityConfig.facilityId || resolveFacilityId(cur);
             const facName = cur.facilityConfig.name || cur.activeFacility;
+            const cleanEmail = email.trim().toLowerCase();
+            const authLoginEmail = deriveCanonicalStaffAuthEmail({
+              contactEmail: cleanEmail,
+              username,
+              staffCode: id,
+              id,
+            });
+            const nowIso = new Date().toISOString();
             setState((prev) => ({
               ...prev,
               staffList: [
@@ -2862,9 +3188,9 @@ export default function App() {
                 {
                   id,
                   username,
-                  password,
+                  password: '',
                   name,
-                  email,
+                  email: cleanEmail,
                   role,
                   fac: facName,
                   facilityId: facId,
@@ -2878,26 +3204,52 @@ export default function App() {
               ],
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
-            enqueuePersist(() =>
-              authCacheRepository
-                .upsertAccount(
-                  {
-                    id,
-                    staffCode: id,
-                    username,
-                    fullName: name,
-                    contactEmail: email,
-                    role,
-                    status: 'Active',
-                    assignedFacilityId: facId,
-                    facilityName: facName,
-                    permissions,
-                  },
+            enqueuePersist(async () => {
+              await authCacheRepository.upsertAccount(
+                {
+                  id,
+                  authLoginEmail,
+                  staffCode: id,
+                  username,
+                  fullName: name,
+                  contactEmail: cleanEmail,
+                  role,
+                  status: 'Active',
+                  assignedFacilityId: facId,
+                  facilityName: facName,
+                  permissions,
+                  invitationStatus: 'invited',
+                  invitedAt: nowIso,
+                  mustChangePassword: true,
+                },
+                password,
+                { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+              );
+              if (!cur.offline) {
+                const inviteRes = await syncStaffAccountProvisioning({
+                  action: 'provision',
+                  accountId: id,
+                  staffCode: id,
+                  username,
+                  fullName: name,
+                  contactEmail: cleanEmail,
+                  authLoginEmail,
                   password,
-                  { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
-                )
-                .then(() => undefined)
-            );
+                  sendInvite: true,
+                  inviteRedirectTo: getInviteRedirectUrl(),
+                  role,
+                  status: 'Active',
+                  assignedFacilityId: facId,
+                  facilityName: facName,
+                  permissions,
+                });
+                if (inviteRes.synced) {
+                  showToast(`${name} enrolled & invitation sent to ${cleanEmail}`);
+                } else if (inviteRes.error) {
+                  showToast(`${name} saved locally; invitation error: ${inviteRes.error}`);
+                }
+              }
+            });
             showToast(`${name} enrolled (${id}). Username: ${username}`);
           }}
           onToast={showToast}

@@ -48,6 +48,17 @@ export function getSupabaseClient(): SupabaseClient {
   return supabase;
 }
 
+export function createEphemeralSupabaseClient(): SupabaseClient | null {
+  if (!isSupabaseConfigured) return null;
+  return createClient(supabaseUrl, supabasePublishableKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
 export async function checkSupabaseHealth(): Promise<SupabaseHealthResult> {
   if (!isSupabaseConfigured) {
     return {

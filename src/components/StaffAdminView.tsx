@@ -94,12 +94,20 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
   const handleEnroll = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPass = password.trim();
+
+    if (!cleanName) {
       onToast('Enter the staff full name');
       return;
     }
-    if (!password.trim()) {
-      onToast('Set an initial password for this staff account');
+    if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+      onToast('Enter a valid staff email address to send their invitation');
+      return;
+    }
+    if (!cleanPass || cleanPass.length < 6) {
+      onToast('Set an initial password of at least 6 characters for this staff account');
       return;
     }
     const role: Exclude<StaffMember['role'], 'oc'> = roleLabel.includes('Lab')
@@ -112,13 +120,13 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
     const cleanUser =
       username.trim() ||
-      name.trim().split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      cleanName.split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
 
     onEnrollStaff({
-      name: name.trim(),
+      name: cleanName,
       username: cleanUser,
-      password: password.trim(),
-      email: email.trim().toLowerCase() || `${cleanUser}@makset.phc`,
+      password: cleanPass,
+      email: cleanEmail,
       role,
       permissions: newPerms,
     });
@@ -305,25 +313,25 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-                Email
+                Email (invitation link sent automatically)
               </label>
               <input
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="maryam@makset.phc"
+                placeholder="staff@facility.ng"
                 className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-                Initial Password
+                Initial Password (shared offline, never emailed)
               </label>
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Set staff password"
+                placeholder="Minimum 6 characters"
                 className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
               />
             </div>

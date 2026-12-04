@@ -20,8 +20,12 @@ const ADMIN_ROLES: AdminRole[] = [
   'facility_admin',
 ];
 
+export type InvitationStatus = 'not_sent' | 'invited' | 'accepted' | 'completed';
+
 export interface CachedUserAccount {
   id: string;
+  authUserId: string | null;
+  authLoginEmail: string | null;
   staffCode: string;
   username: string;
   fullName: string;
@@ -34,12 +38,25 @@ export interface CachedUserAccount {
   facilityName: string;
   permissions: AccessPermissions;
   hasOfflineVerifier: boolean;
+  invitationStatus: InvitationStatus;
+  invitedAt: string | null;
+  onboardingCompletedAt: string | null;
+  passwordUpdatedAt: string | null;
+  mustChangePassword: boolean;
   createdAt: string;
 }
 
 function mapCachedAccount(row: Record<string, unknown>): CachedUserAccount {
+  const rawInv = row.invitation_status ? String(row.invitation_status) : 'not_sent';
+  const invitationStatus: InvitationStatus =
+    rawInv === 'invited' || rawInv === 'accepted' || rawInv === 'completed'
+      ? rawInv
+      : 'not_sent';
+
   return {
     id: String(row.id),
+    authUserId: row.auth_user_id ? String(row.auth_user_id) : null,
+    authLoginEmail: row.auth_login_email ? String(row.auth_login_email) : null,
     staffCode: String(row.staff_code),
     username: String(row.username),
     fullName: String(row.full_name),
@@ -60,6 +77,13 @@ function mapCachedAccount(row: Record<string, unknown>): CachedUserAccount {
       manageStaff: Number(row.perm_manage_staff) === 1,
     },
     hasOfflineVerifier: Boolean(row.offline_verifier_hash),
+    invitationStatus,
+    invitedAt: row.invited_at ? String(row.invited_at) : null,
+    onboardingCompletedAt: row.onboarding_completed_at
+      ? String(row.onboarding_completed_at)
+      : null,
+    passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
+    mustChangePassword: Number(row.must_change_password ?? 0) === 1,
     createdAt: String(row.created_at),
   };
 }
@@ -142,6 +166,62 @@ export const authCacheRepository = {
     return rows.map((r) => toAdminAccountView(mapCachedAccount(r)));
   },
 
+  async findByIdentifier(
+    identifier: string,
+    facilityId?: string
+  ): Promise<CachedUserAccount | null> {
+    const clean = identifier.trim().toLowerCase();
+    if (!clean) return null;
+
+    if (clean === 'admin') {
+      const supRows = await sqliteClient.query<Record<string, unknown>>(
+        `SELECT * FROM user_accounts_cache
+         WHERE deleted_at IS NULL AND role = 'supreme_admin'
+         ORDER BY created_at ASC
+         LIMIT 1;`
+      );
+      if (supRows.length > 0) {
+        return mapCachedAccount(supRows[0]);
+      }
+    }
+
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT * FROM user_accounts_cache
+       WHERE deleted_at IS NULL
+         AND (
+           LOWER(username) = ?
+           OR LOWER(staff_code) = ?
+           OR LOWER(IFNULL(contact_email, '')) = ?
+           OR LOWER(IFNULL(auth_login_email, '')) = ?
+         )
+       LIMIT 5;`,
+      [clean, clean, clean, clean]
+    );
+    if (rows.length === 0) return null;
+
+    const matchedRow =
+      (facilityId
+        ? rows.find(
+            (r) =>
+              !r.assigned_facility_id ||
+              String(r.assigned_facility_id) === facilityId
+          )
+        : rows[0]) || rows[0];
+    return mapCachedAccount(matchedRow);
+  },
+
+  async findByAuthUserId(authUserId: string): Promise<CachedUserAccount | null> {
+    const clean = authUserId.trim();
+    if (!clean) return null;
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT * FROM user_accounts_cache
+       WHERE deleted_at IS NULL AND auth_user_id = ?
+       LIMIT 1;`,
+      [clean]
+    );
+    return rows.length > 0 ? mapCachedAccount(rows[0]) : null;
+  },
+
   /**
    * Stores user profile and salted PBKDF2-SHA256 offline verifier hash only.
    * Plaintext passwords are NEVER persisted to SQLite.
@@ -149,6 +229,8 @@ export const authCacheRepository = {
   async upsertAccount(
     input: {
       id: string;
+      authUserId?: string | null;
+      authLoginEmail?: string | null;
       staffCode?: string;
       username: string;
       fullName: string;
@@ -160,6 +242,11 @@ export const authCacheRepository = {
       assignedFacilityId?: string;
       facilityName?: string;
       permissions?: AccessPermissions;
+      invitationStatus?: InvitationStatus;
+      invitedAt?: string | null;
+      onboardingCompletedAt?: string | null;
+      passwordUpdatedAt?: string | null;
+      mustChangePassword?: boolean;
       createdAt?: string;
     },
     rawPasswordOptional?: string,
@@ -173,17 +260,21 @@ export const authCacheRepository = {
     const perms = input.permissions || DEFAULT_ADMIN_PERMISSIONS;
     const staffCode = input.staffCode || input.id;
     const createdAt = input.createdAt || now;
+    const invitationStatus: InvitationStatus = input.invitationStatus || 'not_sent';
 
     await sqliteClient.withTransaction(async (tx) => {
       await tx.run(
         `INSERT INTO user_accounts_cache (
-          id, staff_code, username, full_name, contact_email, role, status,
+          id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status,
           assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name,
           perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy,
           perm_referrals, perm_reports_dashboards, perm_manage_staff,
-          offline_verifier_hash, created_at, client_updated_at, sync_version
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          offline_verifier_hash, invitation_status, invited_at, onboarding_completed_at,
+          password_updated_at, must_change_password, created_at, client_updated_at, sync_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         ON CONFLICT(id) DO UPDATE SET
+          auth_user_id = COALESCE(excluded.auth_user_id, user_accounts_cache.auth_user_id),
+          auth_login_email = COALESCE(excluded.auth_login_email, user_accounts_cache.auth_login_email),
           staff_code = excluded.staff_code,
           username = excluded.username,
           full_name = excluded.full_name,
@@ -202,10 +293,25 @@ export const authCacheRepository = {
           perm_reports_dashboards = excluded.perm_reports_dashboards,
           perm_manage_staff = excluded.perm_manage_staff,
           offline_verifier_hash = COALESCE(excluded.offline_verifier_hash, user_accounts_cache.offline_verifier_hash),
+          invitation_status = CASE
+            WHEN excluded.invitation_status = 'completed' THEN 'completed'
+            WHEN excluded.invitation_status = 'accepted' AND user_accounts_cache.invitation_status <> 'completed' THEN 'accepted'
+            WHEN excluded.invitation_status = 'invited' AND user_accounts_cache.invitation_status = 'not_sent' THEN 'invited'
+            ELSE user_accounts_cache.invitation_status
+          END,
+          invited_at = COALESCE(excluded.invited_at, user_accounts_cache.invited_at),
+          onboarding_completed_at = COALESCE(excluded.onboarding_completed_at, user_accounts_cache.onboarding_completed_at),
+          password_updated_at = COALESCE(excluded.password_updated_at, user_accounts_cache.password_updated_at),
+          must_change_password = CASE
+            WHEN excluded.onboarding_completed_at IS NOT NULL AND excluded.must_change_password = 0 THEN 0
+            ELSE excluded.must_change_password
+          END,
           client_updated_at = excluded.client_updated_at,
           sync_version = user_accounts_cache.sync_version + 1;`,
         [
           input.id,
+          input.authUserId ?? null,
+          input.authLoginEmail ?? null,
           staffCode,
           input.username,
           input.fullName,
@@ -224,6 +330,11 @@ export const authCacheRepository = {
           perms.reportsDashboards ? 1 : 0,
           perms.manageStaff ? 1 : 0,
           verifierHash,
+          invitationStatus,
+          input.invitedAt ?? null,
+          input.onboardingCompletedAt ?? null,
+          input.passwordUpdatedAt ?? null,
+          input.mustChangePassword ? 1 : 0,
           createdAt,
           now,
         ]
@@ -399,56 +510,129 @@ export const authCacheRepository = {
     });
   },
 
+  async bindAuthUser(
+    accountId: string,
+    authUserId: string,
+    authLoginEmail?: string | null,
+    invitationMeta?: {
+      invitationStatus?: InvitationStatus;
+      invitedAt?: string | null;
+      onboardingCompletedAt?: string | null;
+      passwordUpdatedAt?: string | null;
+      mustChangePassword?: boolean;
+    }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.run(
+      `UPDATE user_accounts_cache
+          SET auth_user_id = ?,
+              auth_login_email = COALESCE(?, auth_login_email),
+              invitation_status = COALESCE(?, invitation_status),
+              invited_at = COALESCE(?, invited_at),
+              onboarding_completed_at = COALESCE(?, onboarding_completed_at),
+              password_updated_at = COALESCE(?, password_updated_at),
+              must_change_password = COALESCE(?, must_change_password),
+              client_updated_at = ?
+        WHERE id = ?;`,
+      [
+        authUserId,
+        authLoginEmail ?? null,
+        invitationMeta?.invitationStatus ?? null,
+        invitationMeta?.invitedAt ?? null,
+        invitationMeta?.onboardingCompletedAt ?? null,
+        invitationMeta?.passwordUpdatedAt ?? null,
+        invitationMeta?.mustChangePassword === undefined
+          ? null
+          : invitationMeta.mustChangePassword
+            ? 1
+            : 0,
+        now,
+        accountId,
+      ]
+    );
+  },
+
+  async updateAccountPasswordAndOnboarding(
+    accountId: string,
+    rawNewPassword?: string | null,
+    meta?: {
+      onboardingCompletedAt?: string | null;
+      passwordUpdatedAt?: string | null;
+      mustChangePassword?: boolean;
+      invitationStatus?: InvitationStatus;
+    }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    const verifierHash =
+      rawNewPassword && rawNewPassword.trim().length > 0
+        ? await platformKeyProvider.deriveVerifierHash(rawNewPassword.trim())
+        : null;
+
+    await sqliteClient.run(
+      `UPDATE user_accounts_cache
+          SET offline_verifier_hash = COALESCE(?, offline_verifier_hash),
+              invitation_status = COALESCE(?, invitation_status),
+              onboarding_completed_at = COALESCE(?, onboarding_completed_at),
+              password_updated_at = COALESCE(?, password_updated_at),
+              must_change_password = COALESCE(?, must_change_password),
+              client_updated_at = ?
+        WHERE id = ?;`,
+      [
+        verifierHash,
+        meta?.invitationStatus ?? null,
+        meta?.onboardingCompletedAt ?? null,
+        meta?.passwordUpdatedAt ?? null,
+        meta?.mustChangePassword === undefined
+          ? null
+          : meta.mustChangePassword
+            ? 1
+            : 0,
+        now,
+        accountId,
+      ]
+    );
+  },
+
   async verifyOfflineCredentials(
     identifier: string,
     password: string,
     facilityId?: string
   ): Promise<
     | { ok: true; account: CachedUserAccount }
-    | { ok: false; reason: 'not_found' | 'inactive' | 'invalid_secret' | 'no_offline_verifier' }
+    | {
+        ok: false;
+        reason: 'not_found' | 'inactive' | 'invalid_secret' | 'no_offline_verifier';
+        status?: StaffStatus;
+        account?: CachedUserAccount;
+      }
   > {
     const cleanIdentifier = identifier.trim().toLowerCase();
-    const rows = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT * FROM user_accounts_cache
-       WHERE deleted_at IS NULL
-         AND (
-           LOWER(username) = ?
-           OR LOWER(staff_code) = ?
-           OR LOWER(IFNULL(contact_email, '')) = ?
-         )
-       LIMIT 5;`,
-      [cleanIdentifier, cleanIdentifier, cleanIdentifier]
-    );
+    const matched = await this.findByIdentifier(cleanIdentifier, facilityId);
 
-    if (rows.length === 0) {
+    if (!matched) {
       return { ok: false, reason: 'not_found' };
     }
 
-    const matchedRow =
-      (facilityId
-        ? rows.find(
-            (r) =>
-              !r.assigned_facility_id ||
-              String(r.assigned_facility_id) === facilityId
-          )
-        : rows[0]) || rows[0];
-
-    if (String(matchedRow.status) !== 'Active') {
-      return { ok: false, reason: 'inactive' };
+    if (matched.status !== 'Active') {
+      return { ok: false, reason: 'inactive', status: matched.status, account: matched };
     }
 
-    const storedHash = matchedRow.offline_verifier_hash
-      ? String(matchedRow.offline_verifier_hash)
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT offline_verifier_hash FROM user_accounts_cache WHERE id = ? LIMIT 1;`,
+      [matched.id]
+    );
+    const storedHash = rows[0]?.offline_verifier_hash
+      ? String(rows[0].offline_verifier_hash)
       : null;
     if (!storedHash) {
-      return { ok: false, reason: 'no_offline_verifier' };
+      return { ok: false, reason: 'no_offline_verifier', account: matched };
     }
 
     const valid = await platformKeyProvider.verifySecret(password, storedHash);
     if (!valid) {
-      return { ok: false, reason: 'invalid_secret' };
+      return { ok: false, reason: 'invalid_secret', account: matched };
     }
 
-    return { ok: true, account: mapCachedAccount(matchedRow) };
+    return { ok: true, account: matched };
   },
 };

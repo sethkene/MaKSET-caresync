@@ -54,7 +54,6 @@ interface AppShellProps {
   onToggleMute: () => void;
   onToggleNinGate: () => void;
   onToggleDark: () => void;
-  onSwitchFacilityDemo: () => void;
   onLogout: () => void;
   onToast: (msg: string) => void;
   children: React.ReactNode;
@@ -76,7 +75,6 @@ export const AppShell: React.FC<AppShellProps> = ({
   onToggleMute,
   onToggleNinGate,
   onToggleDark,
-  onSwitchFacilityDemo,
   onLogout,
   onToast,
   children,
@@ -115,9 +113,6 @@ export const AppShell: React.FC<AppShellProps> = ({
     return state.activeFacility;
   })();
 
-  const homeFacilityName = state.facilityConfig.name;
-  const isReceivingFacilityDemo =
-    !isAdmin && state.activeFacility !== homeFacilityName;
   const activeFacilityStaffCount = state.staffList.filter(
     (s) => s.fac === state.activeFacility && s.status === 'Active'
   ).length;
@@ -278,7 +273,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       label: 'Patients',
       route: 'search',
       icon: Users,
-      visible: !isReceivingFacilityDemo && perms.patients,
+      visible: perms.patients,
     },
     {
       id: 'Tasks',
@@ -286,21 +281,21 @@ export const AppShell: React.FC<AppShellProps> = ({
       route: 'tasks',
       icon: ClipboardList,
       badge: taskBadgeCount,
-      visible: !isReceivingFacilityDemo && (hasTasksAccess || perms.clinicalEncounters),
+      visible: hasTasksAccess || perms.clinicalEncounters,
     },
     {
       id: 'Reports',
       label: 'Reports',
       route: 'reports',
       icon: FileBarChart2,
-      visible: !isReceivingFacilityDemo && perms.reportsDashboards,
+      visible: perms.reportsDashboards,
     },
     {
       id: 'More',
       label: 'More',
       route: 'more',
       icon: MoreHorizontal,
-      visible: !isReceivingFacilityDemo,
+      visible: true,
     },
   ];
   const clinicalNavItems: NavItem[] = clinicalNavCandidates.filter((item) => item.visible);
@@ -346,7 +341,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   };
 
   const activeNavId = navTabMap[currentScreen] || (isAdmin ? 'Overview' : 'Home');
-  const showBottomNav = !isReceivingFacilityDemo && mobileBottomNavItems.length > 1;
+  const showBottomNav = mobileBottomNavItems.length > 1;
 
   const drawerContent = (
     <div className="flex h-full flex-col bg-white dark:bg-[#15221B]">
@@ -501,20 +496,6 @@ export const AppShell: React.FC<AppShellProps> = ({
             >
               <RefreshCw className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
               <span>Sync &amp; Audit Status</span>
-            </button>
-          )}
-
-          {!isAdmin && perms.referrals && (
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerOpen(false);
-                onSwitchFacilityDemo();
-              }}
-              className="flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
-            >
-              <Building2 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
-              <span>Switch Receiving Facility View</span>
             </button>
           )}
 
@@ -689,7 +670,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </button>
               )}
 
-              {!isAdmin && perms.clinicalEncounters && !isReceivingFacilityDemo && (
+              {!isAdmin && perms.clinicalEncounters && (
                 <button
                   type="button"
                   onClick={() => onNavigate('notif')}
