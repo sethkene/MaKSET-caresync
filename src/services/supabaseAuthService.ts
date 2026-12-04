@@ -5,7 +5,10 @@ import {
   isSupabaseConfigured,
   supabase,
 } from '../lib/supabase';
-import { adminGeoRepository } from '../repositories/adminGeoRepository';
+import {
+  adminGeoRepository,
+  writeWebDeviceBindingMirror,
+} from '../repositories/adminGeoRepository';
 import {
   authCacheRepository,
   type CachedUserAccount,
@@ -74,6 +77,8 @@ export interface AuthenticatedSessionPayload {
   passwordUpdatedAt?: string | null;
   refreshedAdminAccount?: AdminAccount;
   refreshedStaffMember?: StaffMember;
+  resolvedFacility?: Facility;
+  resolvedFacilityConfig?: FacilityConfig;
   warningMessage?: string;
 }
 
@@ -160,11 +165,17 @@ export function deriveCanonicalStaffAuthEmail(input: {
   return `${slug || 'staff'}@staff.makset.ng`;
 }
 
+function normalizeLoginIdentifier(identifier: string): string {
+  const trimmed = identifier.trim();
+  if (!trimmed) return '';
+  return trimmed.includes('@') ? trimmed : trimmed.replace(/^@+/, '').trim();
+}
+
 function buildCandidateAuthEmails(
   identifier: string,
   cached: CachedUserAccount | null
 ): string[] {
-  const clean = identifier.trim().toLowerCase();
+  const clean = normalizeLoginIdentifier(identifier).toLowerCase();
   const candidates: string[] = [];
   const push = (val?: string | null) => {
     const norm = val?.trim().toLowerCase();
@@ -237,11 +248,163 @@ function isNetworkOrUnavailableAuthError(errMsg: string): boolean {
   );
 }
 
+async function resolveAndBindFacilityFromSupabase(
+  cloudAcc: RpcAccountPayload,
+  existingFacilities: Facility[],
+  existingStates: StateRecord[],
+  existingLgas: LgaRecord[]
+): Promise<{ facility: Facility; facilityConfig: FacilityConfig } | null> {
+  if (!cloudAcc.assignedFacilityId) return null;
+
+  let facility: Facility | undefined = existingFacilities.find(
+    (f) => f.id === cloudAcc.assignedFacilityId && f.status === 'Active'
+  );
+  let stateRec: StateRecord | undefined = facility
+    ? existingStates.find((s) => s.id === facility!.stateId)
+    : undefined;
+  let lgaRec: LgaRecord | undefined = facility
+    ? existingLgas.find((l) => l.id === facility!.lgaId)
+    : undefined;
+
+  if (!facility && isSupabaseConfigured && supabase) {
+    const { data: facRow, error: facErr } = await supabase
+      .from('facilities')
+      .select(
+        'id, code, name, type, custom_type_label, state_id, state_name, lga_id, lga_name, ward, address, status'
+      )
+      .eq('id', cloudAcc.assignedFacilityId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (!facErr && facRow && facRow.status === 'Active') {
+      facility = {
+        id: String(facRow.id),
+        code: String(facRow.code || ''),
+        name: String(facRow.name || cloudAcc.facilityName || 'Assigned Facility'),
+        type: (facRow.type as FacilityType) || 'PHC',
+        customTypeLabel: facRow.custom_type_label
+          ? String(facRow.custom_type_label)
+          : undefined,
+        stateId: String(facRow.state_id),
+        stateName: String(facRow.state_name || ''),
+        lgaId: String(facRow.lga_id),
+        lga: String(facRow.lga_name || ''),
+        ward: String(facRow.ward || 'Central Ward'),
+        address: String(facRow.address || ''),
+        status: 'Active',
+        isSample: false,
+      };
+    }
+  }
+
+  if (!facility) {
+    return null;
+  }
+
+  if (!stateRec && isSupabaseConfigured && supabase) {
+    const { data: stRow } = await supabase
+      .from('states')
+      .select('id, name, code, zone')
+      .eq('id', facility.stateId)
+      .maybeSingle();
+    if (stRow) {
+      stateRec = {
+        id: String(stRow.id),
+        name: String(stRow.name),
+        code: String(stRow.code),
+        zone: String(stRow.zone || 'Nigeria'),
+      };
+    }
+  }
+
+  if (!lgaRec && isSupabaseConfigured && supabase) {
+    const { data: lgaRow } = await supabase
+      .from('lgas')
+      .select('id, state_id, name, code')
+      .eq('id', facility.lgaId)
+      .maybeSingle();
+    if (lgaRow) {
+      lgaRec = {
+        id: String(lgaRow.id),
+        stateId: String(lgaRow.state_id),
+        name: String(lgaRow.name),
+        code: String(lgaRow.code),
+      };
+    }
+  }
+
+  const resolvedState: StateRecord = stateRec || {
+    id: facility.stateId,
+    name: facility.stateName,
+    code: facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() || 'ST',
+    zone: 'Nigeria',
+  };
+
+  const resolvedLga: LgaRecord = lgaRec || {
+    id: facility.lgaId,
+    stateId: facility.stateId,
+    name: facility.lga,
+    code: facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() || 'LGA',
+  };
+
+  const facilityConfig: FacilityConfig = {
+    configured: true,
+    facilityId: facility.id,
+    code: facility.code,
+    name: facility.name,
+    type: facility.type,
+    lgaId: facility.lgaId,
+    lga: facility.lga,
+    stateId: facility.stateId,
+    stateName: facility.stateName,
+    ward: facility.ward,
+    address: facility.address,
+  };
+
+  writeWebDeviceBindingMirror({
+    facilityConfig,
+    facility,
+    state: resolvedState,
+    lga: resolvedLga,
+    updatedAt: new Date().toISOString(),
+  });
+
+  try {
+    await adminGeoRepository.seedGeographyIfEmpty(
+      [resolvedState],
+      [resolvedLga],
+      [facility]
+    );
+    await adminGeoRepository.saveDeviceConfig(
+      facilityConfig,
+      {
+        actorId: cloudAcc.id,
+        actorName: cloudAcc.fullName,
+      },
+      {
+        facility,
+        state: resolvedState,
+        lga: resolvedLga,
+      }
+    );
+  } catch (err) {
+    console.warn('[MaKSET Auth] Local SQLite facility bind fallback to Web mirror:', err);
+  }
+
+  await registerDeviceInSupabase(facility.id, cloudAcc.id);
+  return { facility, facilityConfig };
+}
+
 function mapCloudAccountToPayload(
   refreshed: CachedUserAccount,
   authMode: 'supabase' | 'offline-sqlite',
   activeFacility: string,
-  opts?: { linkedNow?: boolean; warningMessage?: string }
+  opts?: {
+    linkedNow?: boolean;
+    warningMessage?: string;
+    resolvedFacility?: Facility;
+    resolvedFacilityConfig?: FacilityConfig;
+  }
 ): AuthenticatedSessionPayload {
   const adminAccount = isAdminRole(refreshed.role);
   return {
@@ -267,6 +430,8 @@ function mapCloudAccountToPayload(
     mustChangePassword: refreshed.mustChangePassword,
     onboardingCompletedAt: refreshed.onboardingCompletedAt,
     passwordUpdatedAt: refreshed.passwordUpdatedAt,
+    resolvedFacility: opts?.resolvedFacility,
+    resolvedFacilityConfig: opts?.resolvedFacilityConfig,
     warningMessage: opts?.warningMessage,
     refreshedAdminAccount: adminAccount
       ? {
@@ -453,7 +618,8 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
 
 export async function verifyStaffFacilityInSupabase(
   email: string,
-  fullName: string
+  fullName: string,
+  opts?: { clearExistingSession?: boolean }
 ): Promise<OnboardingFacilityLookupResult> {
   if (!isSupabaseConfigured || !supabase) {
     return {
@@ -472,6 +638,9 @@ export async function verifyStaffFacilityInSupabase(
   }
 
   try {
+    if (opts?.clearExistingSession) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    }
     const fingerprint = await platformKeyProvider.getOrCreateDeviceFingerprint();
     const { data, error } = await supabase.rpc('verify_staff_onboarding_facility', {
       p_email: cleanEmail,
@@ -594,7 +763,7 @@ export async function completeInvitedOnboardingSetup(params: {
     };
   }
 
-  const cleanIdent = params.usernameOrCode.trim();
+  const cleanIdent = normalizeLoginIdentifier(params.usernameOrCode);
   const cleanInitial = (params.initialPassword || '').trim();
   const cleanNew = params.newPassword.trim();
   const cleanConfirm = params.confirmPassword.trim();
@@ -641,14 +810,60 @@ export async function completeInvitedOnboardingSetup(params: {
     };
   }
 
+  // Verify the invited profile & identifier BEFORE mutating the Supabase Auth password
+  const { data: preLinkData, error: preLinkError } = await supabase.rpc(
+    'link_and_fetch_staff_profile'
+  );
+  if (preLinkError) {
+    return {
+      ok: false,
+      error: 'Unable to verify your MaKSET account profile. Check your network and try again.',
+    };
+  }
+  const preRes = preLinkData as RpcStaffProfileResponse | null;
+  if (!preRes || !preRes.ok || !preRes.account) {
+    return {
+      ok: false,
+      error: preRes?.message || 'No active MaKSET account matches this invitation session.',
+    };
+  }
+  const preAcc = preRes.account;
+  const identLower = cleanIdent.toLowerCase();
+  const matchesPreAcc =
+    identLower === (preAcc.username || '').trim().toLowerCase() ||
+    identLower === (preAcc.staffCode || '').trim().toLowerCase() ||
+    identLower === (preAcc.id || '').trim().toLowerCase();
+
+  if (!matchesPreAcc) {
+    return {
+      ok: false,
+      error:
+        'The username or staff ID does not match this invited MaKSET account. Enter your assigned username (not the facility code) or your Staff ID.',
+    };
+  }
+
   const { error: updateErr } = await supabase.auth.updateUser({
     password: cleanNew,
   });
   if (updateErr) {
-    return {
-      ok: false,
-      error: updateErr.message || 'Unable to set your new password.',
-    };
+    const msgLower = (updateErr.message || '').toLowerCase();
+    let alreadyUsingSamePassword = false;
+    if (msgLower.includes('different from the old password') || msgLower.includes('same password')) {
+      const verifyClient = createEphemeralSupabaseClient();
+      if (verifyClient) {
+        const { error: sameCheckErr } = await verifyClient.auth.signInWithPassword({
+          email: (activeUser.email || params.email).trim().toLowerCase(),
+          password: cleanNew,
+        });
+        alreadyUsingSamePassword = !sameCheckErr;
+      }
+    }
+    if (!alreadyUsingSamePassword) {
+      return {
+        ok: false,
+        error: updateErr.message || 'Unable to set your new password.',
+      };
+    }
   }
 
   const { data: rpcData, error: rpcError } = await supabase.rpc('complete_staff_onboarding', {
@@ -672,63 +887,110 @@ export async function completeInvitedOnboardingSetup(params: {
   }
 
   const cloudAcc = res.account;
+  const nowIso = new Date().toISOString();
+  const stateRec: StateRecord = {
+    id: params.facility.stateId,
+    name: params.facility.stateName,
+    code: params.facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() || 'ST',
+    zone: 'Nigeria',
+  };
+  const lgaRec: LgaRecord = {
+    id: params.facility.lgaId,
+    stateId: params.facility.stateId,
+    name: params.facility.lga,
+    code: params.facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() || 'LGA',
+  };
 
-  await adminGeoRepository.seedGeographyIfEmpty(
-    [
-      {
-        id: params.facility.stateId,
-        name: params.facility.stateName,
-        code: params.facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() || 'ST',
-        zone: 'Nigeria',
-      },
-    ],
-    [
-      {
-        id: params.facility.lgaId,
-        stateId: params.facility.stateId,
-        name: params.facility.lga,
-        code: params.facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() || 'LGA',
-      },
-    ],
-    [params.facility]
-  );
-
-  await adminGeoRepository.saveDeviceConfig(params.facilityConfig, {
-    actorId: cloudAcc.id,
-    actorName: cloudAcc.fullName,
+  writeWebDeviceBindingMirror({
+    facilityConfig: params.facilityConfig,
+    facility: params.facility,
+    state: stateRec,
+    lga: lgaRec,
+    updatedAt: nowIso,
   });
+
+  try {
+    await adminGeoRepository.seedGeographyIfEmpty([stateRec], [lgaRec], [params.facility]);
+    await adminGeoRepository.saveDeviceConfig(
+      params.facilityConfig,
+      {
+        actorId: cloudAcc.id,
+        actorName: cloudAcc.fullName,
+      },
+      {
+        facility: params.facility,
+        state: stateRec,
+        lga: lgaRec,
+      }
+    );
+  } catch (err) {
+    console.warn('[MaKSET Onboarding] Local SQLite facility save fallback to Web mirror:', err);
+  }
 
   await registerDeviceInSupabase(params.facility.id, cloudAcc.id);
 
-  const refreshed = await authCacheRepository.upsertAccount(
-    {
-      id: cloudAcc.id,
-      authUserId: cloudAcc.authUserId,
-      authLoginEmail: cloudAcc.authLoginEmail || params.email.trim().toLowerCase(),
-      staffCode: cloudAcc.staffCode,
-      username: cloudAcc.username,
-      fullName: cloudAcc.fullName,
-      contactEmail: cloudAcc.contactEmail || params.email.trim().toLowerCase(),
-      role: cloudAcc.role,
-      status: cloudAcc.status,
-      assignedStateId: cloudAcc.assignedStateId || undefined,
-      assignedLgaId: cloudAcc.assignedLgaId || undefined,
-      assignedFacilityId: cloudAcc.assignedFacilityId || params.facility.id,
-      facilityName: cloudAcc.facilityName || params.facility.name,
-      permissions: cloudAcc.permissions,
-      invitationStatus: 'completed',
-      invitedAt: cloudAcc.invitedAt ?? null,
-      onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? new Date().toISOString(),
-      passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? new Date().toISOString(),
-      mustChangePassword: false,
-    },
-    cleanNew
-  );
+  const fallbackCached: CachedUserAccount = {
+    id: cloudAcc.id,
+    authUserId: cloudAcc.authUserId,
+    authLoginEmail: cloudAcc.authLoginEmail || params.email.trim().toLowerCase(),
+    staffCode: cloudAcc.staffCode,
+    username: cloudAcc.username,
+    fullName: cloudAcc.fullName,
+    contactEmail: cloudAcc.contactEmail || params.email.trim().toLowerCase(),
+    role: cloudAcc.role,
+    status: cloudAcc.status,
+    assignedStateId: cloudAcc.assignedStateId || null,
+    assignedLgaId: cloudAcc.assignedLgaId || null,
+    assignedFacilityId: cloudAcc.assignedFacilityId || params.facility.id,
+    facilityName: cloudAcc.facilityName || params.facility.name,
+    permissions: cloudAcc.permissions,
+    hasOfflineVerifier: true,
+    invitationStatus: 'completed',
+    invitedAt: cloudAcc.invitedAt ?? null,
+    onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? nowIso,
+    passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? nowIso,
+    mustChangePassword: false,
+    createdAt: nowIso,
+  };
+
+  let refreshed = fallbackCached;
+  try {
+    refreshed = await authCacheRepository.upsertAccount(
+      {
+        id: cloudAcc.id,
+        authUserId: cloudAcc.authUserId,
+        authLoginEmail: cloudAcc.authLoginEmail || params.email.trim().toLowerCase(),
+        staffCode: cloudAcc.staffCode,
+        username: cloudAcc.username,
+        fullName: cloudAcc.fullName,
+        contactEmail: cloudAcc.contactEmail || params.email.trim().toLowerCase(),
+        role: cloudAcc.role,
+        status: cloudAcc.status,
+        assignedStateId: cloudAcc.assignedStateId || undefined,
+        assignedLgaId: cloudAcc.assignedLgaId || undefined,
+        assignedFacilityId: cloudAcc.assignedFacilityId || params.facility.id,
+        facilityName: cloudAcc.facilityName || params.facility.name,
+        permissions: cloudAcc.permissions,
+        invitationStatus: 'completed',
+        invitedAt: cloudAcc.invitedAt ?? null,
+        onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? nowIso,
+        passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? nowIso,
+        mustChangePassword: false,
+      },
+      cleanNew
+    );
+  } catch (err) {
+    console.warn('[MaKSET Onboarding] SQLite auth cache upsert warning:', err);
+  }
 
   const payload = mapCloudAccountToPayload(
     refreshed,
     'supabase',
-    params.facility.name || cloudAcc.facilityName
+    params.facility.name || cloudAcc.facilityName,
+    {
+      resolvedFacility: params.facility,
+      resolvedFacilityConfig: params.facilityConfig,
+    }
   );
 
   return {
@@ -878,7 +1140,7 @@ export async function authenticateStaffOrAdmin(params: {
   identifier: string;
   password: string;
 }): Promise<MaKsetAuthResult> {
-  const cleanId = params.identifier.trim();
+  const cleanId = normalizeLoginIdentifier(params.identifier);
   const cleanPass = params.password.trim();
 
   if (!cleanId || !cleanPass) {
@@ -889,52 +1151,110 @@ export async function authenticateStaffOrAdmin(params: {
     !params.state.offline &&
     (typeof navigator === 'undefined' ? true : navigator.onLine);
 
-  const cachedAccount = await authCacheRepository.findByIdentifier(
-    cleanId,
-    params.state.facilityConfig.facilityId
-  );
+  const cachedAccount = await authCacheRepository
+    .findByIdentifier(cleanId, params.state.facilityConfig.facilityId)
+    .catch(() => null);
 
   // Offline-first path: validate locally against SQLite PBKDF2 verifier
   if (!isOnline || !isSupabaseConfigured || !supabase) {
     return verifyOfflineLocalLogin(params.state, cleanId, cleanPass);
   }
 
-  // Online path: authenticate against Supabase Auth first
-  const emailCandidates = buildCandidateAuthEmails(cleanId, cachedAccount);
+  // Online path: authenticate against Supabase Auth first.
+  // When signing in with an uncached username/Staff ID on a new device, resolve via server-side sign_in Edge Function first.
   let signedInSession = false;
   let usedEmail: string | null = null;
   let lastAuthError = '';
 
-  for (const email of emailCandidates) {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password: cleanPass,
-    });
+  const hasDirectEmailHint =
+    cleanId.includes('@') ||
+    Boolean(cachedAccount?.authLoginEmail) ||
+    Boolean(cachedAccount?.contactEmail);
 
-    if (!error && data.session && data.user) {
-      signedInSession = true;
-      usedEmail = data.user.email || email;
-      break;
-    }
+  const tryDirectEmailCandidates = async () => {
+    const emailCandidates = buildCandidateAuthEmails(cleanId, cachedAccount);
+    for (const email of emailCandidates) {
+      const { data, error } = await supabase!.auth.signInWithPassword({
+        email,
+        password: cleanPass,
+      });
 
-    if (error) {
-      lastAuthError = error.message || '';
-      if (isNetworkOrUnavailableAuthError(lastAuthError)) {
-        return verifyOfflineLocalLogin(
-          params.state,
-          cleanId,
-          cleanPass,
-          'Cloud authentication unreachable; signed in using verified offline SQLite credentials.'
-        );
+      if (!error && data.session && data.user) {
+        signedInSession = true;
+        usedEmail = data.user.email || email;
+        break;
       }
-      if (lastAuthError.toLowerCase().includes('email not confirmed')) {
-        return {
-          ok: false,
-          error:
-            'Please open the MaKSET invitation link sent to your email address to activate your account before signing in.',
-        };
+
+      if (error) {
+        lastAuthError = error.message || '';
+        if (isNetworkOrUnavailableAuthError(lastAuthError)) {
+          return verifyOfflineLocalLogin(
+            params.state,
+            cleanId,
+            cleanPass,
+            'Cloud authentication unreachable; signed in using verified offline SQLite credentials.'
+          );
+        }
+        if (lastAuthError.toLowerCase().includes('email not confirmed')) {
+          return {
+            ok: false as const,
+            error:
+              'Please open the MaKSET invitation link sent to your email address to activate your account before signing in.',
+          };
+        }
       }
     }
+    return null;
+  };
+
+  if (hasDirectEmailHint) {
+    const earlyFailureOrOffline = await tryDirectEmailCandidates();
+    if (earlyFailureOrOffline) return earlyFailureOrOffline;
+  }
+
+  if (!signedInSession) {
+    try {
+      const { data: fnData, error: fnError } = await supabase.functions.invoke(
+        'provision-staff-auth',
+        {
+          body: {
+            action: 'sign_in',
+            identifier: cleanId,
+            password: cleanPass,
+          },
+        }
+      );
+
+      if (fnData?.ok && fnData?.session?.access_token && fnData?.session?.refresh_token) {
+        const { data: setSessData, error: setSessErr } = await supabase.auth.setSession({
+          access_token: String(fnData.session.access_token),
+          refresh_token: String(fnData.session.refresh_token),
+        });
+        if (!setSessErr && setSessData.session) {
+          signedInSession = true;
+          usedEmail = setSessData.user?.email || null;
+        }
+      } else {
+        const fnMsg =
+          (typeof fnData?.error === 'string' && fnData.error) ||
+          fnError?.message ||
+          '';
+        if (fnMsg.toLowerCase().includes('email not confirmed')) {
+          return {
+            ok: false,
+            error:
+              'Please open the MaKSET invitation link sent to your email address to activate your account before signing in.',
+          };
+        }
+      }
+    } catch {
+      // Fall through to legacy domain candidates if Edge Function is unreachable or offline
+    }
+  }
+
+  if (!signedInSession && !hasDirectEmailHint) {
+    const earlyFailureOrOffline = await tryDirectEmailCandidates();
+    if (earlyFailureOrOffline) return earlyFailureOrOffline;
   }
 
   if (signedInSession) {
@@ -968,66 +1288,111 @@ export async function authenticateStaffOrAdmin(params: {
 
     const cloudAcc = res.account;
     const adminAccount = isAdminRole(cloudAcc.role);
+    let resolvedFacility: Facility | undefined;
+    let resolvedFacilityConfig: FacilityConfig | undefined;
 
     if (!adminAccount) {
       if (!params.state.facilityConfig.configured) {
-        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-        return {
-          ok: false,
-          error: 'Complete one-time facility configuration before clinical staff sign-in.',
-          requireOnboarding: true,
-        };
-      }
+        const bound = await resolveAndBindFacilityFromSupabase(
+          cloudAcc,
+          params.state.facilities,
+          params.state.states,
+          params.state.lgas
+        );
+        if (!bound) {
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          return {
+            ok: false,
+            error:
+              'Complete one-time facility configuration before clinical staff sign-in.',
+            requireOnboarding: true,
+          };
+        }
+        resolvedFacility = bound.facility;
+        resolvedFacilityConfig = bound.facilityConfig;
+      } else {
+        const sameFacility =
+          cloudAcc.assignedFacilityId && params.state.facilityConfig.facilityId
+            ? cloudAcc.assignedFacilityId === params.state.facilityConfig.facilityId
+            : cloudAcc.facilityName.trim().toLowerCase() ===
+              params.state.facilityConfig.name.trim().toLowerCase();
 
-      const sameFacility =
-        cloudAcc.assignedFacilityId && params.state.facilityConfig.facilityId
-          ? cloudAcc.assignedFacilityId === params.state.facilityConfig.facilityId
-          : cloudAcc.facilityName.trim().toLowerCase() ===
-            params.state.facilityConfig.name.trim().toLowerCase();
-
-      if (!sameFacility) {
-        await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
-        return {
-          ok: false,
-          error: `This device is configured for ${params.state.facilityConfig.name}. Contact your Officer-in-Charge if you belong to ${cloudAcc.facilityName || 'another facility'}.`,
-        };
+        if (!sameFacility) {
+          await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+          return {
+            ok: false,
+            error: `This device is configured for ${params.state.facilityConfig.name}. Contact your Officer-in-Charge if you belong to ${cloudAcc.facilityName || 'another facility'}.`,
+          };
+        }
       }
     }
 
-    const refreshed = await authCacheRepository.upsertAccount(
-      {
-        id: cloudAcc.id,
-        authUserId: cloudAcc.authUserId,
-        authLoginEmail: cloudAcc.authLoginEmail || usedEmail,
-        staffCode: cloudAcc.staffCode,
-        username: cloudAcc.username,
-        fullName: cloudAcc.fullName,
-        contactEmail: cloudAcc.contactEmail || undefined,
-        role: cloudAcc.role,
-        status: cloudAcc.status,
-        assignedStateId: cloudAcc.assignedStateId || undefined,
-        assignedLgaId: cloudAcc.assignedLgaId || undefined,
-        assignedFacilityId: cloudAcc.assignedFacilityId || undefined,
-        facilityName: cloudAcc.facilityName,
-        permissions: cloudAcc.permissions,
-        invitationStatus: cloudAcc.invitationStatus,
-        invitedAt: cloudAcc.invitedAt ?? null,
-        onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? null,
-        passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? null,
-        mustChangePassword: Boolean(cloudAcc.mustChangePassword),
-      },
-      cleanPass
-    );
+    const nowIso = new Date().toISOString();
+    const fallbackCached: CachedUserAccount = {
+      id: cloudAcc.id,
+      authUserId: cloudAcc.authUserId,
+      authLoginEmail: cloudAcc.authLoginEmail || usedEmail,
+      staffCode: cloudAcc.staffCode,
+      username: cloudAcc.username,
+      fullName: cloudAcc.fullName,
+      contactEmail: cloudAcc.contactEmail || null,
+      role: cloudAcc.role,
+      status: cloudAcc.status,
+      assignedStateId: cloudAcc.assignedStateId || null,
+      assignedLgaId: cloudAcc.assignedLgaId || null,
+      assignedFacilityId: cloudAcc.assignedFacilityId || null,
+      facilityName: resolvedFacility?.name || cloudAcc.facilityName,
+      permissions: cloudAcc.permissions,
+      hasOfflineVerifier: true,
+      invitationStatus: cloudAcc.invitationStatus || 'accepted',
+      invitedAt: cloudAcc.invitedAt ?? null,
+      onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? null,
+      passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? null,
+      mustChangePassword: Boolean(cloudAcc.mustChangePassword),
+      createdAt: nowIso,
+    };
+
+    let refreshed = fallbackCached;
+    try {
+      refreshed = await authCacheRepository.upsertAccount(
+        {
+          id: cloudAcc.id,
+          authUserId: cloudAcc.authUserId,
+          authLoginEmail: cloudAcc.authLoginEmail || usedEmail,
+          staffCode: cloudAcc.staffCode,
+          username: cloudAcc.username,
+          fullName: cloudAcc.fullName,
+          contactEmail: cloudAcc.contactEmail || undefined,
+          role: cloudAcc.role,
+          status: cloudAcc.status,
+          assignedStateId: cloudAcc.assignedStateId || undefined,
+          assignedLgaId: cloudAcc.assignedLgaId || undefined,
+          assignedFacilityId: cloudAcc.assignedFacilityId || undefined,
+          facilityName: resolvedFacility?.name || cloudAcc.facilityName,
+          permissions: cloudAcc.permissions,
+          invitationStatus: cloudAcc.invitationStatus,
+          invitedAt: cloudAcc.invitedAt ?? null,
+          onboardingCompletedAt: cloudAcc.onboardingCompletedAt ?? null,
+          passwordUpdatedAt: cloudAcc.passwordUpdatedAt ?? null,
+          mustChangePassword: Boolean(cloudAcc.mustChangePassword),
+        },
+        cleanPass
+      );
+    } catch (err) {
+      console.warn('[MaKSET Auth] SQLite auth cache upsert warning:', err);
+    }
 
     const activeFacility = adminAccount
       ? params.state.facilities.find((f) => f.id === cloudAcc.assignedFacilityId)?.name ||
         cloudAcc.facilityName ||
         params.state.facilityConfig.name ||
         ''
-      : params.state.facilityConfig.name || cloudAcc.facilityName;
+      : resolvedFacility?.name || params.state.facilityConfig.name || cloudAcc.facilityName;
 
     return mapCloudAccountToPayload(refreshed, 'supabase', activeFacility, {
       linkedNow: Boolean(res.linkedNow),
+      resolvedFacility,
+      resolvedFacilityConfig,
     });
   }
 

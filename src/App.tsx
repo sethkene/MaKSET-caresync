@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isSupabaseConfigured } from './lib/supabase';
 import { AppShell } from './components/AppShell';
 import { EncounterFormView } from './components/EncounterFormView';
 import { FacilityOnboardingScreen } from './components/FacilityOnboardingScreen';
@@ -191,6 +192,8 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const sqliteReadyRef = useRef(false);
   const sqliteStartupPromiseRef = useRef<Promise<void> | null>(null);
+  const inviteCheckPromiseRef = useRef<Promise<boolean> | null>(null);
+  const inviteDetectedRef = useRef(false);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stackRef = useRef<ScreenRoute[]>(stack);
   const offlineRef = useRef(state.offline);
@@ -314,15 +317,16 @@ export default function App() {
   useEffect(() => {
     let active = true;
 
-    const handleIncomingUrl = async (incomingUrl?: string) => {
+    const handleIncomingUrl = async (incomingUrl?: string): Promise<boolean> => {
       const result = await consumeInviteUrlIfPresent(incomingUrl);
-      if (!active || !result.detected) return;
+      if (!active || !result.detected) return false;
+      inviteDetectedRef.current = true;
       if (result.error) {
         setInviteContext(null);
         setOnboardingNotice(result.error);
         setStack(['login']);
         showToast(result.error);
-        return;
+        return true;
       }
       if (result.invite) {
         setOnboardingNotice(null);
@@ -330,10 +334,12 @@ export default function App() {
         pendingAuthSessionRef.current = null;
         setInviteContext(result.invite);
         setStack(['onboarding']);
+        return true;
       }
+      return false;
     };
 
-    void handleIncomingUrl();
+    inviteCheckPromiseRef.current = handleIncomingUrl();
     const unsubDeepLink = subscribeAppUrlOpen((url) => {
       void handleIncomingUrl(url);
     });
@@ -890,7 +896,9 @@ export default function App() {
               permissions: createdOcStaff.permissions,
             });
             if (inviteRes.synced) {
-              showToast(`Facility registered & invitation sent to ${cleanAdminEmail}`);
+              showToast(
+                `Facility registered & invitation sent to ${cleanAdminEmail} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
+              );
             } else if (inviteRes.error) {
               showToast(`Facility saved locally; OC invitation error: ${inviteRes.error}`);
             }
@@ -898,7 +906,11 @@ export default function App() {
         }
       });
 
-      showToast(`Facility registered: ${newFac.name}`);
+      showToast(
+        createdOcStaff
+          ? `Facility registered: ${newFac.name} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
+          : `Facility registered: ${newFac.name}`
+      );
     },
     [enqueuePersist, showToast]
   );
@@ -1255,6 +1267,14 @@ export default function App() {
     (res: AuthenticatedSessionPayload) => {
       setState((prev) => ({
         ...prev,
+        facilities: res.resolvedFacility
+          ? prev.facilities.some((f) => f.id === res.resolvedFacility!.id)
+            ? prev.facilities.map((f) =>
+                f.id === res.resolvedFacility!.id ? res.resolvedFacility! : f
+              )
+            : [res.resolvedFacility, ...prev.facilities]
+          : prev.facilities,
+        facilityConfig: res.resolvedFacilityConfig || prev.facilityConfig,
         position: res.role,
         effectiveRole: res.effectiveRole,
         activePermissions: res.permissions,
@@ -1282,12 +1302,12 @@ export default function App() {
           : prev.staffList,
       }));
 
+      setOnboardingNotice(null);
       setStack(['home']);
-      if (res.kind === 'staff' && stateRef.current.facilityConfig.facilityId) {
-        void registerDeviceInSupabase(
-          stateRef.current.facilityConfig.facilityId,
-          res.userId
-        );
+      const activeFacId =
+        res.resolvedFacilityConfig?.facilityId || stateRef.current.facilityConfig.facilityId;
+      if (res.kind === 'staff' && activeFacId) {
+        void registerDeviceInSupabase(activeFacId, res.userId);
       }
       if (res.linkedNow) {
         showToast(`Supabase Auth linked for ${res.staffName}`);
@@ -1305,6 +1325,61 @@ export default function App() {
     ): Promise<{ ok: true; facilityName: string } | { ok: false; error: string }> => {
       const cur = stateRef.current;
 
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudLookup = await verifyStaffFacilityInSupabase(email, fullName, {
+          clearExistingSession: true,
+        });
+        if (!cloudLookup.ok) {
+          return cloudLookup;
+        }
+        const stRec = {
+          id: cloudLookup.facility.stateId,
+          name: cloudLookup.facility.stateName,
+          code:
+            cloudLookup.facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() ||
+            'ST',
+          zone: 'Nigeria',
+        };
+        const lgaRec = {
+          id: cloudLookup.facility.lgaId,
+          stateId: cloudLookup.facility.stateId,
+          name: cloudLookup.facility.lga,
+          code:
+            cloudLookup.facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() ||
+            'LGA',
+        };
+        try {
+          await adminGeoRepository.seedGeographyIfEmpty(
+            [stRec],
+            [lgaRec],
+            [cloudLookup.facility]
+          );
+          await adminGeoRepository.saveDeviceConfig(
+            cloudLookup.facilityConfig,
+            { actorName: fullName.trim() },
+            { facility: cloudLookup.facility, state: stRec, lga: lgaRec }
+          );
+        } catch (err) {
+          console.warn('[MaKSET Onboarding] SQLite config save warning:', err);
+        }
+        setState((prev) => ({
+          ...prev,
+          facilities: prev.facilities.some((f) => f.id === cloudLookup.facility.id)
+            ? prev.facilities
+            : [cloudLookup.facility, ...prev.facilities],
+          facilityConfig: cloudLookup.facilityConfig,
+          activeFacility: cloudLookup.facility.name,
+          auditLog: [
+            `Device configured for ${cloudLookup.facility.name} via verified registration (${email.trim()})`,
+            ...prev.auditLog,
+          ],
+        }));
+        setOnboardingNotice(null);
+        showToast(`Device configured for ${cloudLookup.facility.name}. Sign in with your username and password.`);
+        setStack(['login']);
+        return { ok: true, facilityName: cloudLookup.facility.name };
+      }
+
       if (DEMO_ONBOARDING_ENABLED) {
         const result = verifyStaffOnboarding(cur, email, fullName);
         if (!result.ok) {
@@ -1320,64 +1395,19 @@ export default function App() {
           ],
         }));
         enqueuePersist(() =>
-          adminGeoRepository.saveDeviceConfig(result.facilityConfig, {
-            actorId: result.staff.id,
-            actorName: result.staff.name,
-          })
+          adminGeoRepository.saveDeviceConfig(
+            result.facilityConfig,
+            {
+              actorId: result.staff.id,
+              actorName: result.staff.name,
+            },
+            { facility: result.facility }
+          )
         );
         setOnboardingNotice(null);
         showToast(`Device configured for ${result.facility.name}`);
         setStack(['login']);
         return { ok: true, facilityName: result.facility.name };
-      }
-
-      if (!cur.offline) {
-        const cloudLookup = await verifyStaffFacilityInSupabase(email, fullName);
-        if (!cloudLookup.ok) {
-          return cloudLookup;
-        }
-        await adminGeoRepository.seedGeographyIfEmpty(
-          [
-            {
-              id: cloudLookup.facility.stateId,
-              name: cloudLookup.facility.stateName,
-              code:
-                cloudLookup.facility.stateId.replace(/^state-/, '').slice(0, 3).toUpperCase() ||
-                'ST',
-              zone: 'Nigeria',
-            },
-          ],
-          [
-            {
-              id: cloudLookup.facility.lgaId,
-              stateId: cloudLookup.facility.stateId,
-              name: cloudLookup.facility.lga,
-              code:
-                cloudLookup.facility.lgaId.replace(/^lga-/, '').slice(0, 3).toUpperCase() ||
-                'LGA',
-            },
-          ],
-          [cloudLookup.facility]
-        );
-        await adminGeoRepository.saveDeviceConfig(cloudLookup.facilityConfig, {
-          actorName: fullName.trim(),
-        });
-        setState((prev) => ({
-          ...prev,
-          facilities: prev.facilities.some((f) => f.id === cloudLookup.facility.id)
-            ? prev.facilities
-            : [cloudLookup.facility, ...prev.facilities],
-          facilityConfig: cloudLookup.facilityConfig,
-          activeFacility: cloudLookup.facility.name,
-          auditLog: [
-            `Device configured for ${cloudLookup.facility.name} via verified registration (${email.trim()})`,
-            ...prev.auditLog,
-          ],
-        }));
-        setOnboardingNotice(null);
-        showToast(`Device configured for ${cloudLookup.facility.name}`);
-        setStack(['login']);
-        return { ok: true, facilityName: cloudLookup.facility.name };
       }
 
       const localResult = verifyStaffOnboarding(cur, email, fullName);
@@ -1394,10 +1424,14 @@ export default function App() {
         ],
       }));
       enqueuePersist(() =>
-        adminGeoRepository.saveDeviceConfig(localResult.facilityConfig, {
-          actorId: localResult.staff.id,
-          actorName: localResult.staff.name,
-        })
+        adminGeoRepository.saveDeviceConfig(
+          localResult.facilityConfig,
+          {
+            actorId: localResult.staff.id,
+            actorName: localResult.staff.name,
+          },
+          { facility: localResult.facility }
+        )
       );
       setOnboardingNotice(null);
       showToast(`Device configured for ${localResult.facility.name}`);
@@ -1418,57 +1452,67 @@ export default function App() {
       facilityConfig: FacilityConfig;
       requireInitialPassword: boolean;
     }): Promise<{ ok: true } | { ok: false; error: string }> => {
-      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
-        await sqliteStartupPromiseRef.current;
+      try {
+        if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+          await sqliteStartupPromiseRef.current;
+        }
+
+        const res = await completeInvitedOnboardingSetup(payload);
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+
+        setState((prev) => ({
+          ...prev,
+          facilities: prev.facilities.some((f) => f.id === res.facility.id)
+            ? prev.facilities
+            : [res.facility, ...prev.facilities],
+          facilityConfig: res.facilityConfig,
+          position: res.role,
+          effectiveRole: res.effectiveRole,
+          activePermissions: res.permissions,
+          staffName: res.staffName,
+          staffId: res.staffId,
+          activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
+          viewingFacilityId: null,
+          adminViewContext: null,
+          activeFacility: res.activeFacility || res.facility.name,
+          verifiedPatients: {},
+          emergencyOverrides: {},
+          adminAccounts: res.refreshedAdminAccount
+            ? prev.adminAccounts.some((a) => a.id === res.refreshedAdminAccount!.id)
+              ? prev.adminAccounts.map((a) =>
+                  a.id === res.refreshedAdminAccount!.id ? res.refreshedAdminAccount! : a
+                )
+              : [...prev.adminAccounts, res.refreshedAdminAccount]
+            : prev.adminAccounts,
+          staffList: res.refreshedStaffMember
+            ? prev.staffList.some((s) => s.id === res.refreshedStaffMember!.id)
+              ? prev.staffList.map((s) =>
+                  s.id === res.refreshedStaffMember!.id ? res.refreshedStaffMember! : s
+                )
+              : [...prev.staffList, res.refreshedStaffMember]
+            : prev.staffList,
+          auditLog: [
+            `${res.staffName} completed invitation onboarding for ${res.facility.name}`,
+            ...prev.auditLog,
+          ],
+        }));
+
+        setInviteContext(null);
+        setOnboardingNotice(null);
+        setStack(['home']);
+        showToast(`Welcome ${res.staffName}. Device configured for ${res.facility.name}.`);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Unable to complete account setup. Check your connection and try again.',
+        };
       }
-
-      const res = await completeInvitedOnboardingSetup(payload);
-      if (!res.ok) {
-        return { ok: false, error: res.error };
-      }
-
-      setState((prev) => ({
-        ...prev,
-        facilities: prev.facilities.some((f) => f.id === res.facility.id)
-          ? prev.facilities
-          : [res.facility, ...prev.facilities],
-        facilityConfig: res.facilityConfig,
-        position: res.role,
-        effectiveRole: res.effectiveRole,
-        activePermissions: res.permissions,
-        staffName: res.staffName,
-        staffId: res.staffId,
-        activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
-        viewingFacilityId: null,
-        adminViewContext: null,
-        activeFacility: res.activeFacility || res.facility.name,
-        verifiedPatients: {},
-        emergencyOverrides: {},
-        adminAccounts: res.refreshedAdminAccount
-          ? prev.adminAccounts.some((a) => a.id === res.refreshedAdminAccount!.id)
-            ? prev.adminAccounts.map((a) =>
-                a.id === res.refreshedAdminAccount!.id ? res.refreshedAdminAccount! : a
-              )
-            : [...prev.adminAccounts, res.refreshedAdminAccount]
-          : prev.adminAccounts,
-        staffList: res.refreshedStaffMember
-          ? prev.staffList.some((s) => s.id === res.refreshedStaffMember!.id)
-            ? prev.staffList.map((s) =>
-                s.id === res.refreshedStaffMember!.id ? res.refreshedStaffMember! : s
-              )
-            : [...prev.staffList, res.refreshedStaffMember]
-          : prev.staffList,
-        auditLog: [
-          `${res.staffName} completed invitation onboarding for ${res.facility.name}`,
-          ...prev.auditLog,
-        ],
-      }));
-
-      setInviteContext(null);
-      setOnboardingNotice(null);
-      setStack(['home']);
-      showToast(`Welcome ${res.staffName}. Device configured for ${res.facility.name}.`);
-      return { ok: true };
     },
     [showToast]
   );
@@ -1487,6 +1531,10 @@ export default function App() {
 
       if (!res.ok) {
         showToast(res.error);
+        if (res.requireOnboarding) {
+          setOnboardingNotice(res.error);
+          setStack(['onboarding']);
+        }
         return;
       }
 
@@ -1496,7 +1544,10 @@ export default function App() {
           accountId: res.userId,
           staffName: res.staffName,
           usernameOrCode: res.refreshedStaffMember?.username || res.staffId,
-          facilityName: res.activeFacility || stateRef.current.facilityConfig.name,
+          facilityName:
+            res.resolvedFacilityConfig?.name ||
+            res.activeFacility ||
+            stateRef.current.facilityConfig.name,
         });
         showToast('Please update your initial password before continuing.');
         return;
@@ -2174,19 +2225,28 @@ export default function App() {
   if (currentScreen === 'splash') {
     return (
       <SplashScreen
-        onContinue={() =>
-          setStack([
-            inviteContext ? 'onboarding' : getPostSplashRoute(stateRef.current.facilityConfig),
-          ])
-        }
+        onContinue={() => {
+          void (async () => {
+            if (inviteCheckPromiseRef.current) {
+              await inviteCheckPromiseRef.current.catch(() => false);
+            }
+            if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+              await sqliteStartupPromiseRef.current.catch(() => {});
+            }
+            if (inviteDetectedRef.current) {
+              return;
+            }
+            setStack((prev) => {
+              if (prev[0] !== 'splash') return prev;
+              return [getPostSplashRoute(stateRef.current.facilityConfig)];
+            });
+          })();
+        }}
       />
     );
   }
 
-  if (
-    currentScreen === 'onboarding' &&
-    (!FACILITY_ONBOARDING_DISABLED_FOR_DEMO || Boolean(inviteContext))
-  ) {
+  if (currentScreen === 'onboarding') {
     return (
       <>
         <FacilityOnboardingScreen
@@ -2200,6 +2260,7 @@ export default function App() {
           onCompleteInviteOnboarding={handleCompleteInviteOnboarding}
           onGoToAdminLogin={() => {
             setInviteContext(null);
+            setOnboardingNotice(null);
             setStack(['login']);
           }}
         />
@@ -2212,7 +2273,7 @@ export default function App() {
     );
   }
 
-  if (currentScreen === 'login' || currentScreen === 'onboarding') {
+  if (currentScreen === 'login') {
     return (
       <>
         <LoginScreen
@@ -2229,8 +2290,11 @@ export default function App() {
           onCompletePendingPassword={handleCompletePendingPassword}
           onCancelPendingPassword={handleCancelPendingPassword}
           onOpenOnboarding={
-            !FACILITY_ONBOARDING_DISABLED_FOR_DEMO && !state.facilityConfig.configured
-              ? () => setStack(['onboarding'])
+            !state.facilityConfig.configured
+              ? () => {
+                  setOnboardingNotice(null);
+                  setStack(['onboarding']);
+                }
               : undefined
           }
           onToast={showToast}

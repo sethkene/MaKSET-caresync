@@ -170,7 +170,8 @@ export const authCacheRepository = {
     identifier: string,
     facilityId?: string
   ): Promise<CachedUserAccount | null> {
-    const clean = identifier.trim().toLowerCase();
+    const trimmed = identifier.trim().toLowerCase();
+    const clean = trimmed.includes('@') ? trimmed : trimmed.replace(/^@+/, '');
     if (!clean) return null;
 
     if (clean === 'admin') {
@@ -263,6 +264,23 @@ export const authCacheRepository = {
     const invitationStatus: InvitationStatus = input.invitationStatus || 'not_sent';
 
     await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(
+        `DELETE FROM user_accounts_cache
+          WHERE id <> ?
+            AND (
+              LOWER(username) = LOWER(?)
+              OR LOWER(staff_code) = LOWER(?)
+              OR (? IS NOT NULL AND auth_user_id = ?)
+            );`,
+        [
+          input.id,
+          input.username,
+          staffCode,
+          input.authUserId ?? null,
+          input.authUserId ?? null,
+        ]
+      );
+
       await tx.run(
         `INSERT INTO user_accounts_cache (
           id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status,

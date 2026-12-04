@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { platformKeyProvider } from '../db/platformKeyProvider';
 import { sqliteClient } from '../db/sqliteClient';
 import type {
@@ -11,6 +12,46 @@ import type {
 import { generatePatientUuid } from '../utils/patientIdentity';
 import { insertAuditLogTx } from './auditRepository';
 import { enqueueOutboxMutation } from './outboxRepository';
+
+const MAKSET_WEB_DEVICE_BINDING_KEY = 'makset_web_device_binding_v1';
+
+export interface WebDeviceBindingSnapshot {
+  facilityConfig: FacilityConfig;
+  facility?: Facility;
+  state?: StateRecord;
+  lga?: LgaRecord;
+  updatedAt: string;
+}
+
+export function readWebDeviceBindingMirror(): WebDeviceBindingSnapshot | null {
+  if (Capacitor.isNativePlatform() || typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(MAKSET_WEB_DEVICE_BINDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WebDeviceBindingSnapshot;
+    if (!parsed?.facilityConfig?.configured || !parsed.facilityConfig.name) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeWebDeviceBindingMirror(
+  snapshot: WebDeviceBindingSnapshot | null
+): void {
+  if (Capacitor.isNativePlatform() || typeof window === 'undefined') return;
+  try {
+    if (!snapshot) {
+      window.localStorage.removeItem(MAKSET_WEB_DEVICE_BINDING_KEY);
+    } else {
+      window.localStorage.setItem(MAKSET_WEB_DEVICE_BINDING_KEY, JSON.stringify(snapshot));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
 
 function mapFacilityRow(row: Record<string, unknown>): Facility {
   return {
@@ -70,27 +111,83 @@ export const adminGeoRepository = {
     const now = new Date().toISOString();
     await sqliteClient.withTransaction(async (tx) => {
       for (const s of states) {
-        await tx.run(
-          `INSERT OR IGNORE INTO states (id, name, code, zone, created_at)
-           VALUES (?, ?, ?, ?, ?);`,
-          [s.id, s.name, s.code, s.zone, now]
+        const existingById = await tx.query<{ id: string }>(
+          `SELECT id FROM states WHERE id = ? LIMIT 1;`,
+          [s.id]
         );
+        if (existingById.length === 0) {
+          const existingByCode = await tx.query<{ id: string }>(
+            `SELECT id FROM states WHERE code = ? OR LOWER(name) = LOWER(?) LIMIT 1;`,
+            [s.code, s.name]
+          );
+          if (existingByCode.length === 0) {
+            await tx.run(
+              `INSERT OR IGNORE INTO states (id, name, code, zone, created_at)
+               VALUES (?, ?, ?, ?, ?);`,
+              [s.id, s.name, s.code, s.zone, now]
+            );
+          }
+        }
       }
 
       for (const l of lgas) {
-        await tx.run(
-          `INSERT OR IGNORE INTO lgas (id, state_id, name, code, created_at)
-           VALUES (?, ?, ?, ?, ?);`,
-          [l.id, l.stateId, l.name, l.code, now]
+        const stateRows = await tx.query<{ id: string }>(
+          `SELECT id FROM states WHERE id = ? LIMIT 1;`,
+          [l.stateId]
         );
+        if (stateRows.length === 0) continue;
+
+        const existingById = await tx.query<{ id: string }>(
+          `SELECT id FROM lgas WHERE id = ? LIMIT 1;`,
+          [l.id]
+        );
+        if (existingById.length === 0) {
+          const codeRows = await tx.query<{ id: string }>(
+            `SELECT id FROM lgas WHERE code = ? LIMIT 1;`,
+            [l.code]
+          );
+          const safeCode =
+            codeRows.length === 0
+              ? l.code
+              : `${l.code}-${l.id.slice(-4).toUpperCase()}`;
+          await tx.run(
+            `INSERT OR IGNORE INTO lgas (id, state_id, name, code, created_at)
+             VALUES (?, ?, ?, ?, ?);`,
+            [l.id, l.stateId, l.name, safeCode, now]
+          );
+        }
       }
 
       for (const f of facilities) {
+        const lgaRows = await tx.query<{ id: string }>(
+          `SELECT id FROM lgas WHERE id = ? LIMIT 1;`,
+          [f.lgaId]
+        );
+        const stateRows = await tx.query<{ id: string }>(
+          `SELECT id FROM states WHERE id = ? LIMIT 1;`,
+          [f.stateId]
+        );
+        if (stateRows.length === 0 || lgaRows.length === 0) continue;
+
         await tx.run(
-          `INSERT OR IGNORE INTO facilities (
+          `INSERT INTO facilities (
             id, code, name, type, custom_type_label, state_id, state_name, lga_id, lga_name,
             ward, address, status, admin_name, admin_email, is_sample, client_updated_at, sync_version
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1);`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            type = excluded.type,
+            custom_type_label = excluded.custom_type_label,
+            state_id = excluded.state_id,
+            state_name = excluded.state_name,
+            lga_id = excluded.lga_id,
+            lga_name = excluded.lga_name,
+            ward = excluded.ward,
+            address = excluded.address,
+            status = excluded.status,
+            admin_name = COALESCE(excluded.admin_name, facilities.admin_name),
+            admin_email = COALESCE(excluded.admin_email, facilities.admin_email),
+            client_updated_at = excluded.client_updated_at;`,
           [
             f.id,
             f.code,
@@ -322,12 +419,59 @@ export const adminGeoRepository = {
 
   async saveDeviceConfig(
     config: FacilityConfig,
-    actor?: { actorId?: string; actorName: string }
+    actor?: { actorId?: string; actorName: string },
+    facilityMeta?: { facility?: Facility; state?: StateRecord; lga?: LgaRecord }
   ): Promise<void> {
     const now = new Date().toISOString();
     const deviceFingerprint = await platformKeyProvider.getOrCreateDeviceFingerprint();
+    let mirroredFacility: Facility | undefined = facilityMeta?.facility;
+    let mirroredState: StateRecord | undefined = facilityMeta?.state;
+    let mirroredLga: LgaRecord | undefined = facilityMeta?.lga;
 
     await sqliteClient.withTransaction(async (tx) => {
+      let verifiedFacilityId: string | null = config.facilityId || null;
+      if (verifiedFacilityId) {
+        const facRows = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM facilities WHERE id = ? LIMIT 1;`,
+          [verifiedFacilityId]
+        );
+        if (facRows.length === 0) {
+          verifiedFacilityId = null;
+        } else if (!mirroredFacility) {
+          mirroredFacility = mapFacilityRow(facRows[0]);
+        }
+      }
+
+      if (!mirroredState && config.stateId) {
+        const stRows = await tx.query<Record<string, unknown>>(
+          `SELECT id, name, code, zone FROM states WHERE id = ? LIMIT 1;`,
+          [config.stateId]
+        );
+        if (stRows.length > 0) {
+          mirroredState = {
+            id: String(stRows[0].id),
+            name: String(stRows[0].name),
+            code: String(stRows[0].code),
+            zone: String(stRows[0].zone),
+          };
+        }
+      }
+
+      if (!mirroredLga && config.lgaId) {
+        const lgaRows = await tx.query<Record<string, unknown>>(
+          `SELECT id, state_id, name, code FROM lgas WHERE id = ? LIMIT 1;`,
+          [config.lgaId]
+        );
+        if (lgaRows.length > 0) {
+          mirroredLga = {
+            id: String(lgaRows[0].id),
+            stateId: String(lgaRows[0].state_id),
+            name: String(lgaRows[0].name),
+            code: String(lgaRows[0].code),
+          };
+        }
+      }
+
       await tx.run(
         `INSERT INTO device_config (
           id, device_fingerprint, configured, facility_id, code, name, type,
@@ -350,7 +494,7 @@ export const adminGeoRepository = {
         [
           deviceFingerprint,
           config.configured ? 1 : 0,
-          config.facilityId || null,
+          verifiedFacilityId,
           config.code || null,
           config.name,
           config.type,
@@ -371,19 +515,32 @@ export const adminGeoRepository = {
           {
             actorId: actor.actorId,
             actorName: actor.actorName,
-            facilityId: config.facilityId,
+            facilityId: verifiedFacilityId || undefined,
             actionType: 'UPDATE_DEVICE_FACILITY_CONFIG',
             entityTable: 'device_config',
-            entityId: config.facilityId || 'primary',
+            entityId: verifiedFacilityId || 'primary',
             summary: `${actor.actorName} bound device to facility ${config.name}`,
           },
           true
         );
       }
     });
+
+    if (config.configured && config.name) {
+      writeWebDeviceBindingMirror({
+        facilityConfig: config,
+        facility: mirroredFacility,
+        state: mirroredState,
+        lga: mirroredLga,
+        updatedAt: now,
+      });
+    } else {
+      writeWebDeviceBindingMirror(null);
+    }
   },
 
   async clearDeviceConfig(actor: { actorId?: string; actorName: string }): Promise<void> {
+    writeWebDeviceBindingMirror(null);
     await this.saveDeviceConfig(
       {
         configured: false,

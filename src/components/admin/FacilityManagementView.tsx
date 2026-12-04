@@ -196,6 +196,9 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     const staffCount = state.staffList.filter(
       (s) => s.facilityId === fac.id || s.fac === fac.name
     ).length;
+    const ocStaff =
+      state.staffList.find((s) => s.facilityId === fac.id && s.role === 'oc') ||
+      state.staffList.find((s) => s.fac === fac.name && s.role === 'oc');
 
     return (
       <div
@@ -228,9 +231,16 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
               </span>
             </div>
             {fac.adminName && (
-              <div className="text-xs text-[#0B5D34] dark:text-[#39C27A] font-medium">
-                Facility Admin / OC: {fac.adminName}
-                {fac.adminEmail ? ` (${fac.adminEmail})` : ''}
+              <div className="text-xs text-[#0B5D34] dark:text-[#39C27A] font-medium space-y-0.5">
+                <div>
+                  Facility Admin / OC: {fac.adminName}
+                  {fac.adminEmail ? ` (${fac.adminEmail})` : ''}
+                </div>
+                {ocStaff && (
+                  <div className="text-[11px] font-mono-tabular text-[#4C6155] dark:text-[#98AEA1]">
+                    OC Username: {ocStaff.username} · Staff ID: {ocStaff.id}
+                  </div>
+                )}
               </div>
             )}
           </div>

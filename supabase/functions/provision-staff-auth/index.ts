@@ -32,8 +32,9 @@ interface FacilitySeedPayload {
 }
 
 interface ProvisionPayload {
-  action: 'provision' | 'set_status';
-  accountId: string;
+  action: 'provision' | 'set_status' | 'sign_in';
+  identifier?: string;
+  accountId?: string;
   staffCode?: string;
   username?: string;
   fullName?: string;
@@ -119,7 +120,7 @@ function buildCanonicalEmail(payload: ProvisionPayload): string {
   if (candidate && candidate.includes('@')) {
     return candidate;
   }
-  const slug = (payload.username || payload.staffCode || payload.accountId)
+  const slug = (payload.username || payload.staffCode || payload.accountId || 'staff')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]/g, '');
@@ -178,6 +179,136 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(req, { error: 'Supabase environment not configured' }, 500);
   }
 
+  let payload: ProvisionPayload;
+  try {
+    payload = (await req.json()) as ProvisionPayload;
+  } catch {
+    return jsonResponse(req, { error: 'Invalid JSON request body' }, 400);
+  }
+
+  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  if (payload.action === 'sign_in') {
+    const rawIdent = typeof payload.identifier === 'string' ? payload.identifier.trim() : '';
+    const rawPassword = typeof payload.password === 'string' ? payload.password : '';
+    const cleanIdent = rawIdent.includes('@')
+      ? rawIdent.toLowerCase()
+      : rawIdent.replace(/^@+/, '').trim().toLowerCase();
+
+    if (!cleanIdent || !rawPassword.trim()) {
+      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+    }
+
+    let candidateEmail: string | null = null;
+    let candidateAuthUserId: string | null = null;
+
+    if (cleanIdent === 'admin') {
+      const { data: supAcc } = await adminClient
+        .from('user_accounts')
+        .select('auth_login_email, contact_email, auth_user_id')
+        .eq('role', 'supreme_admin')
+        .is('deleted_at', null)
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+
+      candidateEmail = supAcc?.auth_login_email || supAcc?.contact_email || null;
+      candidateAuthUserId = supAcc?.auth_user_id || null;
+    } else {
+      const escapedIdent = cleanIdent.replace(/([%_\\])/g, '\\$1');
+      const [byUsername, byStaffCode, byAuthEmail, byContactEmail] = await Promise.all([
+        adminClient
+          .from('user_accounts')
+          .select('id, username, staff_code, auth_login_email, contact_email, auth_user_id, created_at')
+          .is('deleted_at', null)
+          .ilike('username', escapedIdent)
+          .limit(5),
+        adminClient
+          .from('user_accounts')
+          .select('id, username, staff_code, auth_login_email, contact_email, auth_user_id, created_at')
+          .is('deleted_at', null)
+          .ilike('staff_code', escapedIdent)
+          .limit(5),
+        adminClient
+          .from('user_accounts')
+          .select('id, username, staff_code, auth_login_email, contact_email, auth_user_id, created_at')
+          .is('deleted_at', null)
+          .ilike('auth_login_email', escapedIdent)
+          .limit(5),
+        adminClient
+          .from('user_accounts')
+          .select('id, username, staff_code, auth_login_email, contact_email, auth_user_id, created_at')
+          .is('deleted_at', null)
+          .ilike('contact_email', escapedIdent)
+          .limit(5),
+      ]);
+
+      const matchedRows = [
+        ...(byUsername.data || []),
+        ...(byStaffCode.data || []),
+        ...(byAuthEmail.data || []),
+        ...(byContactEmail.data || []),
+      ];
+
+      const exact = matchedRows.find((row) => {
+        const u = String(row.username || '').trim().toLowerCase();
+        const sc = String(row.staff_code || '').trim().toLowerCase();
+        const ae = String(row.auth_login_email || '').trim().toLowerCase();
+        const ce = String(row.contact_email || '').trim().toLowerCase();
+        return u === cleanIdent || sc === cleanIdent || ae === cleanIdent || ce === cleanIdent;
+      });
+
+      if (exact) {
+        candidateEmail = exact.auth_login_email || exact.contact_email || null;
+        candidateAuthUserId = exact.auth_user_id || null;
+      }
+    }
+
+    if (!candidateEmail && candidateAuthUserId) {
+      const { data: authData } = await adminClient.auth.admin.getUserById(candidateAuthUserId);
+      candidateEmail = authData?.user?.email || null;
+    }
+
+    if (!candidateEmail) {
+      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+    }
+
+    const authClient = createClient(supabaseUrl, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
+      email: candidateEmail.trim().toLowerCase(),
+      password: rawPassword,
+    });
+
+    if (signInErr || !signInData?.session) {
+      const msg = (signInErr?.message || '').toLowerCase();
+      if (msg.includes('email not confirmed')) {
+        return jsonResponse(
+          req,
+          {
+            ok: false,
+            error:
+              'Please open the MaKSET invitation link sent to your email address to activate your account before signing in.',
+          },
+          401
+        );
+      }
+      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+    }
+
+    return jsonResponse(req, {
+      ok: true,
+      session: {
+        access_token: signInData.session.access_token,
+        refresh_token: signInData.session.refresh_token,
+      },
+    });
+  }
+
   const authHeader = req.headers.get('Authorization') || '';
   const jwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!jwt) {
@@ -186,9 +317,6 @@ Deno.serve(async (req: Request) => {
 
   const callerClient = createClient(supabaseUrl, anonKey, {
     global: { headers: { Authorization: `Bearer ${jwt}` } },
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
@@ -221,13 +349,6 @@ Deno.serve(async (req: Request) => {
 
   if (!isSupreme && !isFacilityManager) {
     return jsonResponse(req, { error: 'Insufficient privileges to manage staff accounts' }, 403);
-  }
-
-  let payload: ProvisionPayload;
-  try {
-    payload = (await req.json()) as ProvisionPayload;
-  } catch {
-    return jsonResponse(req, { error: 'Invalid JSON request body' }, 400);
   }
 
   if (!payload.accountId) {

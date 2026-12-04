@@ -76,7 +76,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const assignmentPreview = useMemo(() => {
-    const q = username.trim().toLowerCase();
+    const rawQ = username.trim().toLowerCase();
+    const q = rawQ.includes('@') ? rawQ : rawQ.replace(/^@+/, '');
 
     if (q) {
       const matchedAdmin =
@@ -167,7 +168,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     if (!facilityConfig.configured) {
       return {
         title: 'Facility Not Configured on Device',
-        subtitle: 'Administrative sign-in allowed · Clinical staff must verify facility first',
+        subtitle: 'Administrative sign-in ready · Staff sign-in binds your assigned facility',
         pending: true,
       };
     }

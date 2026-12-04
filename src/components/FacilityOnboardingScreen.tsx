@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { ROLE_LABELS } from '../data/initialData';
+import { isSupabaseConfigured } from '../lib/supabase';
 import type {
   InviteSessionContext,
   OnboardingFacilityLookupResult,
@@ -133,6 +134,12 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
         return;
       }
       setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify your staff registration right now. Check your connection and try again.'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -159,6 +166,12 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
       if (!result.ok) {
         setErrorMsg(result.error);
       }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Unable to complete account setup right now. Check your connection and try again.'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -191,7 +204,9 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
           <p className="text-base leading-relaxed text-emerald-50/90">
             {isInviteFlow
               ? 'Verify your registered email address and full name to confirm your assigned healthcare facility, validate your credentials, and set your personal MaKSET password.'
-              : 'Configure this device once for demonstration testing. Any entered email address and full name will bind the device to Chinade PHC.'}
+              : isSupabaseConfigured
+                ? 'Verify your registered email address and full name to configure this device once for your assigned healthcare facility.'
+                : 'Configure this device once for demonstration testing. Any entered email address and full name will bind the device to Chinade PHC.'}
           </p>
           <div className="grid grid-cols-2 gap-4 pt-2 border-t border-white/15">
             {isInviteFlow && verifiedLookup ? (
@@ -215,20 +230,26 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               <>
                 <div>
                   <div className="font-display text-xl font-bold">
-                    {isInviteFlow ? 'Locked Invite' : 'Demo Mode'}
+                    {isInviteFlow
+                      ? 'Locked Invite'
+                      : isSupabaseConfigured
+                        ? 'Staff Verification'
+                        : 'Demo Mode'}
                   </div>
                   <div className="text-xs text-emerald-100/80">
                     {isInviteFlow
                       ? 'Restricted to pre-provisioned account'
-                      : 'Flexible tester onboarding'}
+                      : isSupabaseConfigured
+                        ? 'Matches active staff & facility'
+                        : 'Flexible tester onboarding'}
                   </div>
                 </div>
                 <div>
                   <div className="font-display text-xl font-bold">
-                    {isInviteFlow ? 'One-Time Setup' : 'Chinade PHC'}
+                    {isInviteFlow || isSupabaseConfigured ? 'One-Time Setup' : 'Chinade PHC'}
                   </div>
                   <div className="text-xs text-emerald-100/80">
-                    {isInviteFlow
+                    {isInviteFlow || isSupabaseConfigured
                       ? 'Facility saves automatically to device'
                       : 'Katagum LGA · Bauchi State'}
                   </div>
@@ -243,7 +264,9 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
           <span>
             {isInviteFlow
               ? 'Invitation bound strictly to your pre-provisioned MaKSET account'
-              : 'Temporary demonstration onboarding — production will verify OC staff records'}
+              : isSupabaseConfigured
+                ? 'Strictly bound to your active MaKSET facility assignment'
+                : 'Temporary demonstration onboarding — production will verify OC staff records'}
           </span>
         </div>
       </div>
@@ -296,6 +319,11 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     identify your assigned facility.
                   </>
                 )
+              ) : isSupabaseConfigured ? (
+                <>
+                  Enter your registered email address and full name to configure this device for
+                  your assigned healthcare facility.
+                </>
               ) : (
                 <>
                   Frontend demonstration onboarding: enter any email address and full name to
@@ -334,7 +362,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             </div>
           )}
 
-          {!isInviteFlow && (
+          {!isInviteFlow && !isSupabaseConfigured && (
             <div className="mb-5 flex items-center gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-3.5">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]">
                 <Building2 className="h-5 w-5" />
@@ -361,9 +389,15 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                   {verifiedLookup.facility.name}
                 </div>
                 <div className="text-[#4C6155] dark:text-[#98AEA1]">
-                  {verifiedLookup.facility.lga} LGA · {verifiedLookup.facility.stateName} ·{' '}
-                  <span className="font-mono-tabular">{verifiedLookup.facility.code}</span>
+                  {verifiedLookup.facility.lga} LGA · {verifiedLookup.facility.stateName} · Facility
+                  Code: <span className="font-mono-tabular">{verifiedLookup.facility.code}</span>
                 </div>
+                {inviteContext?.staffCode && (
+                  <div className="mt-1 font-medium text-[#0B5D34] dark:text-[#39C27A]">
+                    Your Staff ID:{' '}
+                    <span className="font-mono-tabular">{inviteContext.staffCode}</span>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -432,7 +466,9 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     ? 'Verifying…'
                     : isInviteFlow
                       ? 'Verify Registration & Facility'
-                      : 'Continue to Chinade PHC Login'}
+                      : isSupabaseConfigured
+                        ? 'Verify & Configure Facility'
+                        : 'Continue to Chinade PHC Login'}
                 </span>
                 <ArrowRight className="h-4 w-4" />
               </button>
@@ -455,9 +491,19 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     setUsernameOrCode(e.target.value);
                     if (errorMsg) setErrorMsg(null);
                   }}
-                  placeholder="e.g. maryam or NRS-1002"
+                  placeholder={
+                    inviteContext?.staffCode
+                      ? `e.g. your username or ${inviteContext.staffCode}`
+                      : 'e.g. maryam or OC-0013'
+                  }
                   className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
                 />
+                {inviteContext?.staffCode && (
+                  <p className="mt-1 text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
+                    Enter your personal username or Staff ID ({inviteContext.staffCode}) — not the
+                    facility code ({verifiedLookup.facility.code}).
+                  </p>
+                )}
               </div>
 
               {inviteContext?.hasInitialPasswordHint && (

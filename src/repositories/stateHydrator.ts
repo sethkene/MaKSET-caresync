@@ -17,7 +17,10 @@ import type {
   Referral,
 } from '../types/caresync';
 import { removeNativeStorage } from '../utils/mobile';
-import { adminGeoRepository } from './adminGeoRepository';
+import {
+  adminGeoRepository,
+  readWebDeviceBindingMirror,
+} from './adminGeoRepository';
 import { auditRepository } from './auditRepository';
 import { authCacheRepository } from './authCacheRepository';
 import { encounterRepository } from './encounterRepository';
@@ -51,7 +54,7 @@ export async function loadCareSyncStateFromSqlite(
 ): Promise<SqliteHydrationResult> {
   const base = createInitialState();
 
-  const [
+  let [
     states,
     lgas,
     facilities,
@@ -103,6 +106,40 @@ export async function loadCareSyncStateFromSqlite(
     auditRepository.listRecent(150),
   ]);
 
+  if (!storedConfig || !storedConfig.configured) {
+    const webMirror = readWebDeviceBindingMirror();
+    if (webMirror?.facilityConfig?.configured) {
+      try {
+        await adminGeoRepository.seedGeographyIfEmpty(
+          webMirror.state ? [webMirror.state] : [],
+          webMirror.lga ? [webMirror.lga] : [],
+          webMirror.facility ? [webMirror.facility] : []
+        );
+        await adminGeoRepository.saveDeviceConfig(webMirror.facilityConfig, undefined, {
+          facility: webMirror.facility,
+          state: webMirror.state,
+          lga: webMirror.lga,
+        });
+        storedConfig = webMirror.facilityConfig;
+        if (
+          webMirror.facility &&
+          !facilities.some((f) => f.id === webMirror.facility!.id)
+        ) {
+          facilities = [webMirror.facility, ...facilities];
+        }
+      } catch {
+        // Fallback safely using the mirror in memory
+        storedConfig = webMirror.facilityConfig;
+        if (
+          webMirror.facility &&
+          !facilities.some((f) => f.id === webMirror.facility!.id)
+        ) {
+          facilities = [webMirror.facility, ...facilities];
+        }
+      }
+    }
+  }
+
   const facilityMetrics: Record<string, FacilityHealthMetrics> = {};
   for (const m of metricsList) {
     facilityMetrics[m.facilityId] = m;
@@ -120,7 +157,7 @@ export async function loadCareSyncStateFromSqlite(
     const cleanName = storedConfig.name.trim().toLowerCase();
     const matchedFac = facilities.find(
       (f) =>
-        (storedConfig.facilityId && f.id === storedConfig.facilityId) ||
+        (storedConfig!.facilityId && f.id === storedConfig!.facilityId) ||
         f.name.trim().toLowerCase() === cleanName
     );
     if (matchedFac && matchedFac.status === 'Active') {

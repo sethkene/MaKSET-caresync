@@ -33,7 +33,10 @@ class MaksetSqliteClient implements SqliteDbExecutor {
   private db: SQLiteDBConnection | null = null;
   private initPromise: Promise<SQLiteDBConnection> | null = null;
   private writeQueue: Promise<unknown> = Promise.resolve();
+  private persistQueue: Promise<void> = Promise.resolve();
   private webStoreReady = false;
+  private webStorePersistUnavailable = false;
+  private webPersistWarned = false;
   private lastMigrationReport: MigrationExecutionReport | null = null;
   private lastProtectionMode: StorageProtectionMode = 'web-indexeddb';
 
@@ -59,14 +62,52 @@ class MaksetSqliteClient implements SqliteDbExecutor {
     }
 
     await customElements.whenDefined('jeep-sqlite');
+
+    const jeepEl = el as HTMLElement & { isStoreOpen?: () => Promise<boolean> };
+    if (typeof jeepEl.isStoreOpen === 'function') {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const opened = await jeepEl.isStoreOpen().catch(() => false);
+        if (opened) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+
     await this.sqlite.initWebStore();
     this.webStoreReady = true;
   }
 
   private async persistWebStoreIfNeeded(): Promise<void> {
-    if (this.isWeb() && this.webStoreReady) {
-      await this.sqlite.saveToStore(MAKSET_SQLITE_DB_NAME);
+    if (!this.isWeb() || !this.webStoreReady || this.webStorePersistUnavailable) {
+      return;
     }
+
+    const task = this.persistQueue.then(async () => {
+      if (this.webStorePersistUnavailable) return;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await this.sqlite.saveToStore(MAKSET_SQLITE_DB_NAME);
+          return;
+        } catch (err) {
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            continue;
+          }
+          this.webStorePersistUnavailable = true;
+          if (!this.webPersistWarned) {
+            this.webPersistWarned = true;
+            console.warn(
+              '[MaKSET SQLite] Web IndexedDB snapshot persistence unavailable; continuing with live in-memory WASM SQLite:',
+              err
+            );
+          }
+        }
+      }
+    });
+
+    this.persistQueue = task.catch(() => undefined);
+    await task;
   }
 
   private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -171,15 +212,17 @@ class MaksetSqliteClient implements SqliteDbExecutor {
         execute: (statements: string) => db.execute(statements, false),
       };
 
+      let output: T;
       try {
-        const output = await fn(txExecutor);
+        output = await fn(txExecutor);
         await db.commitTransaction();
-        await this.persistWebStoreIfNeeded();
-        return output;
       } catch (err) {
         await db.rollbackTransaction().catch(() => {});
         throw err;
       }
+
+      await this.persistWebStoreIfNeeded();
+      return output;
     });
   }
 
