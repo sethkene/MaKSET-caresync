@@ -1,0 +1,2 @@
+[functions.provision-staff-auth]
+verify_jwt = true
