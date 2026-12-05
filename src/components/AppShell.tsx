@@ -50,7 +50,6 @@ interface AppShellProps {
   toastMessage: string | null;
   onBack: () => void;
   onNavigate: (route: ScreenRoute, reset?: boolean) => void;
-  onSyncNow: () => void;
   onToggleMute: () => void;
   onToggleNinGate: () => void;
   onToggleDark: () => void;
@@ -71,7 +70,6 @@ export const AppShell: React.FC<AppShellProps> = ({
   toastMessage,
   onBack,
   onNavigate,
-  onSyncNow,
   onToggleMute,
   onToggleNinGate,
   onToggleDark,
@@ -469,7 +467,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 className="flex w-full min-h-[44px] items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-[#13221A] dark:text-[#EAF2ED] hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
               >
                 <BarChart3 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
-                <span>Dashboards (6 Tiers)</span>
+                <span>Facility Dashboard</span>
               </button>
               <button
                 type="button"
@@ -638,15 +636,13 @@ export const AppShell: React.FC<AppShellProps> = ({
 
             <div className="flex items-center gap-2 shrink-0">
               {!isAdmin && (
-                <button
-                  type="button"
-                  onClick={onSyncNow}
+                <div
                   title={
                     state.offline
-                      ? 'Offline — waiting for internet connection'
-                      : 'Online — tap to sync pending records now'
+                      ? 'Offline — records queue locally and sync automatically when online'
+                      : 'Online — automatic cloud sync active'
                   }
-                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition whitespace-nowrap shrink-0 ${
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${
                     state.offline
                       ? 'bg-[#FFF3D6] text-[#8A5A00]'
                       : 'bg-[#1D7F4C] text-white border border-white/20'
@@ -661,13 +657,13 @@ export const AppShell: React.FC<AppShellProps> = ({
                     {state.offline
                       ? `Offline (${state.pendingCount} pending)`
                       : state.pendingCount > 0
-                        ? `Online · ${state.pendingCount} pending`
+                        ? `Online · Syncing (${state.pendingCount})`
                         : 'Online · Synced'}
                   </span>
                   <span className="sm:hidden">
                     {state.offline ? 'Offline' : 'Online'}
                   </span>
-                </button>
+                </div>
               )}
 
               {!isAdmin && perms.clinicalEncounters && (

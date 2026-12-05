@@ -56,12 +56,20 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
   const [selectedCase, setSelectedCase] = useState<SurveillanceNotification | null>(null);
 
   const adminAccount = getActiveAdminAccount(state);
-  const assignedStateId = overrideStateId || adminAccount?.assignedStateId || 'state-bauchi';
+  const assignedStateId = overrideStateId || adminAccount?.assignedStateId || '';
   const st = getStateById(state, assignedStateId);
 
   const stateLgas = useMemo(
-    () => state.lgas.filter((l) => l.stateId === assignedStateId),
+    () => (assignedStateId ? state.lgas.filter((l) => l.stateId === assignedStateId) : []),
     [assignedStateId, state.lgas]
+  );
+
+  const stateHasSampleFacilities = useMemo(
+    () =>
+      state.facilities
+        .filter((f) => f.stateId === assignedStateId)
+        .some((f) => Boolean(state.facilityMetrics[f.id]?.isSampleData ?? f.isSample)),
+    [assignedStateId, state.facilities, state.facilityMetrics]
   );
 
   const stateSummary = useMemo(
@@ -71,27 +79,54 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
 
   const stateNotifications = useMemo(
     () =>
-      filterSurveillanceNotifications(state.surveillanceNotifications, {
-        stateId: assignedStateId,
-        lgaId: survLgaFilter === 'All' ? undefined : survLgaFilter,
-      }),
+      assignedStateId
+        ? filterSurveillanceNotifications(state.surveillanceNotifications, {
+            stateId: assignedStateId,
+            lgaId: survLgaFilter === 'All' ? undefined : survLgaFilter,
+          })
+        : [],
     [assignedStateId, state.surveillanceNotifications, survLgaFilter]
   );
 
-  // Selected individual LGA dashboard view (State Admin drills down to LGA-level dashboard, not unrestricted facility browsing)
-  if (currentScreen === 'admin_geo' && selectedLgaId) {
-    const lga = getLgaById(state, selectedLgaId);
-    const lgaSum = getLgaSummary(state, selectedLgaId, dateRange);
-    const lgaNotifications = state.surveillanceNotifications.filter(
-      (n) => n.lgaId === selectedLgaId
+  const stateHasSampleSurveillance = useMemo(
+    () => stateNotifications.some((n) => n.isSampleData !== false),
+    [stateNotifications]
+  );
+
+  if (!assignedStateId || !st) {
+    return (
+      <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 space-y-2 max-w-2xl">
+        <h2 className="font-display text-lg font-bold text-[#13221A] dark:text-[#EAF2ED]">
+          No State Assigned
+        </h2>
+        <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+          This State Administrator account is not currently assigned to a Nigerian State. Contact
+          your Supreme Administrator to assign a State scope.
+        </p>
+      </div>
     );
+  }
+
+  const activeSelectedLgaId =
+    selectedLgaId && stateLgas.some((l) => l.id === selectedLgaId) ? selectedLgaId : null;
+
+  // Selected individual LGA dashboard view (State Admin drills down to LGA-level dashboard, not unrestricted facility browsing)
+  if (currentScreen === 'admin_geo' && activeSelectedLgaId) {
+    const lga = getLgaById(state, activeSelectedLgaId);
+    const lgaSum = getLgaSummary(state, activeSelectedLgaId, dateRange);
+    const lgaNotifications = state.surveillanceNotifications.filter(
+      (n) => n.lgaId === activeSelectedLgaId
+    );
+    const lgaHasSample = state.facilities
+      .filter((f) => f.lgaId === activeSelectedLgaId)
+      .some((f) => Boolean(state.facilityMetrics[f.id]?.isSampleData ?? f.isSample));
 
     return (
       <div className="space-y-5">
         <div className="flex flex-col gap-3 rounded-2xl border border-[#0B5D34] dark:border-[#39C27A] bg-[#E6F3EC] dark:bg-[#152A1F] p-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <div className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
-              {st?.name} · LGA Individual Dashboard
+              {st.name} · LGA Individual Dashboard
             </div>
             <div className="font-display text-lg font-bold text-[#13221A] dark:text-[#EAF2ED]">
               {lga?.name} Local Government Area
@@ -107,7 +142,7 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
           </button>
         </div>
 
-        <SampleDataNotice scopeLabel={`${lga?.name} LGA`} />
+        {lgaHasSample && <SampleDataNotice scopeLabel={`${lga?.name} LGA`} />}
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
           <StatTile label="Registered Facilities" value={lgaSum.facilityCount} />
@@ -212,7 +247,9 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
           />
         </div>
 
-        <SampleDataNotice scopeLabel={`${st?.name || 'State'} LGA Breakdown`} />
+        {stateHasSampleFacilities && (
+          <SampleDataNotice scopeLabel={`${st.name} LGA Breakdown`} />
+        )}
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {filteredLgas.map((lga) => {
@@ -311,7 +348,9 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
           </select>
         </div>
 
-        <SampleDataNotice scopeLabel={`${st?.name} Surveillance`} />
+        {stateHasSampleSurveillance && (
+          <SampleDataNotice scopeLabel={`${st.name} Surveillance`} />
+        )}
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <StatTile label="New Notifications" value={stateSummary.totalNotifications} />
@@ -433,16 +472,16 @@ export const StateAdminDashboard: React.FC<StateAdminDashboardProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="font-display text-xl font-bold text-[#13221A] dark:text-[#EAF2ED]">
-            {st?.name || 'Bauchi State'} Administration Overview
+            {st.name} Administration Overview
           </h2>
           <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-            {st?.zone} · LGA-level routine reporting and state surveillance coordination
+            {st.zone} · LGA-level routine reporting and state surveillance coordination
           </p>
         </div>
         <DateRangeSelector value={dateRange} onChange={setDateRange} />
       </div>
 
-      <SampleDataNotice scopeLabel={st?.name || 'State'} />
+      {stateHasSampleFacilities && <SampleDataNotice scopeLabel={st.name} />}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatTile

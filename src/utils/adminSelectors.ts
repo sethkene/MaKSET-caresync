@@ -69,27 +69,68 @@ export function getFacilityMetrics(
   range: DateRangeFilter = 'all'
 ): FacilityHealthMetrics {
   const existing = state.facilityMetrics[facility.id];
-  const isDeviceFacility =
-    state.facilityConfig.facilityId === facility.id ||
-    state.facilityConfig.name === facility.name;
+  const isChinadeSeed = facility.id === 'fac-bau-kat-001';
 
-  const extraPatients = isDeviceFacility ? Math.max(0, state.patients.length - 3) : 0;
-  const extraEncounters = isDeviceFacility ? Math.max(0, state.encounters.length - 3) : 0;
-  const extraOpd = isDeviceFacility
-    ? Math.max(0, state.encounters.filter((e) => e.type === 'OPD').length - 1)
-    : 0;
-  const extraAnc = isDeviceFacility
-    ? Math.max(0, state.encounters.filter((e) => e.type === 'ANC').length - 1)
-    : 0;
-  const extraImm = isDeviceFacility
-    ? Math.max(0, state.encounters.filter((e) => e.type === 'Immunization').length - 1)
-    : 0;
-  const extraRefs = isDeviceFacility ? Math.max(0, state.referrals.length - 2) : 0;
+  const facPatients = state.patients.filter((p) =>
+    p.facilityId ? p.facilityId === facility.id : isChinadeSeed
+  );
+  const facEncounters = state.encounters.filter((e) =>
+    e.facilityId ? e.facilityId === facility.id : isChinadeSeed
+  );
+  const facReferralsOut = state.referrals.filter((r) =>
+    r.fromFacilityId
+      ? r.fromFacilityId === facility.id
+      : r.from === facility.name || (isChinadeSeed && !r.fromFacilityId)
+  );
+  const facReferralsIn = state.referrals.filter((r) =>
+    r.toFacilityId ? r.toFacilityId === facility.id : r.to === facility.name
+  );
+
+  const extraPatients = Math.max(0, facPatients.length - (isChinadeSeed ? 3 : 0));
+  const extraEncounters = Math.max(0, facEncounters.length - (isChinadeSeed ? 3 : 0));
+  const extraOpd = Math.max(
+    0,
+    facEncounters.filter((e) => e.type === 'OPD').length - (isChinadeSeed ? 1 : 0)
+  );
+  const extraAnc = Math.max(
+    0,
+    facEncounters.filter((e) => e.type === 'ANC').length - (isChinadeSeed ? 1 : 0)
+  );
+  const extraImm = Math.max(
+    0,
+    facEncounters.filter((e) => e.type === 'Immunization').length - (isChinadeSeed ? 1 : 0)
+  );
+  const extraMaternal = Math.max(
+    0,
+    facEncounters.filter(
+      (e) => e.type === 'ANC' || e.type === 'Labour/Delivery' || e.type === 'PNC'
+    ).length - (isChinadeSeed ? 1 : 0)
+  );
+  const extraChild = Math.max(
+    0,
+    facEncounters.filter(
+      (e) => e.type === 'Immunization' || e.type === 'Growth and Nutrition'
+    ).length - (isChinadeSeed ? 1 : 0)
+  );
+  const extraDeliveries = facEncounters.filter((e) => e.type === 'Labour/Delivery').length;
+  const extraLab = Math.max(
+    0,
+    facEncounters.reduce((sum, e) => sum + e.labs.length, 0) - (isChinadeSeed ? 2 : 0)
+  );
+  const extraPharm = Math.max(
+    0,
+    facEncounters.filter((e) => e.rxStatus.toLowerCase().includes('dispensed')).length -
+      (isChinadeSeed ? 2 : 0)
+  );
+  const extraRefsOut = Math.max(0, facReferralsOut.length - (isChinadeSeed ? 2 : 0));
+  const seedRefsInOffset =
+    facility.id === 'fac-bau-bau-001' ? 1 : facility.id === 'fac-bau-kat-003' ? 1 : 0;
+  const extraRefsIn = Math.max(0, facReferralsIn.length - seedRefsInOffset);
 
   const base: FacilityHealthMetrics = existing || {
     facilityId: facility.id,
-    isSampleData: true,
-    periodLabel: 'Newly registered facility (Sample baseline zeroed)',
+    isSampleData: Boolean(facility.isSample),
+    periodLabel: 'Live facility records',
     patientsRegistered: 0,
     clinicalEncounters: 0,
     opdVisits: 0,
@@ -116,18 +157,19 @@ export function getFacilityMetrics(
 
   return {
     ...base,
+    isSampleData: Boolean(existing ? existing.isSampleData : facility.isSample),
     patientsRegistered: s(base.patientsRegistered) + extraPatients,
     clinicalEncounters: s(base.clinicalEncounters) + extraEncounters,
     opdVisits: s(base.opdVisits) + extraOpd,
     ancVisits: s(base.ancVisits) + extraAnc,
     immunizations: s(base.immunizations) + extraImm,
-    maternalHealthVisits: s(base.maternalHealthVisits) + extraAnc,
-    childHealthVisits: s(base.childHealthVisits) + extraImm,
-    deliveries: s(base.deliveries),
-    referralsOut: s(base.referralsOut) + extraRefs,
-    referralsIn: s(base.referralsIn),
-    labTests: s(base.labTests),
-    pharmacyDispensed: s(base.pharmacyDispensed),
+    maternalHealthVisits: s(base.maternalHealthVisits) + extraMaternal,
+    childHealthVisits: s(base.childHealthVisits) + extraChild,
+    deliveries: s(base.deliveries) + extraDeliveries,
+    referralsOut: s(base.referralsOut) + extraRefsOut,
+    referralsIn: s(base.referralsIn) + extraRefsIn,
+    labTests: s(base.labTests) + extraLab,
+    pharmacyDispensed: s(base.pharmacyDispensed) + extraPharm,
     monthlyTrend: base.monthlyTrend.map((m, idx) =>
       idx === base.monthlyTrend.length - 1
         ? {

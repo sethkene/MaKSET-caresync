@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -71,7 +71,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
   onCompleteInviteOnboarding,
   onGoToAdminLogin,
 }) => {
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(inviteContext?.email || '');
   const [fullName, setFullName] = useState('');
   const [verifiedEmail, setVerifiedEmail] = useState('');
   const [verifiedLookup, setVerifiedLookup] = useState<
@@ -90,6 +90,18 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
   const [sampleModalOpen, setSampleModalOpen] = useState(false);
 
   const isInviteFlow = Boolean(inviteContext);
+
+  useEffect(() => {
+    if (inviteContext?.email) {
+      setEmail(inviteContext.email);
+    }
+  }, [inviteContext?.email]);
+
+  useEffect(() => {
+    if (initialNotice) {
+      setErrorMsg(initialNotice);
+    }
+  }, [initialNotice]);
   const mobileBrowser = useMemo(() => detectMobileBrowserPlatform(), []);
   const deepLinkHref = useMemo(() => {
     if (!isInviteFlow || typeof window === 'undefined') return null;
@@ -426,13 +438,25 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                   type="email"
                   autoComplete="email"
                   value={email}
+                  readOnly={Boolean(isInviteFlow && inviteContext?.email)}
                   onChange={(e) => {
+                    if (isInviteFlow && inviteContext?.email) return;
                     setEmail(e.target.value);
                     if (errorMsg) setErrorMsg(null);
                   }}
                   placeholder="e.g. amina@makset.phc"
-                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                  className={`w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A] ${
+                    isInviteFlow && inviteContext?.email
+                      ? 'bg-[#EEF5F0] dark:bg-[#192820] text-[#13221A] dark:text-[#EAF2ED] cursor-not-allowed'
+                      : 'bg-white dark:bg-[#15221B]'
+                  }`}
                 />
+                {isInviteFlow && inviteContext?.email && (
+                  <p className="mt-1 text-[11px] text-[#0B5D34] dark:text-[#39C27A]">
+                    Confirmed from your invitation link. Enter your full name below to verify your
+                    assigned facility.
+                  </p>
+                )}
               </div>
 
               <div>

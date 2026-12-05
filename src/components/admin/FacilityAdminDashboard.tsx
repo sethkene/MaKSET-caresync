@@ -30,17 +30,30 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
   onSetStaffStatus,
 }) => {
   const adminAccount = getActiveAdminAccount(state);
-  const assignedFac =
-    (overrideFacilityId ? getFacilityById(state, overrideFacilityId) : undefined) ||
-    getFacilityById(state, adminAccount?.assignedFacilityId) ||
-    getFacilityById(state, state.facilityConfig.facilityId) ||
-    state.facilities[0];
+  const assignedFacId =
+    overrideFacilityId ||
+    adminAccount?.assignedFacilityId ||
+    (state.position === 'creator' ? state.facilityConfig.facilityId : undefined);
+  const assignedFac = getFacilityById(state, assignedFacId);
 
-  const metrics = assignedFac ? getFacilityMetrics(state, assignedFac) : null;
+  if (!assignedFac) {
+    return (
+      <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 space-y-2 max-w-2xl">
+        <h2 className="font-display text-lg font-bold text-[#13221A] dark:text-[#EAF2ED]">
+          No Facility Assigned
+        </h2>
+        <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+          This Facility Administrator account is not currently assigned to a registered healthcare
+          facility. Contact your Supreme Administrator to assign a facility scope.
+        </p>
+      </div>
+    );
+  }
+
+  const metrics = getFacilityMetrics(state, assignedFac);
+  const showSampleNotice = metrics.isSampleData;
   const facStaff = state.staffList.filter(
-    (s) =>
-      assignedFac &&
-      (s.facilityId === assignedFac.id || s.fac === assignedFac.name)
+    (s) => s.facilityId === assignedFac.id || s.fac === assignedFac.name
   );
 
   if (currentScreen === 'admin_accounts' || currentScreen === 'stf') {
@@ -48,7 +61,7 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
       <div className="space-y-4 max-w-4xl">
         <div>
           <h2 className="font-display text-lg font-bold">
-            Facility Staff Governance · {assignedFac?.name || state.facilityConfig.name}
+            Facility Staff Governance · {assignedFac.name}
           </h2>
           <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
             Review active clinical accounts assigned to your healthcare facility.
@@ -56,48 +69,54 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
         </div>
 
         <div className="space-y-2.5">
-          {facStaff.map((s) => (
-            <div
-              key={s.id}
-              className="flex flex-col gap-3 rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div>
-                <div className="font-display text-sm font-bold">{s.name}</div>
-                <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                  {ROLE_LABELS[s.role]} · <span className="font-mono-tabular">{s.id}</span> ·{' '}
-                  <span className="font-mono-tabular">@{s.username}</span>
+          {facStaff.length === 0 ? (
+            <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+              No clinical staff accounts are assigned to {assignedFac.name} yet.
+            </div>
+          ) : (
+            facStaff.map((s) => (
+              <div
+                key={s.id}
+                className="flex flex-col gap-3 rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div>
+                  <div className="font-display text-sm font-bold">{s.name}</div>
+                  <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                    {ROLE_LABELS[s.role]} · <span className="font-mono-tabular">{s.id}</span> ·{' '}
+                    <span className="font-mono-tabular">@{s.username}</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-xs font-bold ${
+                      s.status === 'Active'
+                        ? 'text-[#0B5D34] dark:text-[#39C27A]'
+                        : 'text-[#C62828] dark:text-rose-400'
+                    }`}
+                  >
+                    {s.status}
+                  </span>
+                  {s.status === 'Active' ? (
+                    <button
+                      type="button"
+                      onClick={() => onSetStaffStatus(s.id, 'Blocked')}
+                      className="min-h-[36px] rounded-xl bg-[#C62828] px-3 text-xs font-bold text-white"
+                    >
+                      Block
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onSetStaffStatus(s.id, 'Active')}
+                      className="min-h-[36px] rounded-xl border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
+                    >
+                      Restore
+                    </button>
+                  )}
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`text-xs font-bold ${
-                    s.status === 'Active'
-                      ? 'text-[#0B5D34] dark:text-[#39C27A]'
-                      : 'text-[#C62828] dark:text-rose-400'
-                  }`}
-                >
-                  {s.status}
-                </span>
-                {s.status === 'Active' ? (
-                  <button
-                    type="button"
-                    onClick={() => onSetStaffStatus(s.id, 'Blocked')}
-                    className="min-h-[36px] rounded-xl bg-[#C62828] px-3 text-xs font-bold text-white"
-                  >
-                    Block
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => onSetStaffStatus(s.id, 'Active')}
-                    className="min-h-[36px] rounded-xl border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
-                  >
-                    Restore
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     );
@@ -108,12 +127,11 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="font-display text-xl font-bold">
-            Facility Administration · {assignedFac?.name || state.facilityConfig.name}
+            Facility Administration · {assignedFac.name}
           </h2>
           <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-            {assignedFac ? getFacilityTypeDisplay(assignedFac) : state.facilityConfig.type} ·{' '}
-            {assignedFac?.lga || state.facilityConfig.lga} LGA,{' '}
-            {assignedFac?.stateName || state.facilityConfig.stateName}
+            {getFacilityTypeDisplay(assignedFac)} · {assignedFac.lga} LGA,{' '}
+            {assignedFac.stateName}
           </p>
         </div>
         <button
@@ -126,49 +144,45 @@ export const FacilityAdminDashboard: React.FC<FacilityAdminDashboardProps> = ({
         </button>
       </div>
 
-      <SampleDataNotice scopeLabel={assignedFac?.name || 'Assigned Facility'} />
+      {showSampleNotice && <SampleDataNotice scopeLabel={assignedFac.name} />}
 
-      {metrics && (
-        <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            <StatTile label="Patients Registered" value={metrics.patientsRegistered} />
-            <StatTile label="Clinical Encounters" value={metrics.clinicalEncounters} />
-            <StatTile label="OPD Visits" value={metrics.opdVisits} />
-            <StatTile label="ANC Visits" value={metrics.ancVisits} />
-            <StatTile label="Immunisations" value={metrics.immunizations} />
-            <StatTile
-              label="Active Staff"
-              value={facStaff.filter((s) => s.status === 'Active').length}
-            />
-          </div>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <StatTile label="Patients Registered" value={metrics.patientsRegistered} />
+        <StatTile label="Clinical Encounters" value={metrics.clinicalEncounters} />
+        <StatTile label="OPD Visits" value={metrics.opdVisits} />
+        <StatTile label="ANC Visits" value={metrics.ancVisits} />
+        <StatTile label="Immunisations" value={metrics.immunizations} />
+        <StatTile
+          label="Active Staff"
+          value={facStaff.filter((s) => s.status === 'Active').length}
+        />
+      </div>
 
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <TrendBarChart
-              title="Facility Monthly OPD Trend"
-              items={metrics.monthlyTrend.map((m) => ({ label: m.label, value: m.opd }))}
-            />
-            <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-2.5 text-xs">
-              <div className="flex items-center gap-2 font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-                <Building2 className="h-4 w-4" />
-                Registered Facility Profile
-              </div>
-              <div>
-                <strong>Facility Code:</strong>{' '}
-                <span className="font-mono-tabular">{assignedFac.code}</span>
-              </div>
-              <div>
-                <strong>Ward:</strong> {assignedFac.ward}
-              </div>
-              <div>
-                <strong>Address:</strong> {assignedFac.address}
-              </div>
-              <div>
-                <strong>Operational Status:</strong> {assignedFac.status}
-              </div>
-            </div>
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <TrendBarChart
+          title="Facility Monthly OPD Trend"
+          items={metrics.monthlyTrend.map((m) => ({ label: m.label, value: m.opd }))}
+        />
+        <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-2.5 text-xs">
+          <div className="flex items-center gap-2 font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+            <Building2 className="h-4 w-4" />
+            Registered Facility Profile
           </div>
-        </>
-      )}
+          <div>
+            <strong>Facility Code:</strong>{' '}
+            <span className="font-mono-tabular">{assignedFac.code}</span>
+          </div>
+          <div>
+            <strong>Ward:</strong> {assignedFac.ward}
+          </div>
+          <div>
+            <strong>Address:</strong> {assignedFac.address}
+          </div>
+          <div>
+            <strong>Operational Status:</strong> {assignedFac.status}
+          </div>
+        </div>
+      </div>
     </div>
   );
 };

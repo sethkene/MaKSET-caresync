@@ -62,13 +62,18 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
   const [selectedCase, setSelectedCase] = useState<SurveillanceNotification | null>(null);
 
   const adminAccount = getActiveAdminAccount(state);
-  const assignedLgaId = overrideLgaId || adminAccount?.assignedLgaId || 'lga-bau-katagum';
+  const assignedLgaId = overrideLgaId || adminAccount?.assignedLgaId || '';
   const lga = getLgaById(state, assignedLgaId);
   const parentState = getStateById(state, lga?.stateId || adminAccount?.assignedStateId);
 
   const lgaFacilities = useMemo(
-    () => state.facilities.filter((f) => f.lgaId === assignedLgaId),
+    () => (assignedLgaId ? state.facilities.filter((f) => f.lgaId === assignedLgaId) : []),
     [assignedLgaId, state.facilities]
+  );
+
+  const hasSampleFacilities = useMemo(
+    () => lgaFacilities.some((f) => Boolean(state.facilityMetrics[f.id]?.isSampleData ?? f.isSample)),
+    [lgaFacilities, state.facilityMetrics]
   );
 
   const summary = useMemo(
@@ -78,13 +83,34 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
 
   const lgaNotifications = useMemo(
     () =>
-      filterSurveillanceNotifications(state.surveillanceNotifications, {
-        lgaId: assignedLgaId,
-        classification: survFilterClass,
-        investigationStatus: survFilterStatus,
-      }),
+      assignedLgaId
+        ? filterSurveillanceNotifications(state.surveillanceNotifications, {
+            lgaId: assignedLgaId,
+            classification: survFilterClass,
+            investigationStatus: survFilterStatus,
+          })
+        : [],
     [assignedLgaId, state.surveillanceNotifications, survFilterClass, survFilterStatus]
   );
+
+  const hasSampleSurveillance = useMemo(
+    () => lgaNotifications.some((n) => n.isSampleData !== false),
+    [lgaNotifications]
+  );
+
+  if (!assignedLgaId || !lga) {
+    return (
+      <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 space-y-2 max-w-2xl">
+        <h2 className="font-display text-lg font-bold text-[#13221A] dark:text-[#EAF2ED]">
+          No LGA Assigned
+        </h2>
+        <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+          This LGA Administrator account is not currently assigned to a Local Government Area.
+          Contact your Supreme Administrator to assign an LGA scope.
+        </p>
+      </div>
+    );
+  }
 
   // Facility viewing context within this LGA
   const activePreviewFacility = getFacilityById(state, state.viewingFacilityId);
@@ -97,7 +123,7 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
       <FacilityPreviewDashboard
         state={state}
         facility={activePreviewFacility}
-        returnLabel={`Return to ${lga?.name || 'LGA'} Dashboard`}
+        returnLabel={`Return to ${lga.name} Dashboard`}
         onReturnToAdminDashboard={onCloseFacilityPreview}
       />
     );
@@ -130,7 +156,7 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
           />
         </div>
 
-        <SampleDataNotice scopeLabel={`${lga?.name || 'LGA'} Facilities`} />
+        {hasSampleFacilities && <SampleDataNotice scopeLabel={`${lga.name} Facilities`} />}
 
         <div className="space-y-3">
           {filteredFacs.length === 0 ? (
@@ -223,7 +249,9 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
           </p>
         </div>
 
-        <SampleDataNotice scopeLabel={`${lga?.name || 'LGA'} IDSR Surveillance`} />
+        {hasSampleSurveillance && (
+          <SampleDataNotice scopeLabel={`${lga.name} IDSR Surveillance`} />
+        )}
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <StatTile label="Disease Notifications" value={summary.totalNotifications} />
@@ -352,17 +380,17 @@ export const LgaAdminDashboard: React.FC<LgaAdminDashboardProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="font-display text-xl font-bold text-[#13221A] dark:text-[#EAF2ED]">
-            {lga?.name || 'Katagum'} LGA Health Administration
+            {lga.name} LGA Health Administration
           </h2>
           <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-            {parentState?.name || 'Bauchi State'} · Aggregated across {summary.facilityCount}{' '}
+            {parentState?.name || ''} · Aggregated across {summary.facilityCount}{' '}
             registered LGA facilities
           </p>
         </div>
         <DateRangeSelector value={dateRange} onChange={setDateRange} />
       </div>
 
-      <SampleDataNotice scopeLabel={`${lga?.name || 'Katagum'} LGA`} />
+      {hasSampleFacilities && <SampleDataNotice scopeLabel={`${lga.name} LGA`} />}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatTile label="Registered Facilities" value={summary.facilityCount} />

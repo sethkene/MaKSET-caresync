@@ -205,10 +205,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }
 
   // Clinical & Full Access Home (permission-gated)
+  const activeFacId = state.facilityConfig.facilityId;
   const pendingFollowUpRefs = state.referrals.filter(
-    (r) => r.from === state.activeFacility && r.status !== 'Completed'
+    (r) =>
+      (activeFacId && r.fromFacilityId
+        ? r.fromFacilityId === activeFacId
+        : r.from === state.activeFacility) && r.status !== 'Completed'
   ).length;
-  const openLabWaits = state.encounters.filter((e) => e.status === 'open').length;
+  const openLabWaits = state.encounters.filter(
+    (e) =>
+      e.status === 'open' &&
+      (!e.facilityId || !activeFacId || e.facilityId === activeFacId)
+  ).length;
 
   const services = [
     { name: 'OPD', icon: Stethoscope, desc: 'Outpatient consultation', allowed: perms.clinicalEncounters },

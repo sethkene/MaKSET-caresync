@@ -75,7 +75,7 @@ export const FacilityPreviewDashboard: React.FC<FacilityPreviewDashboardProps> =
         </div>
       </div>
 
-      <SampleDataNotice scopeLabel={facility.name} />
+      {metrics.isSampleData && <SampleDataNotice scopeLabel={facility.name} />}
 
       <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">

@@ -66,7 +66,6 @@ import {
   FacilityStatus,
   InvestigationStatus,
   MedicationOrder,
-  NotificationItem,
   ProfileTab,
   Referral,
   ScreenRoute,
@@ -81,13 +80,14 @@ import {
   bootstrapSqliteMigration,
   encounterRepository,
   loadCareSyncStateFromSqlite,
+  outboxRepository,
   patientRepository,
-  persistLocalSyncCompletionToSqlite,
   queueRepository,
   referralRepository,
   resetSqliteDemoDatabase,
   surveillanceRepository,
 } from './repositories';
+import { syncClinicalDataWithCloud } from './services/cloudSyncService';
 import { playAlertChime } from './utils/audio';
 import {
   getInitialNetworkConnected,
@@ -198,17 +198,53 @@ export default function App() {
   const stackRef = useRef<ScreenRoute[]>(stack);
   const offlineRef = useRef(state.offline);
   const stateRef = useRef<CareSyncState>(state);
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const performSyncRef = useRef<
+    ((options?: { toastMessage?: string; silent?: boolean }) => Promise<void>) | null
+  >(null);
 
-  const enqueuePersist = useCallback((task: () => Promise<void>) => {
-    const run = async () => {
-      try {
-        await task();
-      } catch (err) {
-        console.error('[MaKSET SQLite] Persistence operation error:', err);
+  const scheduleAutoSync = useCallback(
+    (
+      delayMs = 250,
+      options?: { toastMessage?: string; silent?: boolean }
+    ) => {
+      if (offlineRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
       }
-    };
-    writeQueueRef.current = writeQueueRef.current.then(run, run);
-  }, []);
+      autoSyncTimerRef.current = window.setTimeout(() => {
+        autoSyncTimerRef.current = null;
+        void performSyncRef.current?.(options);
+      }, delayMs);
+    },
+    []
+  );
+
+  const enqueuePersist = useCallback(
+    (task: () => Promise<void>) => {
+      const run = async () => {
+        try {
+          await task();
+          const counts = await outboxRepository.getCounts().catch(() => null);
+          if (counts) {
+            setState((prev) =>
+              prev.pendingCount === counts.pending
+                ? prev
+                : { ...prev, pendingCount: counts.pending }
+            );
+            if (counts.pending > 0 && !offlineRef.current) {
+              scheduleAutoSync(250, { silent: true });
+            }
+          }
+        } catch (err) {
+          console.error('[MaKSET SQLite] Persistence operation error:', err);
+        }
+      };
+      writeQueueRef.current = writeQueueRef.current.then(run, run);
+    },
+    [scheduleAutoSync]
+  );
 
   const resolveFacilityId = useCallback(
     (cur: CareSyncState, facilityName?: string): string => {
@@ -263,10 +299,15 @@ export default function App() {
           activeFacility: cur.facilityConfig.configured ? cur.activeFacility : undefined,
           assistantGranted: cur.assistantGranted,
         });
+        const outboxCounts = await outboxRepository.getCounts().catch(() => null);
         if (!active) return;
 
         sqliteReadyRef.current = true;
-        setState(hydrated.state);
+        setState(
+          outboxCounts
+            ? { ...hydrated.state, pendingCount: outboxCounts.pending }
+            : hydrated.state
+        );
         setSelectedPatientId((prevPid) => {
           const mapped = migrationReport.patientIdMappings[prevPid] || prevPid;
           if (hydrated.state.patients.some((p) => p.id === mapped)) {
@@ -281,6 +322,9 @@ export default function App() {
         );
         if (hydrated.invalidStoredFacilityNotice) {
           setOnboardingNotice(hydrated.invalidStoredFacilityNotice);
+        }
+        if (!offlineRef.current) {
+          scheduleAutoSync(350, { silent: true });
         }
       } catch (err) {
         console.error('[MaKSET SQLite] Startup migration/hydration error:', err);
@@ -351,107 +395,158 @@ export default function App() {
   }, [showToast]);
 
   const performSync = useCallback(
-    (customMessage?: string) => {
-      const cur = stateRef.current;
-      const registeredNames = new Set(cur.facilities.map((f) => f.name));
-      const newNotifications: NotificationItem[] = [];
-      const syncLabel = nowTimeLabel();
-      let autoAcceptedCount = 0;
+    async (options?: { toastMessage?: string; silent?: boolean }) => {
+      if (
+        offlineRef.current ||
+        (typeof navigator !== 'undefined' && !navigator.onLine)
+      ) {
+        setState((prev) => (prev.offline ? prev : { ...prev, offline: true }));
+        return;
+      }
 
-      const nextReferrals = cur.referrals.map((r) => {
-        const isRegistered = registeredNames.has(r.to);
-        if (
-          isRegistered &&
-          r.autoAcceptPrompted &&
-          (r.status === 'Queued' || r.status === 'Delivered')
-        ) {
-          autoAcceptedCount += 1;
-          newNotifications.push({
-            uid: `notif-auto-${r.id}-${Date.now()}`,
-            kind: 'ref',
-            patientId: r.patientId,
-            patientName: r.patientName,
-            text: `Referral notification automatically accepted by ${r.to}`,
-            read: false,
-            time: syncLabel,
-          });
-          return {
-            ...r,
-            status: 'Accepted' as const,
-            acceptedAt: r.acceptedAt || syncLabel,
-          };
-        }
-        if (r.status === 'Queued') {
-          return { ...r, status: 'Delivered' as const };
-        }
-        return r;
+      // Let any queued SQLite mutations commit before draining outbox
+      await writeQueueRef.current.catch(() => {});
+
+      const cloudRes = await syncClinicalDataWithCloud({
+        isOffline: offlineRef.current,
       });
 
-      const nextSyncedCount = cur.syncedCount + cur.pendingCount;
+      if (!cloudRes.executed) {
+        return;
+      }
 
-      setState((prev) => ({
-        ...prev,
-        offline: false,
-        syncedCount: prev.syncedCount + prev.pendingCount,
-        pendingCount: 0,
-        lastSyncedLabel: syncLabel,
-        encounters: prev.encounters.map((e) => ({ ...e, synced: true })),
-        referrals: nextReferrals,
-        caseNotifications: prev.caseNotifications.map((c) => ({ ...c, synced: true })),
-        notifications: [...newNotifications, ...prev.notifications],
-      }));
+      const cur = stateRef.current;
+      const syncLabel = nowTimeLabel();
+      const effectivePending = cloudRes.pendingOutboxCount;
+      const nextSyncedCount = cur.syncedCount + cloudRes.pushedCount;
 
-      enqueuePersist(() =>
-        persistLocalSyncCompletionToSqlite({
-          nextSyncedCount,
+      if (cloudRes.pushedCount > 0 || cloudRes.pulledCount > 0) {
+        await adminGeoRepository.setSetting('pendingCount', effectivePending);
+        await adminGeoRepository.setSetting('syncedCount', nextSyncedCount);
+        await adminGeoRepository.setSetting('lastSyncedLabel', syncLabel);
+      }
+
+      if (
+        cloudRes.pushedCount > 0 ||
+        cloudRes.pulledCount > 0 ||
+        cloudRes.reconciledPatientIds.length > 0 ||
+        cloudRes.incomingReferrals.length > 0
+      ) {
+        const latest = stateRef.current;
+        const hydrated = await loadCareSyncStateFromSqlite(offlineRef.current, {
+          position: latest.position,
+          effectiveRole: latest.effectiveRole,
+          activePermissions: latest.activePermissions,
+          staffName: latest.staffName,
+          staffId: latest.staffId,
+          activeAdminAccountId: latest.activeAdminAccountId,
+          viewingFacilityId: latest.viewingFacilityId,
+          adminViewContext: latest.adminViewContext,
+          activeFacility: latest.activeFacility,
+          assistantGranted: latest.assistantGranted,
+        });
+        setState((prev) => ({
+          ...hydrated.state,
+          offline: offlineRef.current,
+          pendingCount: effectivePending,
+          syncedCount: nextSyncedCount,
           lastSyncedLabel: syncLabel,
-          updatedReferrals: nextReferrals,
-          newNotifications,
-        })
-      );
-
-      if (autoAcceptedCount > 0) {
-        playAlertChime(state.muteSound);
-        showToast(
-          `All records synced. ${autoAcceptedCount} queued referral(s) automatically accepted.`
-        );
+          verifiedPatients: prev.verifiedPatients,
+          emergencyOverrides: prev.emergencyOverrides,
+          muteSound: prev.muteSound,
+          ninGateEnabled: prev.ninGateEnabled,
+        }));
       } else {
-        showToast(customMessage || 'All records synced');
+        setState((prev) => ({
+          ...prev,
+          offline: false,
+          pendingCount: effectivePending,
+          syncedCount: nextSyncedCount,
+          lastSyncedLabel: syncLabel,
+        }));
+      }
+
+      if (cloudRes.incomingReferrals.length > 0) {
+        playAlertChime(stateRef.current.muteSound);
+        showToast(
+          `Incoming referral received for ${cloudRes.incomingReferrals[0].patientName} from ${cloudRes.incomingReferrals[0].fromFacilityName}.`
+        );
+      } else if (cloudRes.reconciledPatientIds.length > 0) {
+        const reassigned = cloudRes.reconciledPatientIds.filter(
+          (r) => r.previousShortId !== r.confirmedShortId
+        );
+        if (reassigned.length > 0) {
+          showToast(
+            `Digital Health ID confirmed (${reassigned[0].confirmedShortId}).`
+          );
+        } else if (options?.toastMessage && !options.silent) {
+          showToast(options.toastMessage);
+        }
+      } else if (options?.toastMessage && !options.silent) {
+        showToast(options.toastMessage);
       }
     },
-    [enqueuePersist, showToast, state.muteSound]
+    [showToast]
   );
 
-  // Automatic real-connectivity offline/online detection (Capacitor Network + Web)
+  useEffect(() => {
+    performSyncRef.current = performSync;
+  }, [performSync]);
+
+  // Automatic real-connectivity offline/online detection + foreground auto-sync
   useEffect(() => {
     let mounted = true;
     getInitialNetworkConnected().then((connected) => {
       if (!mounted) return;
       setState((prev) => ({ ...prev, offline: !connected }));
+      if (connected) {
+        scheduleAutoSync(400, { silent: true });
+      }
     });
 
     const unsubscribe = subscribeNetworkStatus((connected) => {
       if (!mounted) return;
       if (connected) {
         const wasOffline = offlineRef.current;
+        offlineRef.current = false;
         setState((prev) => ({ ...prev, offline: false }));
         if (wasOffline) {
-          showToast('Internet connection restored. Syncing pending records…');
-          window.setTimeout(() => {
-            performSync('Connection restored. All pending records synced.');
-          }, 900);
+          showToast('Internet connection restored. Auto-syncing records…');
+          scheduleAutoSync(600, {
+            toastMessage: 'Connection restored. Cloud sync complete.',
+          });
         }
       } else {
+        offlineRef.current = true;
+        if (autoSyncTimerRef.current) {
+          window.clearTimeout(autoSyncTimerRef.current);
+          autoSyncTimerRef.current = null;
+        }
         setState((prev) => ({ ...prev, offline: true }));
         showToast('Network connection lost. Working offline safely on this device.');
       }
     });
 
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (!offlineRef.current && navigator.onLine) {
+        scheduleAutoSync(350, { silent: true });
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
       mounted = false;
       unsubscribe();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
+        autoSyncTimerRef.current = null;
+      }
     };
-  }, [performSync, showToast]);
+  }, [scheduleAutoSync, showToast]);
 
   // Android hardware back button handling
   useEffect(() => {
@@ -642,15 +737,6 @@ export default function App() {
     setStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   }, []);
 
-  const handleSyncNow = useCallback(() => {
-    if (state.offline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-      setState((prev) => ({ ...prev, offline: true }));
-      showToast('No internet connection detected. Records remain queued on this device.');
-      return;
-    }
-    performSync();
-  }, [performSync, showToast, state.offline]);
-
   const handleAdminSaveFacilityConfig = useCallback(
     (config: Omit<FacilityConfig, 'configured'>) => {
       const cleanName = config.name.trim();
@@ -701,9 +787,17 @@ export default function App() {
   );
 
   const handleCreateFacility = useCallback(
-    (payload: Omit<Facility, 'id' | 'isSample'>) => {
+    async (
+      payload: Omit<Facility, 'id' | 'isSample'>
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
       const cur = stateRef.current;
-      const newId = `fac-${Date.now()}`;
+      const randSuffix = Math.random().toString(36).slice(2, 6);
+      const uniqueDiscriminator = `${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
+      const newId = `fac-${Date.now()}-${randSuffix}`;
       const newFac: Facility = {
         ...payload,
         id: newId,
@@ -718,7 +812,7 @@ export default function App() {
       if (cleanAdminName && cleanAdminEmail) {
         const emailPrefix = cleanAdminEmail.split('@')[0]?.toLowerCase().replace(/[^a-z0-9._-]/g, '');
         const nameSlug = cleanAdminName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14);
-        const baseUsername = emailPrefix || nameSlug || `facadmin`;
+        const baseUsername = emailPrefix || nameSlug || 'facadmin';
         const usedUsernames = new Set([
           ...cur.adminAccounts.map((a) => a.username.toLowerCase()),
           ...cur.staffList.map((s) => s.username.toLowerCase()),
@@ -730,7 +824,7 @@ export default function App() {
           suffix += 1;
         }
 
-        const adminAccountId = `FAD-${String(cur.adminAccounts.length + 1).padStart(4, '0')}`;
+        const adminAccountId = `FAD-${uniqueDiscriminator}`;
         createdAdminAcc = {
           id: adminAccountId,
           username: `${uniqueUsername}.admin`,
@@ -745,7 +839,7 @@ export default function App() {
           createdAt: new Date().toISOString().slice(0, 10),
         };
 
-        const ocStaffId = `OC-${String(cur.staffList.length + 1).padStart(4, '0')}`;
+        const ocStaffId = `OC-${uniqueDiscriminator}`;
         createdOcStaff = {
           id: ocStaffId,
           username: uniqueUsername,
@@ -758,6 +852,58 @@ export default function App() {
           status: 'Active',
           permissions: defaultPermissionsForRole('oc'),
         };
+      }
+
+      const matchedState = cur.states.find((s) => s.id === newFac.stateId);
+      const matchedLga = cur.lgas.find((l) => l.id === newFac.lgaId);
+      let cloudInviteRes: Awaited<ReturnType<typeof syncStaffAccountProvisioning>> | null = null;
+
+      if (!cur.offline && isSupabaseConfigured && createdOcStaff) {
+        cloudInviteRes = await syncStaffAccountProvisioning({
+          action: 'provision',
+          accountId: createdOcStaff.id,
+          staffCode: createdOcStaff.id,
+          username: createdOcStaff.username,
+          fullName: createdOcStaff.name,
+          contactEmail: cleanAdminEmail,
+          authLoginEmail: cleanAdminEmail,
+          sendInvite: true,
+          inviteRedirectTo: getInviteRedirectUrl(),
+          role: createdOcStaff.role,
+          status: createdOcStaff.status,
+          assignedStateId: newFac.stateId,
+          assignedLgaId: newFac.lgaId,
+          assignedFacilityId: createdOcStaff.facilityId,
+          facilityName: createdOcStaff.fac,
+          stateRecord: matchedState,
+          lgaRecord: matchedLga,
+          facilityRecord: {
+            id: newFac.id,
+            code: newFac.code,
+            name: newFac.name,
+            type: newFac.type,
+            customTypeLabel: newFac.customTypeLabel || null,
+            stateId: newFac.stateId,
+            stateName: newFac.stateName,
+            lgaId: newFac.lgaId,
+            lgaName: newFac.lga,
+            ward: newFac.ward,
+            address: newFac.address,
+            status: newFac.status,
+            adminName: newFac.adminName || null,
+            adminEmail: newFac.adminEmail || null,
+          },
+          permissions: createdOcStaff.permissions,
+        });
+
+        if (!cloudInviteRes.synced) {
+          return {
+            ok: false,
+            error:
+              cloudInviteRes.error ||
+              'Unable to save facility to Supabase and send the OC invitation email.',
+          };
+        }
       }
 
       const initialMetrics = {
@@ -804,9 +950,6 @@ export default function App() {
         ],
       }));
 
-      const matchedState = cur.states.find((s) => s.id === newFac.stateId);
-      const matchedLga = cur.lgas.find((l) => l.id === newFac.lgaId);
-
       enqueuePersist(async () => {
         await adminGeoRepository.createFacility(newFac, {
           actorId: cur.staffId,
@@ -831,7 +974,7 @@ export default function App() {
               createdAt: createdAdminAcc.createdAt,
             },
             undefined,
-            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: cur.offline }
           );
         }
         if (createdOcStaff) {
@@ -839,6 +982,7 @@ export default function App() {
           await authCacheRepository.upsertAccount(
             {
               id: createdOcStaff.id,
+              authUserId: cloudInviteRes?.authUserId || null,
               authLoginEmail: cleanAdminEmail,
               staffCode: createdOcStaff.id,
               username: createdOcStaff.username,
@@ -851,66 +995,32 @@ export default function App() {
               assignedFacilityId: createdOcStaff.facilityId,
               facilityName: createdOcStaff.fac,
               permissions: createdOcStaff.permissions,
-              invitationStatus: 'invited',
-              invitedAt: nowIso,
-              mustChangePassword: true,
+              invitationStatus: cloudInviteRes?.invitationStatus || 'invited',
+              invitedAt: cloudInviteRes?.invitedAt ?? nowIso,
+              mustChangePassword:
+                typeof cloudInviteRes?.mustChangePassword === 'boolean'
+                  ? cloudInviteRes.mustChangePassword
+                  : true,
             },
             undefined,
-            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: cur.offline }
           );
-          if (!cur.offline) {
-            const inviteRes = await syncStaffAccountProvisioning({
-              action: 'provision',
-              accountId: createdOcStaff.id,
-              staffCode: createdOcStaff.id,
-              username: createdOcStaff.username,
-              fullName: createdOcStaff.name,
-              contactEmail: cleanAdminEmail,
-              authLoginEmail: cleanAdminEmail,
-              sendInvite: true,
-              inviteRedirectTo: getInviteRedirectUrl(),
-              role: createdOcStaff.role,
-              status: createdOcStaff.status,
-              assignedStateId: newFac.stateId,
-              assignedLgaId: newFac.lgaId,
-              assignedFacilityId: createdOcStaff.facilityId,
-              facilityName: createdOcStaff.fac,
-              stateRecord: matchedState,
-              lgaRecord: matchedLga,
-              facilityRecord: {
-                id: newFac.id,
-                code: newFac.code,
-                name: newFac.name,
-                type: newFac.type,
-                customTypeLabel: newFac.customTypeLabel || null,
-                stateId: newFac.stateId,
-                stateName: newFac.stateName,
-                lgaId: newFac.lgaId,
-                lgaName: newFac.lga,
-                ward: newFac.ward,
-                address: newFac.address,
-                status: newFac.status,
-                adminName: newFac.adminName || null,
-                adminEmail: newFac.adminEmail || null,
-              },
-              permissions: createdOcStaff.permissions,
-            });
-            if (inviteRes.synced) {
-              showToast(
-                `Facility registered & invitation sent to ${cleanAdminEmail} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
-              );
-            } else if (inviteRes.error) {
-              showToast(`Facility saved locally; OC invitation error: ${inviteRes.error}`);
-            }
-          }
         }
       });
 
-      showToast(
-        createdOcStaff
-          ? `Facility registered: ${newFac.name} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
-          : `Facility registered: ${newFac.name}`
-      );
+      if (cloudInviteRes?.synced && createdOcStaff) {
+        showToast(
+          `Facility registered in Supabase & invitation sent to ${cleanAdminEmail} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
+        );
+      } else {
+        showToast(
+          createdOcStaff
+            ? `Facility registered locally (offline): ${newFac.name} · OC Username: ${createdOcStaff.username} (${createdOcStaff.id})`
+            : `Facility registered: ${newFac.name}`
+        );
+      }
+
+      return { ok: true };
     },
     [enqueuePersist, showToast]
   );
@@ -1265,15 +1375,29 @@ export default function App() {
 
   const applyAuthenticatedSession = useCallback(
     (res: AuthenticatedSessionPayload) => {
+      const mergeById = <T extends { id: string }>(
+        existing: T[],
+        incoming?: T[],
+        extra?: T
+      ): T[] => {
+        const map = new Map<string, T>();
+        for (const item of existing) {
+          map.set(item.id, item);
+        }
+        if (incoming) {
+          for (const item of incoming) {
+            map.set(item.id, item);
+          }
+        }
+        if (extra) {
+          map.set(extra.id, extra);
+        }
+        return Array.from(map.values());
+      };
+
       setState((prev) => ({
         ...prev,
-        facilities: res.resolvedFacility
-          ? prev.facilities.some((f) => f.id === res.resolvedFacility!.id)
-            ? prev.facilities.map((f) =>
-                f.id === res.resolvedFacility!.id ? res.resolvedFacility! : f
-              )
-            : [res.resolvedFacility, ...prev.facilities]
-          : prev.facilities,
+        facilities: mergeById(prev.facilities, res.syncedFacilities, res.resolvedFacility),
         facilityConfig: res.resolvedFacilityConfig || prev.facilityConfig,
         position: res.role,
         effectiveRole: res.effectiveRole,
@@ -1286,20 +1410,12 @@ export default function App() {
         activeFacility: res.activeFacility,
         verifiedPatients: {},
         emergencyOverrides: {},
-        adminAccounts: res.refreshedAdminAccount
-          ? prev.adminAccounts.some((a) => a.id === res.refreshedAdminAccount!.id)
-            ? prev.adminAccounts.map((a) =>
-                a.id === res.refreshedAdminAccount!.id ? res.refreshedAdminAccount! : a
-              )
-            : [...prev.adminAccounts, res.refreshedAdminAccount]
-          : prev.adminAccounts,
-        staffList: res.refreshedStaffMember
-          ? prev.staffList.some((s) => s.id === res.refreshedStaffMember!.id)
-            ? prev.staffList.map((s) =>
-                s.id === res.refreshedStaffMember!.id ? res.refreshedStaffMember! : s
-              )
-            : [...prev.staffList, res.refreshedStaffMember]
-          : prev.staffList,
+        adminAccounts: mergeById(
+          prev.adminAccounts,
+          res.syncedAdminAccounts,
+          res.refreshedAdminAccount
+        ),
+        staffList: mergeById(prev.staffList, res.syncedStaffList, res.refreshedStaffMember),
       }));
 
       setOnboardingNotice(null);
@@ -1314,8 +1430,11 @@ export default function App() {
       } else if (res.warningMessage) {
         showToast(res.warningMessage);
       }
+      if (!offlineRef.current) {
+        scheduleAutoSync(200, { silent: true });
+      }
     },
-    [showToast]
+    [scheduleAutoSync, showToast]
   );
 
   const handleVerifyOnboarding = useCallback(
@@ -1956,12 +2075,6 @@ export default function App() {
           motherForNewborn: isLiveBirth ? currentPatient : undefined,
           newbornIds: newbornIds ? { ...newbornIds, pin: '1234' } : undefined,
         });
-        if (!cur.offline) {
-          await encounterRepository.markAllSynced();
-          await adminGeoRepository.setSetting('syncedCount', cur.syncedCount + 1);
-        } else {
-          await adminGeoRepository.setSetting('pendingCount', cur.pendingCount + 1);
-        }
       });
 
       if (isLiveBirth && newbornIds) {
@@ -2361,7 +2474,7 @@ export default function App() {
     refs: { title: 'Referrals', subtitle: `Sent from ${state.activeFacility}` },
     rfo: { title: 'Referral Outcome', subtitle: 'Send feedback to referring PHC' },
     reports: { title: 'Reports', subtitle: 'Automated monthly facility summary' },
-    dash: { title: 'Dashboards', subtitle: '6-tier health system view (illustrative)' },
+    dash: { title: 'Facility Dashboard', subtitle: state.activeFacility },
     surv: { title: 'Surveillance', subtitle: 'IDSR early-warning signals' },
     cs: {
       title: 'Case Notification',
@@ -2467,7 +2580,6 @@ export default function App() {
       toastMessage={toastMessage}
       onBack={goBack}
       onNavigate={(r, reset) => navigate(r, reset)}
-      onSyncNow={handleSyncNow}
       onToggleMute={() => {
         const nextMute = !stateRef.current.muteSound;
         setState((prev) => ({ ...prev, muteSound: !prev.muteSound }));
@@ -3042,10 +3154,7 @@ export default function App() {
 
       {currentScreen === 'dash' && (
         <DashboardsView
-          offline={state.offline}
-          facilityName={state.facilityConfig.name}
-          facilityLga={state.facilityConfig.lga}
-          facilityState={state.facilityConfig.stateName}
+          state={state}
           onNavigateSurveillance={() => navigate('surv')}
         />
       )}
@@ -3171,7 +3280,6 @@ export default function App() {
       {currentScreen === 'more' && (
         <SyncMoreView
           state={state}
-          onSyncNow={handleSyncNow}
           onNavigate={(r) => navigate(r)}
           onResetDemoData={resetDemoDataHandler}
           onLogout={handleLogout}
@@ -3223,37 +3331,140 @@ export default function App() {
               ],
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
-            enqueuePersist(() =>
-              authCacheRepository.updateStaffPermissions(staffId, permissions, {
+            enqueuePersist(async () => {
+              await authCacheRepository.updateStaffPermissions(staffId, permissions, {
                 actorId: cur.staffId,
                 actorName: cur.staffName,
-              })
-            );
+              });
+              if (!cur.offline && isSupabaseConfigured) {
+                const permRes = await syncStaffAccountProvisioning({
+                  action: 'update_permissions',
+                  accountId: staffId,
+                  permissions,
+                });
+                if (!permRes.synced && permRes.error) {
+                  showToast(`Permissions saved locally; cloud sync warning: ${permRes.error}`);
+                }
+              }
+            });
             showToast('Access control permissions updated');
           }}
-          onEnrollStaff={({ name, username, password, email, role, permissions }) => {
+          onEnrollStaff={async ({
+            name,
+            username,
+            password,
+            email,
+            role,
+            permissions,
+          }): Promise<{ ok: true } | { ok: false; error: string }> => {
+            if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+              await sqliteStartupPromiseRef.current;
+            }
+
             const cur = stateRef.current;
+            const cleanName = name.trim();
+            const cleanUsername = username.trim().toLowerCase();
+            const cleanEmail = email.trim().toLowerCase();
+            const cleanPass = password.trim();
+
+            if (!cleanName) {
+              return { ok: false, error: 'Enter the staff full name.' };
+            }
+            if (!cleanUsername) {
+              return { ok: false, error: 'Enter a valid login username.' };
+            }
+            if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+              return { ok: false, error: 'Enter a valid staff email address.' };
+            }
+            if (!cleanPass || cleanPass.length < 6) {
+              return {
+                ok: false,
+                error: 'Set an initial password of at least 6 characters.',
+              };
+            }
+
+            const duplicateUsername =
+              cur.staffList.some((s) => s.username.trim().toLowerCase() === cleanUsername) ||
+              cur.adminAccounts.some((a) => a.username.trim().toLowerCase() === cleanUsername);
+            if (duplicateUsername) {
+              return {
+                ok: false,
+                error: `Username "@${cleanUsername}" is already in use. Choose a different username.`,
+              };
+            }
+
+            const duplicateEmail =
+              cur.staffList.some((s) => (s.email || '').trim().toLowerCase() === cleanEmail) ||
+              cur.adminAccounts.some((a) => (a.email || '').trim().toLowerCase() === cleanEmail);
+            if (duplicateEmail) {
+              return {
+                ok: false,
+                error: `Email "${cleanEmail}" is already registered to another account.`,
+              };
+            }
+
             const prefix = { nurse: 'NRS', lab: 'LAB', pharm: 'PHM', asst: 'AST' }[role];
-            const id = `${prefix}-${1000 + cur.staffList.length}`;
+            let id = `${prefix}-${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
+            while (cur.staffList.some((s) => s.id === id)) {
+              id = `${prefix}-${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
+            }
+
             const facId = cur.facilityConfig.facilityId || resolveFacilityId(cur);
             const facName = cur.facilityConfig.name || cur.activeFacility;
-            const cleanEmail = email.trim().toLowerCase();
+            const matchedFac = cur.facilities.find((f) => f.id === facId);
+            const assignedStateId = matchedFac?.stateId || cur.facilityConfig.stateId;
+            const assignedLgaId = matchedFac?.lgaId || cur.facilityConfig.lgaId;
             const authLoginEmail = deriveCanonicalStaffAuthEmail({
               contactEmail: cleanEmail,
-              username,
+              username: cleanUsername,
               staffCode: id,
               id,
             });
             const nowIso = new Date().toISOString();
+
+            let cloudInviteRes: Awaited<ReturnType<typeof syncStaffAccountProvisioning>> | null =
+              null;
+
+            if (!cur.offline && isSupabaseConfigured) {
+              cloudInviteRes = await syncStaffAccountProvisioning({
+                action: 'provision',
+                accountId: id,
+                staffCode: id,
+                username: cleanUsername,
+                fullName: cleanName,
+                contactEmail: cleanEmail,
+                authLoginEmail,
+                password: cleanPass,
+                sendInvite: true,
+                inviteRedirectTo: getInviteRedirectUrl(),
+                role,
+                status: 'Active',
+                assignedStateId,
+                assignedLgaId,
+                assignedFacilityId: facId,
+                facilityName: facName,
+                permissions,
+              });
+
+              if (!cloudInviteRes.synced) {
+                return {
+                  ok: false,
+                  error:
+                    cloudInviteRes.error ||
+                    'Unable to save staff to Supabase and send the invitation email.',
+                };
+              }
+            }
+
             setState((prev) => ({
               ...prev,
               staffList: [
                 ...prev.staffList,
                 {
                   id,
-                  username,
+                  username: cleanUsername,
                   password: '',
-                  name,
+                  name: cleanName,
                   email: cleanEmail,
                   role,
                   fac: facName,
@@ -3263,58 +3474,48 @@ export default function App() {
                 },
               ],
               auditLog: [
-                `${prev.staffName} enrolled ${name} (@${username}, ${id}) with custom access control`,
+                `${prev.staffName} enrolled ${cleanName} (@${cleanUsername}, ${id}) with custom access control`,
                 ...prev.auditLog,
               ],
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
+
             enqueuePersist(async () => {
               await authCacheRepository.upsertAccount(
                 {
                   id,
+                  authUserId: cloudInviteRes?.authUserId || null,
                   authLoginEmail,
                   staffCode: id,
-                  username,
-                  fullName: name,
+                  username: cleanUsername,
+                  fullName: cleanName,
                   contactEmail: cleanEmail,
                   role,
                   status: 'Active',
+                  assignedStateId,
+                  assignedLgaId,
                   assignedFacilityId: facId,
                   facilityName: facName,
                   permissions,
-                  invitationStatus: 'invited',
-                  invitedAt: nowIso,
-                  mustChangePassword: true,
+                  invitationStatus: cloudInviteRes?.invitationStatus || 'invited',
+                  invitedAt: cloudInviteRes?.invitedAt || nowIso,
+                  mustChangePassword: cloudInviteRes?.mustChangePassword ?? true,
                 },
-                password,
-                { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
-              );
-              if (!cur.offline) {
-                const inviteRes = await syncStaffAccountProvisioning({
-                  action: 'provision',
-                  accountId: id,
-                  staffCode: id,
-                  username,
-                  fullName: name,
-                  contactEmail: cleanEmail,
-                  authLoginEmail,
-                  password,
-                  sendInvite: true,
-                  inviteRedirectTo: getInviteRedirectUrl(),
-                  role,
-                  status: 'Active',
-                  assignedFacilityId: facId,
-                  facilityName: facName,
-                  permissions,
-                });
-                if (inviteRes.synced) {
-                  showToast(`${name} enrolled & invitation sent to ${cleanEmail}`);
-                } else if (inviteRes.error) {
-                  showToast(`${name} saved locally; invitation error: ${inviteRes.error}`);
+                cleanPass,
+                {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                  enqueueSync: cur.offline,
                 }
-              }
+              );
             });
-            showToast(`${name} enrolled (${id}). Username: ${username}`);
+
+            showToast(
+              cur.offline
+                ? `${cleanName} enrolled offline (${id}). Invitation will sync when online.`
+                : `${cleanName} enrolled (${id}) & invitation sent to ${cleanEmail}`
+            );
+            return { ok: true };
           }}
           onToast={showToast}
         />

@@ -66,7 +66,11 @@ interface SupremeAdminDashboardProps {
   onCloseAdminViewContext: () => void;
   onOpenFacilityInLgaPreview: (facilityId: string) => void;
   onCloseFacilityInLgaPreview: () => void;
-  onCreateFacility: (payload: Omit<Facility, 'id' | 'isSample'>) => void;
+  onCreateFacility: (
+    payload: Omit<Facility, 'id' | 'isSample'>
+  ) =>
+    | Promise<{ ok: true } | { ok: false; error: string } | void>
+    | ({ ok: true } | { ok: false; error: string } | void);
   onUpdateFacility: (facilityId: string, updates: Partial<Facility>) => void;
   onChangeFacilityStatus: (facilityId: string, status: FacilityStatus) => void;
   onCreateAdminAccount: (payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>) => void;

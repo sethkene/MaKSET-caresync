@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   BarChart3,
   Check,
   LogOut,
-  RefreshCw,
   RotateCcw,
   ShieldCheck,
   UserCheck,
@@ -50,7 +50,7 @@ interface StaffManagementViewProps {
     email: string;
     role: Exclude<StaffMember['role'], 'oc'>;
     permissions: AccessPermissions;
-  }) => void;
+  }) => Promise<{ ok: true } | { ok: false; error: string } | void> | void;
   onToast: (msg: string) => void;
 }
 
@@ -70,8 +70,14 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     defaultPermissionsForRole('nurse')
   );
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
-  const facilityStaff = state.staffList.filter((s) => s.fac === state.activeFacility);
+  const facilityStaff = state.staffList.filter((s) =>
+    state.facilityConfig.facilityId && s.facilityId
+      ? s.facilityId === state.facilityConfig.facilityId
+      : s.fac === state.activeFacility
+  );
   const countByRole = (r: StaffMember['role']) =>
     facilityStaff.filter((s) => s.role === r && s.status === 'Active').length;
 
@@ -92,22 +98,31 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     setNewPerms(defaultPermissionsForRole(mappedRole));
   };
 
-  const handleEnroll = (e: React.FormEvent) => {
+  const handleEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setFormError(null);
+
     const cleanName = name.trim();
     const cleanEmail = email.trim().toLowerCase();
     const cleanPass = password.trim();
 
     if (!cleanName) {
-      onToast('Enter the staff full name');
+      const msg = 'Enter the staff full name';
+      setFormError(msg);
+      onToast(msg);
       return;
     }
     if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
-      onToast('Enter a valid staff email address to send their invitation');
+      const msg = 'Enter a valid staff email address to send their invitation';
+      setFormError(msg);
+      onToast(msg);
       return;
     }
     if (!cleanPass || cleanPass.length < 6) {
-      onToast('Set an initial password of at least 6 characters for this staff account');
+      const msg = 'Set an initial password of at least 6 characters for this staff account';
+      setFormError(msg);
+      onToast(msg);
       return;
     }
     const role: Exclude<StaffMember['role'], 'oc'> = roleLabel.includes('Lab')
@@ -122,18 +137,38 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
       username.trim() ||
       cleanName.split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    onEnrollStaff({
-      name: cleanName,
-      username: cleanUser,
-      password: cleanPass,
-      email: cleanEmail,
-      role,
-      permissions: newPerms,
-    });
-    setName('');
-    setUsername('');
-    setPassword('');
-    setEmail('');
+    if (!cleanUser) {
+      const msg = 'Enter a valid login username';
+      setFormError(msg);
+      onToast(msg);
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const result = await onEnrollStaff({
+        name: cleanName,
+        username: cleanUser,
+        password: cleanPass,
+        email: cleanEmail,
+        role,
+        permissions: newPerms,
+      });
+
+      if (result && !result.ok) {
+        setFormError(result.error);
+        onToast(result.error);
+        return;
+      }
+
+      setName('');
+      setUsername('');
+      setPassword('');
+      setEmail('');
+      setFormError(null);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -391,11 +426,21 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             </div>
           </div>
 
+          {formError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs font-medium text-[#C62828] dark:text-rose-300">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
+
           <button
             type="submit"
-            className="min-h-[46px] rounded-xl bg-[#0B5D34] px-6 text-sm font-bold text-white hover:bg-[#094D2B]"
+            disabled={isSubmitting}
+            className="min-h-[46px] rounded-xl bg-[#0B5D34] px-6 text-sm font-bold text-white hover:bg-[#094D2B] disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            Enrol staff &amp; save access control
+            {isSubmitting
+              ? 'Enrolling & Sending Invite…'
+              : 'Enrol staff & save access control'}
           </button>
         </form>
       )}
@@ -405,7 +450,6 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
 
 interface SyncMoreViewProps {
   state: CareSyncState;
-  onSyncNow: () => void;
   onNavigate: (route: ScreenRoute) => void;
   onResetDemoData: () => void;
   onLogout: () => void;
@@ -413,7 +457,6 @@ interface SyncMoreViewProps {
 
 export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
   state,
-  onSyncNow,
   onNavigate,
   onResetDemoData,
   onLogout,
@@ -432,7 +475,9 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
                 : 'text-[#0B5D34] dark:text-[#39C27A]'
             }`}
           >
-            {state.offline ? 'Offline (No connectivity)' : 'Online (Connected)'}
+            {state.offline
+              ? 'Offline · Auto-syncs when online'
+              : 'Online · Auto-sync active'}
           </span>
         </div>
 
@@ -454,14 +499,11 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onSyncNow}
-          className="mt-4 inline-flex w-full sm:w-auto min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#0B5D34] px-6 text-sm font-bold text-white hover:bg-[#094D2B]"
-        >
-          <RefreshCw className="h-4 w-4" />
-          Sync now
-        </button>
+        <p className="mt-3 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+          {state.offline
+            ? 'Records are safely stored on this device and synchronize automatically as soon as an internet connection is detected.'
+            : `Automatic cloud synchronization is active. Last sync: ${state.lastSyncedLabel}.`}
+        </p>
       </div>
 
       {(state.activePermissions.reportsDashboards ||
@@ -490,7 +532,7 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
               >
                 <span className="flex items-center gap-2.5">
                   <BarChart3 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A]" />
-                  Open Dashboards (6 Tiers)
+                  Open Facility Dashboard
                 </span>
                 <span className="text-[#0B5D34]">›</span>
               </button>

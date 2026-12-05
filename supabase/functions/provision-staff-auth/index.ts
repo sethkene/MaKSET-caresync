@@ -32,7 +32,7 @@ interface FacilitySeedPayload {
 }
 
 interface ProvisionPayload {
-  action: 'provision' | 'set_status' | 'sign_in';
+  action: 'provision' | 'set_status' | 'update_permissions' | 'sign_in';
   identifier?: string;
   accountId?: string;
   staffCode?: string;
@@ -129,6 +129,18 @@ function buildCanonicalEmail(payload: ProvisionPayload): string {
 
 function isValidRealEmail(email: string): boolean {
   return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) && !email.endsWith('@staff.makset.ng');
+}
+
+function formatInviteErrorMessage(rawMessage?: string): string {
+  const msg = (rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+  if (lower.includes('rate limit') || lower.includes('over_email_send_rate_limit')) {
+    return 'Email sending rate limit reached in Supabase Auth. Wait a few minutes or configure custom SMTP in Supabase Auth Settings, then try again.';
+  }
+  if (lower.includes('error sending invite email') || lower.includes('smtp')) {
+    return 'Unable to send invitation email from Supabase Auth. Check your Supabase Auth Email/SMTP settings and try again.';
+  }
+  return msg || 'Unable to send Supabase Auth invitation email';
 }
 
 function resolveSafeInviteRedirect(req: Request, requested?: string): string | undefined {
@@ -331,7 +343,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: callerAcc, error: accErr } = await adminClient
     .from('user_accounts')
-    .select('id, full_name, role, status, assigned_facility_id, perm_manage_staff')
+    .select('id, full_name, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, perm_manage_staff')
     .eq('auth_user_id', callerAuthUser.id)
     .is('deleted_at', null)
     .maybeSingle();
@@ -407,11 +419,73 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(req, { ok: true, accountId: targetAcc.id, status: nextStatus });
   }
 
+  if (payload.action === 'update_permissions') {
+    const perms = payload.permissions || {};
+    const { data: targetAcc } = await adminClient
+      .from('user_accounts')
+      .select('id, role, assigned_facility_id, full_name')
+      .eq('id', payload.accountId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (!targetAcc) {
+      return jsonResponse(req, { error: 'Target user account not found in cloud registry' }, 404);
+    }
+
+    if (!isSupreme) {
+      if (
+        targetAcc.id === callerAcc.id ||
+        targetAcc.assigned_facility_id !== callerAcc.assigned_facility_id ||
+        !['nurse', 'lab', 'pharm', 'asst'].includes(targetAcc.role)
+      ) {
+        return jsonResponse(req, { error: 'Forbidden outside assigned facility staff scope' }, 403);
+      }
+    }
+
+    const { error: permErr } = await adminClient
+      .from('user_accounts')
+      .update({
+        perm_patients: Boolean(perms.patients),
+        perm_clinical_encounters: Boolean(perms.clinicalEncounters),
+        perm_laboratory: Boolean(perms.laboratory),
+        perm_pharmacy: Boolean(perms.pharmacy),
+        perm_referrals: Boolean(perms.referrals),
+        perm_reports_dashboards: Boolean(perms.reportsDashboards),
+        perm_manage_staff: Boolean(perms.manageStaff),
+      })
+      .eq('id', targetAcc.id);
+
+    if (permErr) {
+      return jsonResponse(req, { error: permErr.message }, 400);
+    }
+
+    await adminClient.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_id: callerAcc.id,
+      actor_name: callerAcc.full_name,
+      facility_id: targetAcc.assigned_facility_id,
+      action_type: 'UPDATE_STAFF_PERMISSIONS',
+      entity_table: 'user_accounts',
+      entity_id: targetAcc.id,
+      summary: `${callerAcc.full_name} updated access permissions for ${targetAcc.full_name}`,
+    });
+
+    return jsonResponse(req, { ok: true, accountId: targetAcc.id });
+  }
+
   if (payload.action === 'provision') {
     const targetRole = payload.role || 'nurse';
     const targetFacilityId = isSupreme
       ? payload.assignedFacilityId ?? null
       : callerAcc.assigned_facility_id;
+
+    if (!isSupreme && !targetFacilityId) {
+      return jsonResponse(
+        req,
+        { error: 'Your account is not assigned to an active healthcare facility.' },
+        400
+      );
+    }
 
     if (!isSupreme && !['nurse', 'lab', 'pharm', 'asst'].includes(targetRole)) {
       return jsonResponse(
@@ -421,37 +495,214 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    if (!payload.username || !payload.fullName) {
+    const cleanUsername = (payload.username || '').trim();
+    const cleanFullName = (payload.fullName || '').trim();
+    const cleanStaffCode = (payload.staffCode || payload.accountId).trim();
+
+    if (!cleanUsername || !cleanFullName) {
       return jsonResponse(req, { error: 'username and fullName are required' }, 400);
     }
 
+    const authLoginEmail = buildCanonicalEmail(payload);
+    const shouldInvite = Boolean(payload.sendInvite);
+
+    if (shouldInvite && !isValidRealEmail(authLoginEmail)) {
+      return jsonResponse(
+        req,
+        { error: 'A valid staff email address is required to send an invitation.' },
+        400
+      );
+    }
+
+    // 1. Validate user_accounts uniqueness & identity BEFORE creating facilities or sending any email
+    const escapedUsername = cleanUsername.replace(/([%_\\])/g, '\\$1');
+    const escapedStaffCode = cleanStaffCode.replace(/([%_\\])/g, '\\$1');
+    const escapedAuthEmail = authLoginEmail.replace(/([%_\\])/g, '\\$1');
+
+    const [
+      { data: existingAcc, error: existingAccErr },
+      { data: authEmailConflict },
+      { data: contactEmailConflict },
+      { data: usernameConflict },
+      { data: staffCodeConflict },
+    ] = await Promise.all([
+      adminClient
+        .from('user_accounts')
+        .select(
+          'id, auth_user_id, assigned_facility_id, auth_login_email, contact_email, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password'
+        )
+        .eq('id', payload.accountId)
+        .maybeSingle(),
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('auth_login_email', escapedAuthEmail)
+        .is('deleted_at', null)
+        .neq('id', payload.accountId)
+        .limit(1)
+        .maybeSingle(),
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('contact_email', escapedAuthEmail)
+        .is('deleted_at', null)
+        .neq('id', payload.accountId)
+        .limit(1)
+        .maybeSingle(),
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('username', escapedUsername)
+        .neq('id', payload.accountId)
+        .limit(1)
+        .maybeSingle(),
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('staff_code', escapedStaffCode)
+        .neq('id', payload.accountId)
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    if (existingAccErr) {
+      return jsonResponse(
+        req,
+        { error: `Unable to verify staff account registry: ${existingAccErr.message}` },
+        500
+      );
+    }
+
+    if (authEmailConflict || contactEmailConflict) {
+      return jsonResponse(
+        req,
+        { error: 'This email address is already assigned to another MaKSET account.' },
+        409
+      );
+    }
+
+    if (usernameConflict) {
+      return jsonResponse(
+        req,
+        { error: `Username "@${cleanUsername}" is already in use by another MaKSET account.` },
+        409
+      );
+    }
+
+    if (staffCodeConflict) {
+      return jsonResponse(
+        req,
+        { error: `Staff ID "${cleanStaffCode}" is already assigned to another MaKSET account.` },
+        409
+      );
+    }
+
+    if (existingAcc) {
+      if (
+        existingAcc.assigned_facility_id &&
+        targetFacilityId &&
+        existingAcc.assigned_facility_id !== targetFacilityId
+      ) {
+        return jsonResponse(
+          req,
+          { error: `Staff ID "${payload.accountId}" already belongs to another facility.` },
+          409
+        );
+      }
+      const existingEmails = [
+        existingAcc.auth_login_email?.trim().toLowerCase(),
+        existingAcc.contact_email?.trim().toLowerCase(),
+      ].filter(Boolean);
+      if (
+        (existingAcc.onboarding_completed_at || existingAcc.auth_user_id) &&
+        existingEmails.length > 0 &&
+        !existingEmails.includes(authLoginEmail)
+      ) {
+        return jsonResponse(
+          req,
+          { error: `Staff ID "${payload.accountId}" is already bound to a different email address.` },
+          409
+        );
+      }
+    }
+
+    // 2. Check & save geography/facility records BEFORE sending invite emails
     if (isSupreme && payload.stateRecord) {
-      await adminClient.from('states').upsert(
-        {
-          id: payload.stateRecord.id,
-          name: payload.stateRecord.name,
-          code: payload.stateRecord.code,
-          zone: payload.stateRecord.zone,
-        },
-        { onConflict: 'id' }
-      );
+      const { data: stateRow } = await adminClient
+        .from('states')
+        .select('id')
+        .eq('id', payload.stateRecord.id)
+        .maybeSingle();
+      if (!stateRow) {
+        const { error: stateErr } = await adminClient.from('states').upsert(
+          {
+            id: payload.stateRecord.id,
+            name: payload.stateRecord.name,
+            code: payload.stateRecord.code,
+            zone: payload.stateRecord.zone,
+          },
+          { onConflict: 'id' }
+        );
+        if (stateErr) {
+          return jsonResponse(
+            req,
+            { error: `Unable to save State record in Supabase: ${stateErr.message}` },
+            400
+          );
+        }
+      }
     }
+
     if (isSupreme && payload.lgaRecord) {
-      await adminClient.from('lgas').upsert(
-        {
-          id: payload.lgaRecord.id,
-          state_id: payload.lgaRecord.stateId,
-          name: payload.lgaRecord.name,
-          code: payload.lgaRecord.code,
-        },
-        { onConflict: 'id' }
-      );
+      const { data: lgaRow } = await adminClient
+        .from('lgas')
+        .select('id')
+        .eq('id', payload.lgaRecord.id)
+        .maybeSingle();
+      if (!lgaRow) {
+        const { error: lgaErr } = await adminClient.from('lgas').upsert(
+          {
+            id: payload.lgaRecord.id,
+            state_id: payload.lgaRecord.stateId,
+            name: payload.lgaRecord.name,
+            code: payload.lgaRecord.code,
+          },
+          { onConflict: 'id' }
+        );
+        if (lgaErr) {
+          return jsonResponse(
+            req,
+            { error: `Unable to save LGA record in Supabase: ${lgaErr.message}` },
+            400
+          );
+        }
+      }
     }
+
     if (isSupreme && payload.facilityRecord) {
-      await adminClient.from('facilities').upsert(
+      const cleanFacCode = payload.facilityRecord.code.trim();
+      const { data: facCodeConflict } = await adminClient
+        .from('facilities')
+        .select('id, name')
+        .eq('code', cleanFacCode)
+        .neq('id', payload.facilityRecord.id)
+        .limit(1)
+        .maybeSingle();
+
+      if (facCodeConflict) {
+        return jsonResponse(
+          req,
+          {
+            error: `Facility code "${cleanFacCode}" is already used by "${facCodeConflict.name}". Enter a unique Facility Identification Code.`,
+          },
+          409
+        );
+      }
+
+      const { error: facUpsertErr } = await adminClient.from('facilities').upsert(
         {
           id: payload.facilityRecord.id,
-          code: payload.facilityRecord.code,
+          code: cleanFacCode,
           name: payload.facilityRecord.name,
           type: payload.facilityRecord.type,
           custom_type_label: payload.facilityRecord.customTypeLabel || null,
@@ -468,75 +719,128 @@ Deno.serve(async (req: Request) => {
         },
         { onConflict: 'id' }
       );
+      if (facUpsertErr) {
+        return jsonResponse(
+          req,
+          { error: `Unable to save facility in Supabase: ${facUpsertErr.message}` },
+          400
+        );
+      }
     }
 
-    const authLoginEmail = buildCanonicalEmail(payload);
-    const shouldInvite = Boolean(payload.sendInvite);
+    // Resolve state/lga/facility name consistently for assigned facility staff
+    let resolvedStateId = payload.assignedStateId || null;
+    let resolvedLgaId = payload.assignedLgaId || null;
+    let resolvedFacilityName = payload.facilityName || '';
 
-    if (shouldInvite && !isValidRealEmail(authLoginEmail)) {
-      return jsonResponse(
-        req,
-        { error: 'A valid staff email address is required to send an invitation.' },
-        400
-      );
-    }
-
-    // Ensure the email is not already bound to a different MaKSET user_accounts row
-    const [{ data: authEmailConflict }, { data: contactEmailConflict }] = await Promise.all([
-      adminClient
-        .from('user_accounts')
-        .select('id')
-        .ilike('auth_login_email', authLoginEmail)
+    if (targetFacilityId && (!resolvedStateId || !resolvedLgaId || !resolvedFacilityName)) {
+      const { data: facMeta } = await adminClient
+        .from('facilities')
+        .select('name, state_id, lga_id')
+        .eq('id', targetFacilityId)
         .is('deleted_at', null)
-        .neq('id', payload.accountId)
-        .maybeSingle(),
-      adminClient
-        .from('user_accounts')
-        .select('id')
-        .ilike('contact_email', authLoginEmail)
-        .is('deleted_at', null)
-        .neq('id', payload.accountId)
-        .maybeSingle(),
-    ]);
-
-    if (authEmailConflict || contactEmailConflict) {
-      return jsonResponse(
-        req,
-        { error: 'This email address is already assigned to another MaKSET account.' },
-        409
-      );
+        .maybeSingle();
+      if (facMeta) {
+        resolvedStateId = resolvedStateId || facMeta.state_id || callerAcc.assigned_state_id || null;
+        resolvedLgaId = resolvedLgaId || facMeta.lga_id || callerAcc.assigned_lga_id || null;
+        resolvedFacilityName = resolvedFacilityName || facMeta.name || '';
+      }
     }
-
-    const { data: existingAcc } = await adminClient
-      .from('user_accounts')
-      .select('id, auth_user_id, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password')
-      .eq('id', payload.accountId)
-      .maybeSingle();
+    if (!isSupreme) {
+      resolvedStateId = resolvedStateId || callerAcc.assigned_state_id || null;
+      resolvedLgaId = resolvedLgaId || callerAcc.assigned_lga_id || null;
+    }
 
     let authUserId = existingAcc?.auth_user_id || null;
+    let createdNewAuthUserId: string | null = null;
     let invitationStatus = existingAcc?.invitation_status || 'not_sent';
     let invitedAt = existingAcc?.invited_at || null;
     let mustChangePassword = existingAcc?.must_change_password ?? false;
 
+    const rollbackCreatedAuthUser = async () => {
+      if (!createdNewAuthUserId) return;
+      try {
+        await adminClient.auth.admin.deleteUser(createdNewAuthUserId);
+      } catch {
+        // Best-effort cleanup to avoid orphaned auth.users records
+      }
+      createdNewAuthUserId = null;
+    };
+
+    const findAuthUserByEmail = async (emailToFind: string) => {
+      let page = 1;
+      const perPage = 200;
+      while (page <= 10) {
+        const { data: listData, error: listErr } = await adminClient.auth.admin.listUsers({
+          page,
+          perPage,
+        });
+        if (listErr || !listData?.users?.length) break;
+        const found = listData.users.find(
+          (u) => (u.email || '').trim().toLowerCase() === emailToFind
+        );
+        if (found) return found;
+        if (listData.users.length < perPage) break;
+        page += 1;
+      }
+      return null;
+    };
+
     if (shouldInvite && !existingAcc?.onboarding_completed_at) {
       const redirectTo = resolveSafeInviteRedirect(req, payload.inviteRedirectTo);
+      const inviteMetadata = {
+        makset_account_id: payload.accountId,
+        staff_code: cleanStaffCode,
+        onboarding_role: targetRole,
+        assigned_facility_id: targetFacilityId,
+        full_name: cleanFullName,
+      };
 
       // Invite sends an email with NO password included, securely tagged to this exact account
-      const { data: invitedData, error: inviteErr } =
+      let reusedExistingAuthUser = false;
+      let { data: invitedData, error: inviteErr } =
         await adminClient.auth.admin.inviteUserByEmail(authLoginEmail, {
           redirectTo,
-          data: {
-            makset_account_id: payload.accountId,
-            staff_code: payload.staffCode || payload.accountId,
-            onboarding_role: targetRole,
-            assigned_facility_id: targetFacilityId,
-          },
+          data: inviteMetadata,
         });
+
+      // Recover cleanly if a previous failed attempt left an orphaned auth.users row not linked to any user_accounts row
+      if (
+        inviteErr &&
+        (inviteErr.message || '').toLowerCase().includes('already been registered')
+      ) {
+        const orphanedAuthUser = await findAuthUserByEmail(authLoginEmail);
+        if (orphanedAuthUser) {
+          const { data: linkedAcc } = await adminClient
+            .from('user_accounts')
+            .select('id, role')
+            .eq('auth_user_id', orphanedAuthUser.id)
+            .is('deleted_at', null)
+            .maybeSingle();
+
+          if (!linkedAcc) {
+            await adminClient.auth.admin.deleteUser(orphanedAuthUser.id);
+            const retryRes = await adminClient.auth.admin.inviteUserByEmail(authLoginEmail, {
+              redirectTo,
+              data: inviteMetadata,
+            });
+            invitedData = retryRes.data;
+            inviteErr = retryRes.error;
+          } else if (linkedAcc.id === payload.accountId) {
+            await adminClient.auth.admin.updateUserById(orphanedAuthUser.id, {
+              user_metadata: inviteMetadata,
+            });
+            reusedExistingAuthUser = true;
+            invitedData = { user: orphanedAuthUser };
+            inviteErr = null;
+          }
+        }
+      }
 
       if (inviteErr || !invitedData?.user) {
         return jsonResponse(
           req,
-          { error: inviteErr?.message || 'Unable to send Supabase Auth invitation email' },
+          { error: formatInviteErrorMessage(inviteErr?.message) },
           400
         );
       }
@@ -547,6 +851,10 @@ Deno.serve(async (req: Request) => {
           { error: 'Invitation email belongs to a different authentication identity.' },
           409
         );
+      }
+
+      if (!authUserId && !reusedExistingAuthUser) {
+        createdNewAuthUserId = invitedData.user.id;
       }
 
       authUserId = invitedData.user.id;
@@ -561,6 +869,7 @@ Deno.serve(async (req: Request) => {
           password: payload.password.trim(),
         });
         if (passErr) {
+          await rollbackCreatedAuthUser();
           return jsonResponse(
             req,
             { error: passErr.message || 'Unable to assign initial password for invited staff.' },
@@ -582,7 +891,8 @@ Deno.serve(async (req: Request) => {
         email_confirm: true,
         user_metadata: {
           makset_account_id: payload.accountId,
-          staff_code: payload.staffCode || payload.accountId,
+          staff_code: cleanStaffCode,
+          full_name: cleanFullName,
         },
       });
 
@@ -594,36 +904,41 @@ Deno.serve(async (req: Request) => {
         );
       }
       authUserId = createdAuth.user.id;
+      createdNewAuthUserId = createdAuth.user.id;
     }
 
     const perms = payload.permissions || {};
-    const { error: upsertErr } = await adminClient.from('user_accounts').upsert({
-      id: payload.accountId,
-      auth_user_id: authUserId,
-      staff_code: payload.staffCode || payload.accountId,
-      username: payload.username,
-      full_name: payload.fullName,
-      contact_email: payload.contactEmail || null,
-      auth_login_email: authLoginEmail,
-      role: targetRole,
-      status: payload.status || 'Active',
-      assigned_state_id: payload.assignedStateId || null,
-      assigned_lga_id: payload.assignedLgaId || null,
-      assigned_facility_id: targetFacilityId,
-      facility_name: payload.facilityName || '',
-      perm_patients: Boolean(perms.patients),
-      perm_clinical_encounters: Boolean(perms.clinicalEncounters),
-      perm_laboratory: Boolean(perms.laboratory),
-      perm_pharmacy: Boolean(perms.pharmacy),
-      perm_referrals: Boolean(perms.referrals),
-      perm_reports_dashboards: Boolean(perms.reportsDashboards),
-      perm_manage_staff: Boolean(perms.manageStaff),
-      invitation_status: invitationStatus,
-      invited_at: invitedAt,
-      must_change_password: mustChangePassword,
-    });
+    const { error: upsertErr } = await adminClient.from('user_accounts').upsert(
+      {
+        id: payload.accountId,
+        auth_user_id: authUserId,
+        staff_code: cleanStaffCode,
+        username: cleanUsername,
+        full_name: cleanFullName,
+        contact_email: payload.contactEmail || null,
+        auth_login_email: authLoginEmail,
+        role: targetRole,
+        status: payload.status || 'Active',
+        assigned_state_id: resolvedStateId,
+        assigned_lga_id: resolvedLgaId,
+        assigned_facility_id: targetFacilityId,
+        facility_name: resolvedFacilityName,
+        perm_patients: Boolean(perms.patients),
+        perm_clinical_encounters: Boolean(perms.clinicalEncounters),
+        perm_laboratory: Boolean(perms.laboratory),
+        perm_pharmacy: Boolean(perms.pharmacy),
+        perm_referrals: Boolean(perms.referrals),
+        perm_reports_dashboards: Boolean(perms.reportsDashboards),
+        perm_manage_staff: Boolean(perms.manageStaff),
+        invitation_status: invitationStatus,
+        invited_at: invitedAt,
+        must_change_password: mustChangePassword,
+      },
+      { onConflict: 'id' }
+    );
 
     if (upsertErr) {
+      await rollbackCreatedAuthUser();
       return jsonResponse(req, { error: upsertErr.message }, 400);
     }
 
@@ -636,8 +951,8 @@ Deno.serve(async (req: Request) => {
       entity_table: 'user_accounts',
       entity_id: payload.accountId,
       summary: shouldInvite
-        ? `${callerAcc.full_name} sent onboarding invitation for ${payload.fullName} (${targetRole})`
-        : `${callerAcc.full_name} provisioned Supabase Auth account for ${payload.fullName}`,
+        ? `${callerAcc.full_name} sent onboarding invitation for ${cleanFullName} (${targetRole})`
+        : `${callerAcc.full_name} provisioned Supabase Auth account for ${cleanFullName}`,
     });
 
     return jsonResponse(req, {

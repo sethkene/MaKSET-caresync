@@ -78,28 +78,37 @@ export const NcdcAdminDashboard: React.FC<NcdcAdminDashboardProps> = ({
     return state.states.filter((s) => ids.has(s.id));
   }, [state.facilities, state.states, state.surveillanceNotifications]);
 
+  const hasSampleSurveillance = useMemo(
+    () => state.surveillanceNotifications.some((n) => n.isSampleData !== false),
+    [state.surveillanceNotifications]
+  );
+
+  const effectiveGeoStateId = statesWithActivity.some((s) => s.id === geoStateId)
+    ? geoStateId
+    : statesWithActivity[0]?.id || state.states[0]?.id || '';
+
   // 4-tier Geographical Surveillance: National -> State -> LGA -> Facility
   if (currentScreen === 'admin_geo') {
     const stateLgas = state.lgas.filter(
       (l) =>
-        l.stateId === geoStateId &&
+        l.stateId === effectiveGeoStateId &&
         (state.facilities.some((f) => f.lgaId === l.id) ||
           state.surveillanceNotifications.some((n) => n.lgaId === l.id))
     );
     const lgaFacilities = state.facilities.filter(
-      (f) => f.stateId === geoStateId && (geoLgaId === 'All' || f.lgaId === geoLgaId)
+      (f) => f.stateId === effectiveGeoStateId && (geoLgaId === 'All' || f.lgaId === geoLgaId)
     );
 
     const scopedNotifications = filterSurveillanceNotifications(
       state.surveillanceNotifications,
       {
-        stateId: geoStateId,
+        stateId: effectiveGeoStateId,
         lgaId: geoLgaId === 'All' ? undefined : geoLgaId,
         facilityId: geoFacilityId === 'All' ? undefined : geoFacilityId,
       }
     );
 
-    const chosenState = getStateById(state, geoStateId);
+    const chosenState = getStateById(state, effectiveGeoStateId);
     const chosenLga = geoLgaId !== 'All' ? getLgaById(state, geoLgaId) : undefined;
     const chosenFac =
       geoFacilityId !== 'All' ? getFacilityById(state, geoFacilityId) : undefined;
@@ -115,7 +124,9 @@ export const NcdcAdminDashboard: React.FC<NcdcAdminDashboardProps> = ({
           </p>
         </div>
 
-        <SampleDataNotice scopeLabel="NCDC Multi-Tier Surveillance" />
+        {scopedNotifications.some((n) => n.isSampleData !== false) && (
+          <SampleDataNotice scopeLabel="NCDC Multi-Tier Surveillance" />
+        )}
 
         <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
           <span>National</span>
@@ -141,7 +152,7 @@ export const NcdcAdminDashboard: React.FC<NcdcAdminDashboardProps> = ({
               1. State Level
             </label>
             <select
-              value={geoStateId}
+              value={effectiveGeoStateId}
               onChange={(e) => {
                 setGeoStateId(e.target.value);
                 setGeoLgaId('All');
@@ -324,7 +335,9 @@ export const NcdcAdminDashboard: React.FC<NcdcAdminDashboardProps> = ({
           </p>
         </div>
 
-        <SampleDataNotice scopeLabel="NCDC Case Investigation" />
+        {hasSampleSurveillance && (
+          <SampleDataNotice scopeLabel="NCDC Case Investigation" />
+        )}
 
         <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div className="relative">
@@ -437,7 +450,9 @@ export const NcdcAdminDashboard: React.FC<NcdcAdminDashboardProps> = ({
         </button>
       </div>
 
-      <SampleDataNotice scopeLabel="NCDC National Surveillance" />
+      {hasSampleSurveillance && (
+        <SampleDataNotice scopeLabel="NCDC National Surveillance" />
+      )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatTile label="Total Notifications" value={national.totalNotifications} />

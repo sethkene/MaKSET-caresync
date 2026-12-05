@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Check,
   Edit3,
@@ -19,9 +20,16 @@ import {
   getFacilityTypeDisplay,
 } from '../../utils/adminSelectors';
 
+type CreateFacilityOutcome =
+  | { ok: true }
+  | { ok: false; error: string }
+  | void;
+
 interface FacilityManagementViewProps {
   state: CareSyncState;
-  onCreateFacility: (payload: Omit<Facility, 'id' | 'isSample'>) => void;
+  onCreateFacility: (
+    payload: Omit<Facility, 'id' | 'isSample'>
+  ) => Promise<CreateFacilityOutcome> | CreateFacilityOutcome;
   onUpdateFacility: (facilityId: string, updates: Partial<Facility>) => void;
   onChangeFacilityStatus: (facilityId: string, status: FacilityStatus) => void;
   onOpenFacilityDashboard: (facilityId: string) => void;
@@ -45,6 +53,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [facName, setFacName] = useState('');
   const [facType, setFacType] = useState<FacilityType>('PHC');
@@ -87,6 +97,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
 
   const openCreateForm = () => {
     setEditingId(null);
+    setFormError(null);
+    setIsSubmitting(false);
     const defaultStateId = state.states[0]?.id || 'state-bauchi';
     const firstLga = state.lgas.find((l) => l.stateId === defaultStateId)?.id || '';
     setFacName('');
@@ -105,6 +117,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
 
   const openEditForm = (fac: Facility) => {
     setEditingId(fac.id);
+    setFormError(null);
+    setIsSubmitting(false);
     setFacName(fac.name);
     setFacType(fac.type);
     setCustomTypeLabel(fac.customTypeLabel || '');
@@ -125,15 +139,20 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     setFacLgaId(available[0]?.id || '');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setFormError(null);
+
     if (!facName.trim()) {
+      setFormError('Enter the healthcare facility name.');
       onToast('Enter the healthcare facility name');
       return;
     }
     const chosenState = state.states.find((s) => s.id === facStateId);
     const chosenLga = state.lgas.find((l) => l.id === facLgaId);
     if (!chosenState || !chosenLga) {
+      setFormError('Select a valid State and Local Government Area.');
       onToast('Select a valid State and Local Government Area');
       return;
     }
@@ -141,12 +160,28 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     const cleanAdminName = adminName.trim();
     const cleanAdminEmail = adminEmail.trim();
     if (!editingId && (!cleanAdminName || !cleanAdminEmail)) {
-      onToast('Enter the Administrator / Officer-in-Charge full name and email address');
+      const msg = 'Enter the Administrator / Officer-in-Charge full name and email address.';
+      setFormError(msg);
+      onToast(msg);
       return;
     }
     if (editingId && ((cleanAdminName && !cleanAdminEmail) || (!cleanAdminName && cleanAdminEmail))) {
-      onToast('Enter both Administrator / OC full name and email address');
+      const msg = 'Enter both Administrator / OC full name and email address.';
+      setFormError(msg);
+      onToast(msg);
       return;
+    }
+
+    let generatedCode = facCode.trim();
+    if (!generatedCode) {
+      const existingCodes = new Set(state.facilities.map((f) => f.code.trim().toUpperCase()));
+      let seq = 1;
+      let candidate = `MAK-${chosenState.code}-${chosenLga.code}-${String(seq).padStart(3, '0')}`;
+      while (existingCodes.has(candidate.toUpperCase())) {
+        seq += 1;
+        candidate = `MAK-${chosenState.code}-${chosenLga.code}-${String(seq).padStart(3, '0')}`;
+      }
+      generatedCode = candidate;
     }
 
     const payload: Omit<Facility, 'id' | 'isSample'> = {
@@ -159,12 +194,7 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       lga: chosenLga.name,
       ward: facWard.trim() || 'Central Ward',
       address: facAddress.trim() || `${chosenLga.name}, ${chosenState.name}`,
-      code:
-        facCode.trim() ||
-        `MAK-${chosenState.code}-${chosenLga.code}-${String(state.facilities.length + 1).padStart(
-          3,
-          '0'
-        )}`,
+      code: generatedCode,
       status: facStatus,
       adminName: cleanAdminName || undefined,
       adminEmail: cleanAdminEmail || undefined,
@@ -172,10 +202,29 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
 
     if (editingId) {
       onUpdateFacility(editingId, payload);
-    } else {
-      onCreateFacility(payload);
+      setFormOpen(false);
+      return;
     }
-    setFormOpen(false);
+
+    setIsSubmitting(true);
+    try {
+      const outcome = await onCreateFacility(payload);
+      if (outcome && !outcome.ok) {
+        setFormError(outcome.error);
+        onToast(outcome.error);
+        return;
+      }
+      setFormOpen(false);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to register facility and send OC invitation.';
+      setFormError(msg);
+      onToast(msg);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const groupedEntries = useMemo(() => {
@@ -465,18 +514,30 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                   {editingId ? 'Edit Facility Details' : 'Register Healthcare Facility'}
                 </h3>
                 <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                  Changes are saved to local application state until MTN Cloud synchronization.
+                  Saving registers the facility and sends the Officer-in-Charge invitation link
+                  when online.
                 </p>
               </div>
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={() => setFormOpen(false)}
                 aria-label="Close facility form"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23] disabled:opacity-50"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
 
             <form onSubmit={handleSubmit} className="space-y-3.5">
               <div>
@@ -668,17 +729,23 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setFormOpen(false)}
-                  className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold"
+                  className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#0B5D34] px-5 text-xs font-bold text-white hover:bg-[#094D2B]"
+                  disabled={isSubmitting}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#0B5D34] px-5 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60"
                 >
                   <Check className="h-4 w-4" />
-                  {editingId ? 'Save Changes' : 'Register Facility'}
+                  {isSubmitting
+                    ? 'Registering & Sending Invite…'
+                    : editingId
+                      ? 'Save Changes'
+                      : 'Register Facility'}
                 </button>
               </div>
             </form>

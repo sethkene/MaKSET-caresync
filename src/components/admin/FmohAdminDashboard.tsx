@@ -51,6 +51,14 @@ export const FmohAdminDashboard: React.FC<FmohAdminDashboardProps> = ({
     );
   }, [compareStateFilter, state.facilities, state.lgas]);
 
+  const hasAnySampleFacilities = useMemo(
+    () =>
+      state.facilities.some((f) =>
+        Boolean(state.facilityMetrics[f.id]?.isSampleData ?? f.isSample)
+      ),
+    [state.facilities, state.facilityMetrics]
+  );
+
   // Comparisons & Reporting Performance interface
   if (currentScreen === 'admin_facilities') {
     return (
@@ -68,7 +76,9 @@ export const FmohAdminDashboard: React.FC<FmohAdminDashboardProps> = ({
           <DateRangeSelector value={dateRange} onChange={setDateRange} />
         </div>
 
-        <SampleDataNotice scopeLabel="FMoH National Comparison" />
+        {hasAnySampleFacilities && (
+          <SampleDataNotice scopeLabel="FMoH National Comparison" />
+        )}
 
         <div className="flex flex-wrap gap-2">
           {(
@@ -276,7 +286,11 @@ export const FmohAdminDashboard: React.FC<FmohAdminDashboardProps> = ({
             </button>
           </div>
 
-          <SampleDataNotice scopeLabel={`${chosenState?.name} LGA Breakdown`} />
+          {state.facilities
+            .filter((f) => f.stateId === selectedStateId)
+            .some((f) => Boolean(state.facilityMetrics[f.id]?.isSampleData ?? f.isSample)) && (
+            <SampleDataNotice scopeLabel={`${chosenState?.name} LGA Breakdown`} />
+          )}
 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
             <StatTile label="Active LGAs" value={stateSum.registeredLgaCount} />
@@ -351,7 +365,7 @@ export const FmohAdminDashboard: React.FC<FmohAdminDashboardProps> = ({
           </p>
         </div>
 
-        <SampleDataNotice scopeLabel="FMoH State Breakdown" />
+        {hasAnySampleFacilities && <SampleDataNotice scopeLabel="FMoH State Breakdown" />}
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {activeStates.map((st) => {
@@ -429,7 +443,9 @@ export const FmohAdminDashboard: React.FC<FmohAdminDashboardProps> = ({
         <DateRangeSelector value={dateRange} onChange={setDateRange} />
       </div>
 
-      <SampleDataNotice scopeLabel="National Routine Health Services" />
+      {hasAnySampleFacilities && (
+        <SampleDataNotice scopeLabel="National Routine Health Services" />
+      )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatTile label="Registered States" value={national.registeredStateCount} />
