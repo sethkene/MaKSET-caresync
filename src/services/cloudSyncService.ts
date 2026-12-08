@@ -8,16 +8,41 @@ import {
   type OutboxEntry,
 } from '../repositories';
 import { getInviteRedirectUrl } from '../utils/mobile';
-import { generatePatientUuid } from '../utils/patientIdentity';
+import { generatePatientUuid, isValidNin, normalizeNin } from '../utils/patientIdentity';
+import { authCacheRepository, type InvitationStatus } from '../repositories/authCacheRepository';
 import { syncStaffAccountProvisioning } from './supabaseAuthService';
 import type {
   AccessPermissions,
+  AdminRole,
+  ClinicalRole,
   Facility,
+  FacilityHealthMetrics,
   LgaRecord,
   Referral,
   StaffStatus,
   StateRecord,
 } from '../types/caresync';
+
+export interface NinConflictMatch {
+  id: string;
+  shortId: string;
+  shortIdStatus: string;
+  fullName: string;
+  sex: string;
+  ageLabel: string;
+  originFacilityId: string | null;
+  originFacilityName: string;
+  ninMasked: string | null;
+}
+
+export interface PendingNinConflict {
+  outboxId: number;
+  localPatientId: string;
+  localPatientName: string;
+  localShortId: string;
+  reason: string;
+  remoteMatch: NinConflictMatch | null;
+}
 
 export interface CloudSyncResult {
   ok: boolean;
@@ -30,6 +55,7 @@ export interface CloudSyncResult {
   pushedCount: number;
   pulledCount: number;
   conflictCount: number;
+  ninConflicts: PendingNinConflict[];
   reconciledPatientIds: Array<{
     patientId: string;
     previousShortId: string;
@@ -166,6 +192,720 @@ export async function getOutboxSummaryCounts(): Promise<{
   } catch {
     return { pending: 0, conflict: 0, failed: 0 };
   }
+}
+
+const MONTH_ABBRS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function buildRecentMonthBuckets(count = 4): {
+  key: string;
+  label: string;
+  opd: number;
+  anc: number;
+  imm: number;
+}[] {
+  const now = new Date();
+  const buckets: {
+    key: string;
+    label: string;
+    opd: number;
+    anc: number;
+    imm: number;
+  }[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    buckets.push({
+      key: `${yyyy}-${mm}`,
+      label: MONTH_ABBRS[d.getMonth()] || 'Now',
+      opd: 0,
+      anc: 0,
+      imm: 0,
+    });
+  }
+  return buckets;
+}
+
+export async function computeFacilityMetricsFromSqlite(
+  facilityId: string
+): Promise<FacilityHealthMetrics | null> {
+  if (!facilityId) return null;
+
+  const facRows = await sqliteClient.query<Record<string, unknown>>(
+    `SELECT id, status, is_sample FROM facilities WHERE id = ? AND deleted_at IS NULL LIMIT 1;`,
+    [facilityId]
+  );
+  if (facRows.length === 0) return null;
+  const fac = facRows[0];
+
+  const [
+    patientCountRows,
+    encounterRows,
+    labOrderCountRows,
+    labItemCountRows,
+    pharmCompletedRows,
+    refOutRows,
+    refInRows,
+  ] = await Promise.all([
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM patients WHERE deleted_at IS NULL AND origin_facility_id = ?;`,
+      [facilityId]
+    ),
+    sqliteClient.query<Record<string, unknown>>(
+      `SELECT encounter_type, occurred_at, labs_json, rx_status_summary
+       FROM encounters
+       WHERE deleted_at IS NULL AND facility_id = ?;`,
+      [facilityId]
+    ),
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM lab_orders WHERE facility_id = ?;`,
+      [facilityId]
+    ),
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt
+       FROM lab_order_items loi
+       JOIN lab_orders lo ON lo.id = loi.lab_order_id
+       WHERE lo.facility_id = ?;`,
+      [facilityId]
+    ),
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM pharmacy_orders WHERE facility_id = ? AND status = 'Completed';`,
+      [facilityId]
+    ),
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM referrals WHERE from_facility_id = ?;`,
+      [facilityId]
+    ),
+    sqliteClient.query<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM referrals WHERE to_facility_id = ?;`,
+      [facilityId]
+    ),
+  ]);
+
+  let opdVisits = 0;
+  let ancVisits = 0;
+  let immunizations = 0;
+  let maternalHealthVisits = 0;
+  let childHealthVisits = 0;
+  let deliveries = 0;
+  let encounterLabsSum = 0;
+  let encounterDispensedCount = 0;
+
+  const buckets = buildRecentMonthBuckets(4);
+  const bucketByKey = new Map(buckets.map((b) => [b.key, b]));
+  const currentBucket = buckets[buckets.length - 1];
+
+  for (const row of encounterRows) {
+    const encType = String(row.encounter_type || '');
+    if (encType === 'OPD') opdVisits += 1;
+    if (encType === 'ANC') ancVisits += 1;
+    if (encType === 'Immunization') immunizations += 1;
+    if (encType === 'ANC' || encType === 'Labour/Delivery' || encType === 'PNC') {
+      maternalHealthVisits += 1;
+    }
+    if (encType === 'Immunization' || encType === 'Growth and Nutrition') {
+      childHealthVisits += 1;
+    }
+    if (encType === 'Labour/Delivery') {
+      deliveries += 1;
+    }
+
+    const labs = parseJsonSafe<string[]>(row.labs_json, []);
+    encounterLabsSum += Array.isArray(labs) ? labs.length : 0;
+
+    if (String(row.rx_status_summary || '').toLowerCase().includes('dispensed')) {
+      encounterDispensedCount += 1;
+    }
+
+    const occurredRaw = String(row.occurred_at || '');
+    const parsedDate = occurredRaw ? new Date(occurredRaw) : null;
+    const targetBucket =
+      parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? bucketByKey.get(
+            `${parsedDate.getFullYear()}-${String(parsedDate.getMonth() + 1).padStart(2, '0')}`
+          ) || currentBucket
+        : currentBucket;
+
+    if (targetBucket) {
+      if (encType === 'OPD') targetBucket.opd += 1;
+      else if (encType === 'ANC') targetBucket.anc += 1;
+      else if (encType === 'Immunization') targetBucket.imm += 1;
+    }
+  }
+
+  const patientsRegistered = Number(patientCountRows[0]?.cnt ?? 0);
+  const clinicalEncounters = encounterRows.length;
+  const labTests = Math.max(
+    encounterLabsSum,
+    Number(labItemCountRows[0]?.cnt ?? 0),
+    Number(labOrderCountRows[0]?.cnt ?? 0)
+  );
+  const pharmacyDispensed = Math.max(
+    encounterDispensedCount,
+    Number(pharmCompletedRows[0]?.cnt ?? 0)
+  );
+  const referralsOut = Number(refOutRows[0]?.cnt ?? 0);
+  const referralsIn = Number(refInRows[0]?.cnt ?? 0);
+
+  const computed: FacilityHealthMetrics = {
+    facilityId,
+    isSampleData: false,
+    periodLabel: 'Live facility records',
+    patientsRegistered,
+    clinicalEncounters,
+    opdVisits,
+    ancVisits,
+    immunizations,
+    maternalHealthVisits,
+    childHealthVisits,
+    deliveries,
+    referralsOut,
+    referralsIn,
+    labTests,
+    pharmacyDispensed,
+    reportingPerformancePct: String(fac.status || 'Active') === 'Active' ? 100 : 0,
+    monthlyTrend: buckets.map(({ label, opd, anc, imm }) => ({ label, opd, anc, imm })),
+  };
+
+  await adminGeoRepository.upsertFacilityMetrics(computed);
+  return computed;
+}
+
+export async function pushFacilityHealthMetricsToCloud(
+  metrics: FacilityHealthMetrics
+): Promise<boolean> {
+  if (!supabase || metrics.isSampleData) return false;
+  const { error } = await supabase.from('facility_health_metrics').upsert(
+    {
+      facility_id: metrics.facilityId,
+      is_sample_data: false,
+      period_label: metrics.periodLabel,
+      patients_registered: metrics.patientsRegistered,
+      clinical_encounters: metrics.clinicalEncounters,
+      opd_visits: metrics.opdVisits,
+      anc_visits: metrics.ancVisits,
+      immunizations: metrics.immunizations,
+      maternal_health_visits: metrics.maternalHealthVisits,
+      child_health_visits: metrics.childHealthVisits,
+      deliveries: metrics.deliveries,
+      referrals_out: metrics.referralsOut,
+      referrals_in: metrics.referralsIn,
+      lab_tests: metrics.labTests,
+      pharmacy_dispensed: metrics.pharmacyDispensed,
+      reporting_performance_pct: metrics.reportingPerformancePct,
+      monthly_trend_json: metrics.monthlyTrend || [],
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'facility_id' }
+  );
+  if (error) throw error;
+  return true;
+}
+
+export async function pushFacilityMutationNow(
+  facilityId: string,
+  action: 'update' | 'delete'
+): Promise<{ synced: boolean; error?: string }> {
+  if (!isSupabaseConfigured || !supabase) return { synced: false };
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.user?.id) return { synced: false };
+
+    const facRows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT * FROM facilities WHERE id = ? LIMIT 1;`,
+      [facilityId]
+    );
+    if (facRows.length === 0) return { synced: false };
+    const fac = facRows[0];
+
+    if (action === 'delete' || fac.deleted_at) {
+      const deletedAt = fac.deleted_at
+        ? String(fac.deleted_at)
+        : new Date().toISOString();
+      const { error: delErr } = await supabase
+        .from('facilities')
+        .update({
+          deleted_at: deletedAt,
+          client_updated_at: String(fac.client_updated_at || deletedAt),
+        })
+        .eq('id', facilityId);
+      if (delErr) {
+        return { synced: false, error: delErr.message };
+      }
+      await outboxRepository.removeForEntity('facilities', facilityId);
+      return { synced: true };
+    }
+
+    await ensureGeoParentsOnSupabase(String(fac.state_id), String(fac.lga_id));
+
+    const { error: updErr } = await supabase
+      .from('facilities')
+      .update({
+        code: String(fac.code),
+        name: String(fac.name),
+        type: String(fac.type),
+        custom_type_label: fac.custom_type_label
+          ? String(fac.custom_type_label)
+          : null,
+        state_id: String(fac.state_id),
+        state_name: String(fac.state_name),
+        lga_id: String(fac.lga_id),
+        lga_name: String(fac.lga_name),
+        ward: String(fac.ward),
+        address: String(fac.address),
+        status: String(fac.status || 'Active'),
+        admin_name: fac.admin_name ? String(fac.admin_name) : null,
+        admin_email: fac.admin_email ? String(fac.admin_email) : null,
+        client_updated_at: String(fac.client_updated_at || new Date().toISOString()),
+      })
+      .eq('id', facilityId);
+
+    if (updErr) {
+      return { synced: false, error: updErr.message };
+    }
+
+    await supabase
+      .from('user_accounts')
+      .update({ facility_name: String(fac.name) })
+      .eq('assigned_facility_id', facilityId)
+      .is('deleted_at', null);
+
+    await supabase
+      .from('facility_health_metrics')
+      .update({
+        reporting_performance_pct: String(fac.status || 'Active') === 'Active' ? 100 : 0,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('facility_id', facilityId);
+
+    await outboxRepository.removeForEntity('facilities', facilityId);
+    return { synced: true };
+  } catch (err) {
+    return {
+      synced: false,
+      error: err instanceof Error ? err.message : 'Unable to sync facility update.',
+    };
+  }
+}
+
+async function pullScopedAnalyticsAndRegistryFromCloud(
+  profile: CloudUserProfile
+): Promise<number> {
+  if (!supabase) return 0;
+
+  const isClinical = ['oc', 'nurse', 'lab', 'pharm', 'asst'].includes(profile.role);
+
+  const [statesRes, lgasRes, facRes, metricsRes, survRes, accRes, settingsRes, notifRes] =
+    await Promise.all([
+      supabase.from('states').select('id, name, code, zone'),
+      supabase.from('lgas').select('id, state_id, name, code'),
+      supabase
+        .from('facilities')
+        .select(
+          'id, code, name, type, custom_type_label, state_id, state_name, lga_id, lga_name, ward, address, status, admin_name, admin_email, is_sample'
+        )
+        .is('deleted_at', null),
+      supabase.from('facility_health_metrics').select('*'),
+      supabase.from('surveillance_notifications').select('*'),
+      supabase
+        .from('user_accounts')
+        .select(
+          'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, created_at'
+        )
+        .is('deleted_at', null),
+      supabase.from('system_settings').select('key, value_json, updated_at'),
+      isClinical && profile.assigned_facility_id
+        ? supabase
+            .from('notifications')
+            .select('*')
+            .eq('facility_id', profile.assigned_facility_id)
+            .order('created_at', { ascending: false })
+            .limit(100)
+        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+    ]);
+
+  const states: StateRecord[] = (statesRes.data || []).map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    code: String(r.code),
+    zone: String(r.zone || 'Nigeria'),
+  }));
+
+  const lgas: LgaRecord[] = (lgasRes.data || []).map((r) => ({
+    id: String(r.id),
+    stateId: String(r.state_id),
+    name: String(r.name),
+    code: String(r.code),
+  }));
+
+  const facilities: Facility[] = (facRes.data || []).map((r) => ({
+    id: String(r.id),
+    code: String(r.code),
+    name: String(r.name),
+    type: (r.type as Facility['type']) || 'PHC',
+    customTypeLabel: r.custom_type_label ? String(r.custom_type_label) : undefined,
+    stateId: String(r.state_id),
+    stateName: String(r.state_name || ''),
+    lgaId: String(r.lga_id),
+    lga: String(r.lga_name || ''),
+    ward: String(r.ward || 'Central Ward'),
+    address: String(r.address || ''),
+    status: (r.status as Facility['status']) || 'Active',
+    adminName: r.admin_name ? String(r.admin_name) : undefined,
+    adminEmail: r.admin_email ? String(r.admin_email) : undefined,
+    isSample: Boolean(r.is_sample),
+  }));
+
+  if (states.length > 0 || lgas.length > 0 || facilities.length > 0) {
+    await adminGeoRepository.seedGeographyIfEmpty(states, lgas, facilities);
+  }
+
+  const survRows = (survRes.data || []) as Record<string, unknown>[];
+  const survIds = survRows.map((s) => String(s.id));
+  const survHistRes =
+    survIds.length > 0
+      ? await supabase
+          .from('surveillance_case_history')
+          .select('*')
+          .in('surveillance_id', survIds)
+      : { data: [] as Record<string, unknown>[], error: null };
+  const survHistory = (survHistRes.data || []) as Record<string, unknown>[];
+
+  const metricsRows = (metricsRes.data || []) as Record<string, unknown>[];
+  const nowIso = new Date().toISOString();
+
+  await sqliteClient.withTransaction(async (tx) => {
+    const dirtyRows = await tx.query<{
+      entity_table: string;
+      entity_id: string;
+    }>(
+      `SELECT entity_table, entity_id FROM local_sync_outbox WHERE status IN ('pending', 'in_flight');`
+    );
+    const isDirty = (table: string, id: string) =>
+      dirtyRows.some((d) => d.entity_table === table && d.entity_id === id);
+
+    const knownStateIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM states;`)).map((r) => String(r.id))
+    );
+    const knownLgaIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM lgas;`)).map((r) => String(r.id))
+    );
+    const knownFacIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM facilities;`)).map((r) => String(r.id))
+    );
+    const knownPatientIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM patients;`)).map((r) => String(r.id))
+    );
+
+    for (const m of metricsRows) {
+      const fid = String(m.facility_id);
+      if (!knownFacIds.has(fid)) continue;
+      if (
+        profile.assigned_facility_id &&
+        fid === profile.assigned_facility_id &&
+        Number(m.is_sample_data) === 1
+      ) {
+        continue;
+      }
+      const trend = parseJsonSafe<FacilityHealthMetrics['monthlyTrend']>(
+        m.monthly_trend_json,
+        []
+      );
+      await tx.run(
+        `INSERT INTO facility_health_metrics (
+          facility_id, is_sample_data, period_label, patients_registered, clinical_encounters,
+          opd_visits, anc_visits, immunizations, maternal_health_visits, child_health_visits,
+          deliveries, referrals_out, referrals_in, lab_tests, pharmacy_dispensed,
+          reporting_performance_pct, monthly_trend_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(facility_id) DO UPDATE SET
+          is_sample_data = excluded.is_sample_data,
+          period_label = excluded.period_label,
+          patients_registered = excluded.patients_registered,
+          clinical_encounters = excluded.clinical_encounters,
+          opd_visits = excluded.opd_visits,
+          anc_visits = excluded.anc_visits,
+          immunizations = excluded.immunizations,
+          maternal_health_visits = excluded.maternal_health_visits,
+          child_health_visits = excluded.child_health_visits,
+          deliveries = excluded.deliveries,
+          referrals_out = excluded.referrals_out,
+          referrals_in = excluded.referrals_in,
+          lab_tests = excluded.lab_tests,
+          pharmacy_dispensed = excluded.pharmacy_dispensed,
+          reporting_performance_pct = excluded.reporting_performance_pct,
+          monthly_trend_json = excluded.monthly_trend_json,
+          updated_at = excluded.updated_at;`,
+        [
+          fid,
+          m.is_sample_data ? 1 : 0,
+          String(m.period_label || 'Live facility records'),
+          Number(m.patients_registered ?? 0),
+          Number(m.clinical_encounters ?? 0),
+          Number(m.opd_visits ?? 0),
+          Number(m.anc_visits ?? 0),
+          Number(m.immunizations ?? 0),
+          Number(m.maternal_health_visits ?? 0),
+          Number(m.child_health_visits ?? 0),
+          Number(m.deliveries ?? 0),
+          Number(m.referrals_out ?? 0),
+          Number(m.referrals_in ?? 0),
+          Number(m.lab_tests ?? 0),
+          Number(m.pharmacy_dispensed ?? 0),
+          Number(m.reporting_performance_pct ?? 0),
+          JSON.stringify(trend),
+          String(m.updated_at || nowIso),
+        ]
+      );
+    }
+
+    for (const sv of survRows) {
+      const svId = String(sv.id);
+      const fid = String(sv.facility_id);
+      const lgaId = String(sv.lga_id);
+      const stId = String(sv.state_id);
+      if (isDirty('surveillance_notifications', svId)) continue;
+      if (!knownFacIds.has(fid) || !knownLgaIds.has(lgaId) || !knownStateIds.has(stId)) {
+        continue;
+      }
+      const pid =
+        sv.patient_id && knownPatientIds.has(String(sv.patient_id))
+          ? String(sv.patient_id)
+          : null;
+
+      await tx.run(
+        `INSERT INTO surveillance_notifications (
+          id, disease, onset_date, reported_at, facility_id, lga_id, state_id,
+          patient_id, patient_label, age_group, sex, symptoms_json, sample_taken,
+          lab_result, case_classification, investigation_status, confirmation_status,
+          is_new_alert, reported_by, notes, is_sample_data, client_updated_at,
+          server_updated_at, sync_version, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          lab_result = excluded.lab_result,
+          case_classification = excluded.case_classification,
+          investigation_status = excluded.investigation_status,
+          confirmation_status = excluded.confirmation_status,
+          is_new_alert = excluded.is_new_alert,
+          notes = excluded.notes,
+          client_updated_at = excluded.client_updated_at,
+          server_updated_at = excluded.server_updated_at,
+          sync_version = excluded.sync_version;`,
+        [
+          svId,
+          String(sv.disease),
+          String(sv.onset_date),
+          String(sv.reported_at || nowIso),
+          fid,
+          lgaId,
+          stId,
+          pid,
+          String(sv.patient_label || ''),
+          String(sv.age_group || ''),
+          String(sv.sex || ''),
+          JSON.stringify(parseJsonSafe<string[]>(sv.symptoms_json, [])),
+          String(sv.sample_taken || 'No'),
+          sv.lab_result ? String(sv.lab_result) : null,
+          String(sv.case_classification || 'Suspected'),
+          String(sv.investigation_status || 'Pending Investigation'),
+          String(sv.confirmation_status || 'Pending Lab'),
+          sv.is_new_alert ? 1 : 0,
+          String(sv.reported_by || ''),
+          String(sv.notes ?? ''),
+          sv.is_sample_data ? 1 : 0,
+          String(sv.client_updated_at || nowIso),
+          sv.server_updated_at ? String(sv.server_updated_at) : nowIso,
+          Number(sv.sync_version ?? 1),
+          sv.idempotency_key ? String(sv.idempotency_key) : null,
+        ]
+      );
+    }
+
+    for (const h of survHistory) {
+      const svId = String(h.surveillance_id);
+      if (isDirty('surveillance_notifications', svId)) continue;
+      await tx.run(
+        `INSERT INTO surveillance_case_history (
+          id, surveillance_id, occurred_at, actor_label, action
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING;`,
+        [
+          String(h.id),
+          svId,
+          String(h.occurred_at || ''),
+          String(h.actor_label || ''),
+          String(h.action || ''),
+        ]
+      );
+    }
+
+    // Reconcile cloud soft-deletes when Supreme Admin receives full active registries
+    if (profile.role === 'supreme_admin' && !facRes.error && facilities.length > 0) {
+      const activeCloudFacIds = new Set(facilities.map((f) => f.id));
+      const localFacRows = await tx.query<{ id: string; is_sample: number }>(
+        `SELECT id, is_sample FROM facilities WHERE deleted_at IS NULL;`
+      );
+      for (const localFac of localFacRows) {
+        const fid = String(localFac.id);
+        if (Number(localFac.is_sample) === 1) continue;
+        if (!activeCloudFacIds.has(fid) && !isDirty('facilities', fid)) {
+          await tx.run(
+            `UPDATE facilities SET deleted_at = ? WHERE id = ?;`,
+            [nowIso, fid]
+          );
+        }
+      }
+    }
+
+    if (profile.role === 'supreme_admin' && !accRes.error && (accRes.data?.length ?? 0) > 0) {
+      const activeCloudAccIds = new Set((accRes.data || []).map((r) => String(r.id)));
+      const localAccRows = await tx.query<{ id: string; auth_user_id: string | null }>(
+        `SELECT id, auth_user_id FROM user_accounts_cache WHERE deleted_at IS NULL;`
+      );
+      for (const localAcc of localAccRows) {
+        const aid = String(localAcc.id);
+        if (
+          localAcc.auth_user_id &&
+          !activeCloudAccIds.has(aid) &&
+          !isDirty('user_accounts_cache', aid)
+        ) {
+          await tx.run(
+            `UPDATE user_accounts_cache SET status = 'Terminated', deleted_at = ? WHERE id = ?;`,
+            [nowIso, aid]
+          );
+        }
+      }
+    }
+
+    // Global policy settings synced from Supabase (skip device-local counters/caches)
+    const GLOBAL_SETTING_KEYS = new Set(['ninGateEnabled']);
+    if (!settingsRes.error && settingsRes.data) {
+      for (const s of settingsRes.data as Array<Record<string, unknown>>) {
+        const key = String(s.key || '');
+        if (!GLOBAL_SETTING_KEYS.has(key) || isDirty('system_settings', key)) continue;
+        await tx.run(
+          `INSERT INTO system_settings (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at;`,
+          [
+            key,
+            JSON.stringify(s.value_json ?? false),
+            String(s.updated_at || nowIso),
+          ]
+        );
+      }
+    }
+
+    // Facility notifications synced across devices at the same facility
+    if (!notifRes.error && notifRes.data && notifRes.data.length > 0) {
+      for (const n of notifRes.data as Array<Record<string, unknown>>) {
+        const nid = String(n.id || '');
+        const pid = String(n.patient_id || '');
+        if (!nid || !pid || !knownPatientIds.has(pid) || isDirty('notifications', nid)) {
+          continue;
+        }
+        await tx.run(
+          `INSERT INTO notifications (
+            id, facility_id, kind, patient_id, patient_name, encounter_id, referral_id,
+            message, is_read, display_time, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            is_read = CASE
+              WHEN notifications.is_read = 1 OR excluded.is_read = 1 THEN 1
+              ELSE 0
+            END,
+            message = excluded.message;`,
+          [
+            nid,
+            n.facility_id ? String(n.facility_id) : null,
+            String(n.kind || 'lab'),
+            pid,
+            String(n.patient_name || ''),
+            n.encounter_id ? String(n.encounter_id) : null,
+            n.referral_id ? String(n.referral_id) : null,
+            String(n.message || ''),
+            n.is_read ? 1 : 0,
+            String(n.display_time || ''),
+            String(n.created_at || nowIso),
+          ]
+        );
+      }
+    }
+  });
+
+  const facNameById = new Map(facilities.map((f) => [f.id, f.name]));
+  for (const row of accRes.data || []) {
+    const accId = String(row.id);
+    const assignedFacilityId = row.assigned_facility_id
+      ? String(row.assigned_facility_id)
+      : undefined;
+    const facilityName =
+      String(row.facility_name || '') ||
+      (assignedFacilityId ? facNameById.get(assignedFacilityId) || '' : '');
+
+    try {
+      await authCacheRepository.upsertAccount({
+        id: accId,
+        authUserId: row.auth_user_id ? String(row.auth_user_id) : null,
+        authLoginEmail: row.auth_login_email ? String(row.auth_login_email) : null,
+        staffCode: row.staff_code ? String(row.staff_code) : accId,
+        username: String(row.username),
+        fullName: String(row.full_name),
+        contactEmail: row.contact_email ? String(row.contact_email) : undefined,
+        role: String(row.role) as AdminRole | ClinicalRole,
+        status: (row.status as StaffStatus) || 'Active',
+        assignedStateId: row.assigned_state_id ? String(row.assigned_state_id) : undefined,
+        assignedLgaId: row.assigned_lga_id ? String(row.assigned_lga_id) : undefined,
+        assignedFacilityId,
+        facilityName,
+        permissions: {
+          patients: Boolean(row.perm_patients),
+          clinicalEncounters: Boolean(row.perm_clinical_encounters),
+          laboratory: Boolean(row.perm_laboratory),
+          pharmacy: Boolean(row.perm_pharmacy),
+          referrals: Boolean(row.perm_referrals),
+          reportsDashboards: Boolean(row.perm_reports_dashboards),
+          manageStaff: Boolean(row.perm_manage_staff),
+        },
+        invitationStatus: (row.invitation_status as InvitationStatus) || 'not_sent',
+        invitedAt: row.invited_at ? String(row.invited_at) : null,
+        onboardingCompletedAt: row.onboarding_completed_at
+          ? String(row.onboarding_completed_at)
+          : null,
+        passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
+        mustChangePassword: Boolean(row.must_change_password),
+        createdAt: row.created_at ? String(row.created_at) : undefined,
+      });
+    } catch {
+      // Non-fatal auth cache warning
+    }
+  }
+
+  return (
+    facilities.length +
+    metricsRows.length +
+    survRows.length +
+    (accRes.data?.length || 0) +
+    (settingsRes.data?.length || 0) +
+    (notifRes.data?.length || 0)
+  );
 }
 
 export async function loadPersistedSyncCursor(key: string): Promise<string> {
@@ -332,6 +1072,21 @@ async function pushOutboxEntry(
       if (facRows.length === 0) return;
       const fac = facRows[0];
 
+      if (entry.operation === 'delete' || fac.deleted_at) {
+        const deletedAt = fac.deleted_at
+          ? String(fac.deleted_at)
+          : new Date().toISOString();
+        const { error: delErr } = await supabase
+          .from('facilities')
+          .update({
+            deleted_at: deletedAt,
+            client_updated_at: String(fac.client_updated_at || deletedAt),
+          })
+          .eq('id', entry.entityId);
+        if (delErr) throw delErr;
+        return;
+      }
+
       await ensureGeoParentsOnSupabase(
         String(fac.state_id),
         String(fac.lga_id)
@@ -363,6 +1118,7 @@ async function pushOutboxEntry(
         const { error: updErr } = await supabase
           .from('facilities')
           .update({
+            code: String(fac.code),
             name: String(fac.name),
             type: String(fac.type),
             custom_type_label: fac.custom_type_label
@@ -381,11 +1137,73 @@ async function pushOutboxEntry(
           })
           .eq('id', entry.entityId);
         if (updErr) throw updErr;
+
+        await supabase
+          .from('user_accounts')
+          .update({ facility_name: String(fac.name) })
+          .eq('assigned_facility_id', entry.entityId)
+          .is('deleted_at', null);
+
+        await supabase
+          .from('facility_health_metrics')
+          .update({
+            reporting_performance_pct:
+              String(fac.status || 'Active') === 'Active' ? 100 : 0,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('facility_id', entry.entityId);
       }
       return;
     }
 
     case 'user_accounts_cache': {
+      if (entry.operation === 'delete' || payload.action === 'delete_account') {
+        const res = await syncStaffAccountProvisioning({
+          action: 'delete_account',
+          accountId: entry.entityId,
+        });
+        if (!res.synced) {
+          throw new Error(res.error || 'Failed to sync account removal.');
+        }
+        return;
+      }
+
+      if (payload.action === 'update_account') {
+        const res = await syncStaffAccountProvisioning({
+          action: 'update_account',
+          accountId: entry.entityId,
+          fullName: payload.fullName ? String(payload.fullName) : undefined,
+          username: payload.username ? String(payload.username) : undefined,
+          contactEmail:
+            payload.contactEmail !== undefined
+              ? (payload.contactEmail ? String(payload.contactEmail) : null)
+              : undefined,
+          authLoginEmail:
+            payload.authLoginEmail !== undefined
+              ? (payload.authLoginEmail ? String(payload.authLoginEmail) : null)
+              : undefined,
+          role: payload.role ? String(payload.role) : undefined,
+          status: payload.status ? (String(payload.status) as StaffStatus) : undefined,
+          assignedStateId:
+            payload.assignedStateId !== undefined
+              ? (payload.assignedStateId ? String(payload.assignedStateId) : null)
+              : undefined,
+          assignedLgaId:
+            payload.assignedLgaId !== undefined
+              ? (payload.assignedLgaId ? String(payload.assignedLgaId) : null)
+              : undefined,
+          assignedFacilityId:
+            payload.assignedFacilityId !== undefined
+              ? (payload.assignedFacilityId ? String(payload.assignedFacilityId) : null)
+              : undefined,
+          facilityName: payload.facilityName ? String(payload.facilityName) : undefined,
+        });
+        if (!res.synced) {
+          throw new Error(res.error || 'Failed to sync account update.');
+        }
+        return;
+      }
+
       if (entry.operation === 'status_transition' && payload.status) {
         const res = await syncStaffAccountProvisioning({
           action: 'set_status',
@@ -1399,7 +2217,206 @@ async function pushOutboxEntry(
       return;
     }
 
+    case 'system_settings': {
+      if (profile.role !== 'supreme_admin') {
+        return;
+      }
+      const rows = await sqliteClient.query<Record<string, unknown>>(
+        `SELECT key, value_json, updated_at FROM system_settings WHERE key = ? LIMIT 1;`,
+        [entry.entityId]
+      );
+      if (rows.length === 0) return;
+      const row = rows[0];
+      const parsedVal = parseJsonSafe<unknown>(row.value_json, row.value_json);
+      const { error: setErr } = await supabase.from('system_settings').upsert(
+        {
+          key: String(row.key),
+          value_json: parsedVal,
+          updated_at: String(row.updated_at || new Date().toISOString()),
+        },
+        { onConflict: 'key' }
+      );
+      if (setErr) throw setErr;
+      return;
+    }
+
+    case 'patient_verification_events': {
+      const rows = await sqliteClient.query<Record<string, unknown>>(
+        `SELECT * FROM patient_verification_events WHERE id = ? LIMIT 1;`,
+        [entry.entityId]
+      );
+      if (rows.length === 0) return;
+      const row = rows[0];
+      const resolvedStaffId = await resolveCloudUserId(
+        row.staff_id ? String(row.staff_id) : null
+      );
+      const facilityId =
+        profile.assigned_facility_id ||
+        (row.facility_id ? String(row.facility_id) : null);
+
+      const { error: verErr } = await supabase
+        .from('patient_verification_events')
+        .upsert(
+          {
+            id: String(row.id),
+            patient_id: String(row.patient_id),
+            facility_id: facilityId,
+            staff_id: resolvedStaffId,
+            method: String(row.method || 'NIN / PIN'),
+            emergency_reason: row.emergency_reason
+              ? String(row.emergency_reason)
+              : null,
+            verified: Boolean(Number(row.verified ?? 1)),
+            verified_at: String(row.verified_at || new Date().toISOString()),
+            origin_device_id: row.origin_device_id
+              ? String(row.origin_device_id)
+              : null,
+            idempotency_key: row.idempotency_key
+              ? String(row.idempotency_key)
+              : entry.idempotencyKey,
+          },
+          { onConflict: 'id', ignoreDuplicates: true }
+        );
+      if (verErr) throw verErr;
+      return;
+    }
+
+    case 'notifications': {
+      const rows = await sqliteClient.query<Record<string, unknown>>(
+        `SELECT * FROM notifications WHERE id = ? LIMIT 1;`,
+        [entry.entityId]
+      );
+      if (rows.length === 0) return;
+      const row = rows[0];
+      const facilityId =
+        profile.assigned_facility_id ||
+        (row.facility_id ? String(row.facility_id) : null);
+      if (!facilityId) return;
+
+      if (entry.operation === 'status_transition') {
+        const { data: remoteNotif } = await supabase
+          .from('notifications')
+          .select('id')
+          .eq('id', entry.entityId)
+          .maybeSingle();
+        if (remoteNotif) {
+          const { error: readErr } = await supabase
+            .from('notifications')
+            .update({ is_read: true })
+            .eq('id', entry.entityId);
+          if (readErr) throw readErr;
+          return;
+        }
+      }
+
+      const pid = String(row.patient_id || '');
+      if (!pid) return;
+      const { data: remotePatient } = await supabase
+        .from('patients')
+        .select('id')
+        .eq('id', pid)
+        .maybeSingle();
+      if (!remotePatient) {
+        return;
+      }
+
+      let encId: string | null = row.encounter_id ? String(row.encounter_id) : null;
+      if (encId) {
+        const { data: remoteEnc } = await supabase
+          .from('encounters')
+          .select('id')
+          .eq('id', encId)
+          .maybeSingle();
+        if (!remoteEnc) encId = null;
+      }
+
+      let refId: string | null = row.referral_id ? String(row.referral_id) : null;
+      if (refId) {
+        const { data: remoteRef } = await supabase
+          .from('referrals')
+          .select('id')
+          .eq('id', refId)
+          .maybeSingle();
+        if (!remoteRef) refId = null;
+      }
+
+      const { error: notifErr } = await supabase.from('notifications').upsert(
+        {
+          id: String(row.id),
+          facility_id: facilityId,
+          kind: String(row.kind || 'lab'),
+          patient_id: pid,
+          patient_name: String(row.patient_name || ''),
+          encounter_id: encId,
+          referral_id: refId,
+          message: String(row.message || ''),
+          is_read: Number(row.is_read) === 1,
+          display_time: String(row.display_time || ''),
+          created_at: String(row.created_at || new Date().toISOString()),
+        },
+        { onConflict: 'id' }
+      );
+      if (notifErr) throw notifErr;
+      return;
+    }
+
     case 'device_config': {
+      const rows = await sqliteClient.query<Record<string, unknown>>(
+        `SELECT * FROM device_config WHERE id = 'primary' LIMIT 1;`
+      );
+      if (rows.length === 0) return;
+      const row = rows[0];
+      const configured = Number(row.configured) === 1;
+      const localFacId = row.facility_id ? String(row.facility_id) : null;
+      const isSupreme = profile.role === 'supreme_admin';
+      const isFacilityScoped =
+        profile.role === 'facility_admin' ||
+        ['oc', 'nurse', 'lab', 'pharm', 'asst'].includes(profile.role);
+
+      if (!isSupreme) {
+        if (
+          !isFacilityScoped ||
+          !configured ||
+          !profile.assigned_facility_id ||
+          (localFacId && localFacId !== profile.assigned_facility_id)
+        ) {
+          return;
+        }
+      }
+
+      const targetFacilityId = isSupreme
+        ? localFacId
+        : profile.assigned_facility_id || localFacId;
+
+      if (targetFacilityId) {
+        const { data: remoteFac } = await supabase
+          .from('facilities')
+          .select('id')
+          .eq('id', targetFacilityId)
+          .maybeSingle();
+        if (!remoteFac) {
+          return;
+        }
+      }
+
+      const fingerprint =
+        (row.device_fingerprint ? String(row.device_fingerprint) : '') ||
+        (await platformKeyProvider.getOrCreateDeviceFingerprint());
+      const nowIso = new Date().toISOString();
+
+      const { error: devErr } = await supabase.from('device_registrations').upsert(
+        {
+          device_fingerprint: fingerprint,
+          facility_id: configured ? targetFacilityId : null,
+          configured,
+          onboarded_by_user_id: profile.id,
+          onboarded_at: row.onboarded_at ? String(row.onboarded_at) : configured ? nowIso : null,
+          last_seen_at: nowIso,
+          updated_at: String(row.updated_at || nowIso),
+        },
+        { onConflict: 'device_fingerprint' }
+      );
+      if (devErr) throw devErr;
       return;
     }
 
@@ -2142,9 +3159,10 @@ async function pullIncrementalChangesForProfile(
             `INSERT INTO notifications (
               id, facility_id, kind, patient_id, patient_name, referral_id,
               message, is_read, display_time, created_at
-            ) VALUES (?, ?, 'ref', ?, ?, ?, ?, 0, ?, ?);`,
+            ) VALUES (?, ?, 'ref', ?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(id) DO NOTHING;`,
             [
-              generatePatientUuid(),
+              `ref-notif-${rid}`,
               profile.assigned_facility_id,
               pid,
               String(r.patient_name || ''),
@@ -2350,6 +3368,488 @@ async function pullIncrementalChangesForProfile(
   return { pulledCount: totalPulled, incomingReferrals };
 }
 
+async function lookupRemoteNinByBlindHash(
+  ninBlindHash: string,
+  excludePatientId?: string
+): Promise<{ conflict: boolean; match: NinConflictMatch | null }> {
+  if (!supabase || !ninBlindHash) {
+    return { conflict: false, match: null };
+  }
+
+  const { data: richData, error: richErr } = await supabase.rpc(
+    'find_patient_by_nin_blind_hash',
+    {
+      p_patient_id: excludePatientId || null,
+      p_nin_blind_hash: ninBlindHash,
+    }
+  );
+
+  if (!richErr && richData && typeof richData === 'object') {
+    const parsed = richData as {
+      conflict?: boolean;
+      match?: NinConflictMatch | null;
+    };
+    return {
+      conflict: Boolean(parsed.conflict),
+      match: parsed.match || null,
+    };
+  }
+
+  const errCode = (richErr as { code?: string } | null)?.code || '';
+  const errMsg = (richErr?.message || '').toLowerCase();
+  const isMissingRpc =
+    errCode === 'PGRST202' ||
+    errCode === '42883' ||
+    errMsg.includes('does not exist') ||
+    errMsg.includes('could not find the function');
+
+  if (richErr && !isMissingRpc) {
+    throw richErr;
+  }
+
+  const { data: boolConflict, error: fallbackErr } = await supabase.rpc(
+    'check_nin_blind_hash_conflict',
+    {
+      p_patient_id: excludePatientId || null,
+      p_nin_blind_hash: ninBlindHash,
+    }
+  );
+  if (fallbackErr) throw fallbackErr;
+
+  return {
+    conflict: Boolean(boolConflict),
+    match: null,
+  };
+}
+
+export async function checkNinBlindHashAcrossFacilities(
+  rawNin: string,
+  excludePatientId?: string
+): Promise<{
+  conflict: boolean;
+  source?: 'local' | 'cloud';
+  match: NinConflictMatch | null;
+  checkedCloud: boolean;
+}> {
+  const cleanNin = normalizeNin(rawNin);
+  if (!isValidNin(cleanNin)) {
+    return { conflict: false, match: null, checkedCloud: false };
+  }
+
+  const localMatch = await patientRepository.findLocalNinConflict(
+    cleanNin,
+    excludePatientId
+  );
+  if (localMatch) {
+    return {
+      conflict: true,
+      source: 'local',
+      match: {
+        ...localMatch,
+        shortIdStatus: localMatch.shortIdStatus || 'confirmed',
+      },
+      checkedCloud: false,
+    };
+  }
+
+  if (
+    !isSupabaseConfigured ||
+    !supabase ||
+    (typeof navigator !== 'undefined' && !navigator.onLine)
+  ) {
+    return { conflict: false, match: null, checkedCloud: false };
+  }
+
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.user?.id) {
+      return { conflict: false, match: null, checkedCloud: false };
+    }
+
+    const ninBlindHash = await platformKeyProvider.deriveVerifierHash(
+      cleanNin,
+      '6d616b7365745f6e696e5f73616c74'
+    );
+    const remoteRes = await lookupRemoteNinByBlindHash(
+      ninBlindHash,
+      excludePatientId
+    );
+    return {
+      conflict: remoteRes.conflict,
+      source: remoteRes.conflict ? 'cloud' : undefined,
+      match: remoteRes.match,
+      checkedCloud: true,
+    };
+  } catch {
+    return { conflict: false, match: null, checkedCloud: false };
+  }
+}
+
+export async function hydratePatientLongitudinalFromCloud(
+  patientId: string
+): Promise<{ ok: boolean; patientId?: string; error?: string }> {
+  if (!isSupabaseConfigured || !supabase || !patientId) {
+    return { ok: false, error: 'Cloud lookup unavailable offline.' };
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('get_patient_longitudinal_record', {
+      p_patient_id: patientId,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+
+    const payload = (data || {}) as {
+      patient?: Record<string, unknown> | null;
+      encounters?: Record<string, unknown>[];
+      amendments?: Record<string, unknown>[];
+      immunizations?: Record<string, unknown>[];
+    };
+    const p = payload.patient;
+    if (!p || !p.id) {
+      return { ok: false, error: 'Matched patient record not accessible.' };
+    }
+
+    const encounters = payload.encounters || [];
+    const amendments = payload.amendments || [];
+    const immunizations = payload.immunizations || [];
+
+    const neededFacilityIds = new Set<string>();
+    if (p.origin_facility_id) neededFacilityIds.add(String(p.origin_facility_id));
+    for (const e of encounters) {
+      if (e.facility_id) neededFacilityIds.add(String(e.facility_id));
+    }
+
+    const localFacIds = new Set(
+      (await sqliteClient.query<{ id: string }>(`SELECT id FROM facilities;`)).map((r) =>
+        String(r.id)
+      )
+    );
+    const missingFacIds = Array.from(neededFacilityIds).filter((id) => !localFacIds.has(id));
+    if (missingFacIds.length > 0) {
+      const { data: facData } = await supabase
+        .from('facilities')
+        .select('*')
+        .in('id', missingFacIds);
+      if (facData && facData.length > 0) {
+        await ensureLocalStatesAndLgas(facData as Record<string, unknown>[], []);
+        const mappedFacilities: Facility[] = facData.map((r) => ({
+          id: String(r.id),
+          code: String(r.code),
+          name: String(r.name),
+          type: (r.type as Facility['type']) || 'PHC',
+          customTypeLabel: r.custom_type_label ? String(r.custom_type_label) : undefined,
+          stateId: String(r.state_id),
+          stateName: String(r.state_name || ''),
+          lgaId: String(r.lga_id),
+          lga: String(r.lga_name || ''),
+          ward: String(r.ward || 'Central Ward'),
+          address: String(r.address || ''),
+          status: (r.status as Facility['status']) || 'Active',
+          adminName: r.admin_name ? String(r.admin_name) : undefined,
+          adminEmail: r.admin_email ? String(r.admin_email) : undefined,
+          isSample: Boolean(r.is_sample),
+        }));
+        await adminGeoRepository.seedGeographyIfEmpty([], [], mappedFacilities);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const pid = String(p.id);
+
+    await sqliteClient.withTransaction(async (tx) => {
+      const knownFacIds = new Set(
+        (await tx.query<{ id: string }>(`SELECT id FROM facilities;`)).map((r) =>
+          String(r.id)
+        )
+      );
+      const originFacId =
+        p.origin_facility_id && knownFacIds.has(String(p.origin_facility_id))
+          ? String(p.origin_facility_id)
+          : null;
+
+      await tx.run(
+        `INSERT INTO patients (
+          id, legacy_patient_code, short_id, short_id_status, origin_facility_id,
+          linked_mother_id, full_name, sex, age_label, dob, phone, ward, address,
+          allergies, blood_group, id_verified, nin_verification_status,
+          created_by_id, created_at, client_updated_at, server_updated_at,
+          sync_version, origin_device_id, idempotency_key, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(id) DO UPDATE SET
+          short_id = excluded.short_id,
+          short_id_status = excluded.short_id_status,
+          origin_facility_id = COALESCE(excluded.origin_facility_id, patients.origin_facility_id),
+          full_name = excluded.full_name,
+          sex = excluded.sex,
+          age_label = excluded.age_label,
+          dob = excluded.dob,
+          phone = excluded.phone,
+          ward = excluded.ward,
+          address = excluded.address,
+          allergies = excluded.allergies,
+          blood_group = excluded.blood_group,
+          id_verified = excluded.id_verified,
+          nin_verification_status = excluded.nin_verification_status,
+          client_updated_at = excluded.client_updated_at,
+          server_updated_at = excluded.server_updated_at,
+          sync_version = excluded.sync_version;`,
+        [
+          pid,
+          p.legacy_patient_code ? String(p.legacy_patient_code) : null,
+          String(p.short_id),
+          String(p.short_id_status || 'confirmed'),
+          originFacId,
+          String(p.full_name),
+          String(p.sex),
+          String(p.age_label),
+          p.dob ? String(p.dob) : null,
+          p.phone ? String(p.phone) : null,
+          p.ward ? String(p.ward) : null,
+          p.address ? String(p.address) : null,
+          String(p.allergies ?? ''),
+          String(p.blood_group ?? 'Unknown'),
+          p.id_verified ? String(p.id_verified) : null,
+          String(p.nin_verification_status || 'unverified'),
+          p.created_by_id ? String(p.created_by_id) : null,
+          String(p.created_at || nowIso),
+          String(p.client_updated_at || nowIso),
+          p.server_updated_at ? String(p.server_updated_at) : nowIso,
+          Number(p.sync_version ?? 1),
+          p.origin_device_id ? String(p.origin_device_id) : null,
+          p.idempotency_key ? String(p.idempotency_key) : null,
+        ]
+      );
+
+      if (p.nin_masked) {
+        await tx.run(
+          `INSERT INTO patient_sensitive_local (
+            patient_id, nin_masked, nin_updated_at, updated_at
+          ) VALUES (?, ?, ?, ?)
+          ON CONFLICT(patient_id) DO UPDATE SET
+            nin_masked = excluded.nin_masked,
+            nin_updated_at = COALESCE(excluded.nin_updated_at, patient_sensitive_local.nin_updated_at),
+            updated_at = excluded.updated_at;`,
+          [
+            pid,
+            String(p.nin_masked),
+            p.nin_updated_at ? String(p.nin_updated_at) : nowIso,
+            nowIso,
+          ]
+        );
+      }
+
+      for (const e of encounters) {
+        const eid = String(e.id);
+        const fid = String(e.facility_id);
+        if (!knownFacIds.has(fid)) continue;
+        await tx.run(
+          `INSERT INTO encounters (
+            id, legacy_uid, patient_id, facility_id, encounter_type, occurred_at,
+            display_time, recorded_by_id, recorded_by_name, complaint, labs_json,
+            results_json, diagnosis, diagnosis_method, rx_json, newborn_rx_json,
+            rx_status_summary, outcome, notes, workflow_status, stage, bypass_reason,
+            clinical_details_json, synced, client_updated_at, server_updated_at,
+            sync_version, origin_device_id, idempotency_key, deleted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            complaint = excluded.complaint,
+            labs_json = excluded.labs_json,
+            results_json = excluded.results_json,
+            diagnosis = excluded.diagnosis,
+            diagnosis_method = excluded.diagnosis_method,
+            rx_json = excluded.rx_json,
+            newborn_rx_json = excluded.newborn_rx_json,
+            rx_status_summary = excluded.rx_status_summary,
+            outcome = excluded.outcome,
+            notes = excluded.notes,
+            workflow_status = excluded.workflow_status,
+            stage = excluded.stage,
+            bypass_reason = excluded.bypass_reason,
+            clinical_details_json = excluded.clinical_details_json,
+            synced = 1,
+            client_updated_at = excluded.client_updated_at,
+            server_updated_at = excluded.server_updated_at,
+            sync_version = excluded.sync_version;`,
+          [
+            eid,
+            e.legacy_uid ? String(e.legacy_uid) : null,
+            pid,
+            fid,
+            String(e.encounter_type),
+            String(e.occurred_at || nowIso),
+            String(e.display_time || ''),
+            e.recorded_by_id ? String(e.recorded_by_id) : null,
+            String(e.recorded_by_name || ''),
+            String(e.complaint ?? ''),
+            JSON.stringify(parseJsonSafe<string[]>(e.labs_json, [])),
+            JSON.stringify(parseJsonSafe<string[]>(e.results_json, [])),
+            String(e.diagnosis ?? ''),
+            String(e.diagnosis_method ?? 'Confirmed by laboratory'),
+            JSON.stringify(parseJsonSafe<string[]>(e.rx_json, [])),
+            JSON.stringify(parseJsonSafe<string[]>(e.newborn_rx_json, [])),
+            String(e.rx_status_summary ?? ''),
+            String(e.outcome ?? ''),
+            String(e.notes ?? ''),
+            String(e.workflow_status || 'completed'),
+            Number(e.stage ?? 2),
+            e.bypass_reason ? String(e.bypass_reason) : null,
+            JSON.stringify(parseJsonSafe<Record<string, unknown>>(e.clinical_details_json, {})),
+            String(e.client_updated_at || nowIso),
+            e.server_updated_at ? String(e.server_updated_at) : nowIso,
+            Number(e.sync_version ?? 1),
+            e.origin_device_id ? String(e.origin_device_id) : null,
+            e.idempotency_key ? String(e.idempotency_key) : null,
+          ]
+        );
+      }
+
+      const knownEncIds = new Set(
+        (await tx.query<{ id: string }>(`SELECT id FROM encounters;`)).map((r) => String(r.id))
+      );
+
+      for (const im of immunizations) {
+        const eid = String(im.encounter_id);
+        const fid = String(im.facility_id);
+        if (!knownEncIds.has(eid) || !knownFacIds.has(fid)) continue;
+        await tx.run(
+          `INSERT INTO encounter_immunizations (
+            id, encounter_id, patient_id, facility_id, vaccine_name, age_stage, status, administered_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(encounter_id, vaccine_name) DO UPDATE SET
+            status = excluded.status,
+            administered_at = excluded.administered_at;`,
+          [
+            String(im.id),
+            eid,
+            pid,
+            fid,
+            String(im.vaccine_name),
+            im.age_stage ? String(im.age_stage) : null,
+            String(im.status),
+            String(im.administered_at),
+          ]
+        );
+      }
+
+      for (const a of amendments) {
+        const eid = String(a.encounter_id);
+        if (!knownEncIds.has(eid)) continue;
+        await tx.run(
+          `INSERT INTO encounter_amendments (
+            id, encounter_id, amended_by_id, amended_by_name, field_name,
+            previous_value_json, new_value_json, amendment_reason, created_at,
+            origin_device_id, idempotency_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO NOTHING;`,
+          [
+            String(a.id),
+            eid,
+            a.amended_by_id ? String(a.amended_by_id) : null,
+            String(a.amended_by_name || ''),
+            String(a.field_name),
+            JSON.stringify(a.previous_value_json ?? null),
+            JSON.stringify(a.new_value_json ?? null),
+            String(a.amendment_reason || ''),
+            String(a.created_at || nowIso),
+            a.origin_device_id ? String(a.origin_device_id) : null,
+            a.idempotency_key ? String(a.idempotency_key) : null,
+          ]
+        );
+      }
+    });
+
+    return { ok: true, patientId: pid };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to load remote patient record.',
+    };
+  }
+}
+
+export async function listConflictedNinEntries(): Promise<PendingNinConflict[]> {
+  const conflicts = await outboxRepository.listConflicts();
+  const ninConflicts: PendingNinConflict[] = [];
+
+  for (const entry of conflicts) {
+    if (
+      entry.entityTable !== 'patients' &&
+      entry.entityTable !== 'patient_sensitive_identifiers'
+    ) {
+      continue;
+    }
+    const errLower = (entry.lastError || '').toLowerCase();
+    if (!errLower.includes('23505') && !errLower.includes('nin')) {
+      continue;
+    }
+
+    const patientRows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT p.id, p.full_name, p.short_id, s.nin_blind_hash
+         FROM patients p
+         LEFT JOIN patient_sensitive_local s ON s.patient_id = p.id
+        WHERE p.id = ? LIMIT 1;`,
+      [entry.entityId]
+    );
+    const local = patientRows[0];
+    if (!local) continue;
+
+    let remoteMatch: NinConflictMatch | null = null;
+    const ninBlindHash = local.nin_blind_hash ? String(local.nin_blind_hash) : '';
+    if (
+      ninBlindHash &&
+      isSupabaseConfigured &&
+      supabase &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      try {
+        const res = await lookupRemoteNinByBlindHash(ninBlindHash, entry.entityId);
+        remoteMatch = res.match;
+      } catch {
+        // Non-fatal: still surface the conflict prompt
+      }
+    }
+
+    ninConflicts.push({
+      outboxId: entry.id,
+      localPatientId: entry.entityId,
+      localPatientName: String(local.full_name || 'Patient'),
+      localShortId: String(local.short_id || entry.entityId),
+      reason:
+        entry.lastError ||
+        'This NIN is already associated with another MaKSET patient.',
+      remoteMatch,
+    });
+  }
+
+  return ninConflicts;
+}
+
+export async function resolveNinConflictClearLocal(
+  _outboxId: number,
+  patientId: string,
+  actor: { actorId?: string; actorName: string; facilityId?: string }
+): Promise<void> {
+  await patientRepository.clearPatientNin(patientId, actor);
+
+  if (
+    isSupabaseConfigured &&
+    supabase &&
+    (typeof navigator === 'undefined' || navigator.onLine)
+  ) {
+    try {
+      await supabase.rpc('clear_patient_sensitive_nin', {
+        p_patient_id: patientId,
+      });
+    } catch {
+      // Non-fatal if patient had not been synced yet or migration pending
+    }
+  }
+}
+
 async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
   const nowIso = new Date().toISOString();
   const pendingBefore = await getOutboxSummaryCounts();
@@ -2365,6 +3865,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       pushedCount: 0,
       pulledCount: 0,
       conflictCount: pendingBefore.conflict,
+      ninConflicts: [],
       reconciledPatientIds: [],
       incomingReferrals: [],
       pendingOutboxCount: pendingBefore.pending,
@@ -2380,6 +3881,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       pushedCount: 0,
       pulledCount: 0,
       conflictCount: pendingBefore.conflict,
+      ninConflicts: [],
       reconciledPatientIds: [],
       incomingReferrals: [],
       pendingOutboxCount: pendingBefore.pending,
@@ -2399,6 +3901,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       pushedCount: 0,
       pulledCount: 0,
       conflictCount: pendingBefore.conflict,
+      ninConflicts: [],
       reconciledPatientIds: [],
       incomingReferrals: [],
       pendingOutboxCount: pendingBefore.pending,
@@ -2423,6 +3926,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       pushedCount: 0,
       pulledCount: 0,
       conflictCount: pendingBefore.conflict,
+      ninConflicts: [],
       reconciledPatientIds: [],
       incomingReferrals: [],
       pendingOutboxCount: pendingBefore.pending,
@@ -2440,6 +3944,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       pushedCount: 0,
       pulledCount: 0,
       conflictCount: pendingBefore.conflict,
+      ninConflicts: [],
       reconciledPatientIds: [],
       incomingReferrals: [],
       pendingOutboxCount: pendingBefore.pending,
@@ -2500,6 +4005,30 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
     }
   }
 
+  // Phase 1b: Recompute & push live facility health metrics for clinical staff
+  if (
+    profile.assigned_facility_id &&
+    ['oc', 'nurse', 'lab', 'pharm', 'asst'].includes(profile.role) &&
+    (profile.role === 'oc' || profile.perm_reports_dashboards)
+  ) {
+    try {
+      const computedMetrics = await computeFacilityMetricsFromSqlite(
+        profile.assigned_facility_id
+      );
+      if (computedMetrics && !computedMetrics.isSampleData) {
+        const pushedMetrics = await pushFacilityHealthMetricsToCloud(computedMetrics);
+        if (pushedMetrics) {
+          pushedCount += 1;
+        }
+      }
+    } catch (err) {
+      const classified = classifyError(err);
+      if (!lastPushError) {
+        lastPushError = classified.message;
+      }
+    }
+  }
+
   await saveSyncState({
     key: cursorKey,
     lastPushAt: new Date().toISOString(),
@@ -2507,7 +4036,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
     error: lastPushError,
   });
 
-  // Phase 2: Pull incremental changes from Supabase -> SQLite
+  // Phase 2: Pull incremental changes + scoped analytics/metrics/surveillance from Supabase -> SQLite
   let pulledCount = 0;
   let incomingReferrals: CloudSyncResult['incomingReferrals'] = [];
   let pullError: string | null = null;
@@ -2517,6 +4046,9 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       const pullRes = await pullIncrementalChangesForProfile(profile);
       pulledCount = pullRes.pulledCount;
       incomingReferrals = pullRes.incomingReferrals;
+
+      const analyticsPulled = await pullScopedAnalyticsAndRegistryFromCloud(profile);
+      pulledCount += analyticsPulled;
     } catch (err) {
       const classified = classifyError(err);
       pullError = classified.message;
@@ -2529,6 +4061,8 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
   }
 
   const finalCounts = await getOutboxSummaryCounts();
+  const ninConflicts =
+    finalCounts.conflict > 0 ? await listConflictedNinEntries().catch(() => []) : [];
   const combinedError = pullError || lastPushError || undefined;
 
   return {
@@ -2537,6 +4071,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
     pushedCount,
     pulledCount,
     conflictCount: finalCounts.conflict + newConflictCount,
+    ninConflicts,
     reconciledPatientIds,
     incomingReferrals,
     pendingOutboxCount: finalCounts.pending,
@@ -2569,6 +4104,10 @@ export function syncClinicalDataWithCloud(
         ...followUp,
         pushedCount: result.pushedCount + followUp.pushedCount,
         pulledCount: result.pulledCount + followUp.pulledCount,
+        ninConflicts:
+          followUp.ninConflicts.length > 0
+            ? followUp.ninConflicts
+            : result.ninConflicts,
         reconciledPatientIds: [
           ...result.reconciledPatientIds,
           ...followUp.reconciledPatientIds,
@@ -2588,3 +4127,170 @@ export function syncClinicalDataWithCloud(
 
   return inFlightSyncPromise;
 }
+
+export async function pushGlobalSystemSettingToCloud(
+  key: string,
+  value: unknown
+): Promise<{ synced: boolean; error?: string }> {
+  if (!isSupabaseConfigured || !supabase) return { synced: false };
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session?.user?.id) return { synced: false };
+
+    const nowIso = new Date().toISOString();
+    const { error } = await supabase.from('system_settings').upsert(
+      {
+        key,
+        value_json: value,
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
+    );
+    if (error) {
+      return { synced: false, error: error.message };
+    }
+    await outboxRepository.removeForEntity('system_settings', key);
+    return { synced: true };
+  } catch (err) {
+    return {
+      synced: false,
+      error:
+        err instanceof Error ? err.message : 'Unable to sync global system setting.',
+    };
+  }
+}
+
+export interface RealtimeChangeNotice {
+  table:
+    | 'system_settings'
+    | 'referrals'
+    | 'lab_orders'
+    | 'pharmacy_orders'
+    | 'surveillance_notifications'
+    | 'notifications';
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+  row: Record<string, unknown>;
+}
+
+export function subscribeCloudRealtimeChanges(options: {
+  facilityId?: string | null;
+  role: string;
+  onEvent: (notice: RealtimeChangeNotice) => void;
+}): () => void {
+  if (!isSupabaseConfigured || !supabase) {
+    return () => {};
+  }
+
+  const client = supabase;
+  const isClinical = ['oc', 'nurse', 'lab', 'pharm', 'asst'].includes(options.role);
+  const facId = options.facilityId?.trim() || '';
+  const channelName = `makset-rt-${options.role}-${facId || 'global'}-${Date.now()}`;
+
+  const channel = client
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'system_settings' },
+      (payload) => {
+        const row = (payload.new || payload.old || {}) as Record<string, unknown>;
+        options.onEvent({
+          table: 'system_settings',
+          eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+          row,
+        });
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'surveillance_notifications' },
+      (payload) => {
+        if (payload.eventType === 'DELETE') return;
+        const row = (payload.new || {}) as Record<string, unknown>;
+        options.onEvent({
+          table: 'surveillance_notifications',
+          eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+          row,
+        });
+      }
+    );
+
+  if (isClinical && facId) {
+    channel
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'referrals' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const row = (payload.new || {}) as Record<string, unknown>;
+          options.onEvent({
+            table: 'referrals',
+            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+            row,
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'lab_orders',
+          filter: `facility_id=eq.${facId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const row = (payload.new || {}) as Record<string, unknown>;
+          options.onEvent({
+            table: 'lab_orders',
+            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+            row,
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'pharmacy_orders',
+          filter: `facility_id=eq.${facId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const row = (payload.new || {}) as Record<string, unknown>;
+          options.onEvent({
+            table: 'pharmacy_orders',
+            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+            row,
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `facility_id=eq.${facId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const row = (payload.new || {}) as Record<string, unknown>;
+          options.onEvent({
+            table: 'notifications',
+            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+            row,
+          });
+        }
+      );
+  }
+
+  channel.subscribe();
+
+  return () => {
+    void client.removeChannel(channel);
+  };
+}
+

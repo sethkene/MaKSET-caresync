@@ -194,7 +194,7 @@ export const CaseInvestigationView: React.FC<CaseInvestigationViewProps> = ({
           className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] p-4 space-y-3"
         >
           <div className="text-xs font-bold text-[#13221A] dark:text-[#EAF2ED]">
-            Update Investigation Record (Frontend Demonstration)
+            Update Investigation Record
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div>

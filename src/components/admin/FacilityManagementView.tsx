@@ -7,6 +7,7 @@ import {
   Eye,
   Plus,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -30,8 +31,17 @@ interface FacilityManagementViewProps {
   onCreateFacility: (
     payload: Omit<Facility, 'id' | 'isSample'>
   ) => Promise<CreateFacilityOutcome> | CreateFacilityOutcome;
-  onUpdateFacility: (facilityId: string, updates: Partial<Facility>) => void;
-  onChangeFacilityStatus: (facilityId: string, status: FacilityStatus) => void;
+  onUpdateFacility: (
+    facilityId: string,
+    updates: Partial<Facility>
+  ) => Promise<CreateFacilityOutcome> | CreateFacilityOutcome;
+  onChangeFacilityStatus: (
+    facilityId: string,
+    status: FacilityStatus
+  ) => Promise<CreateFacilityOutcome> | CreateFacilityOutcome;
+  onDeleteFacility?: (
+    facilityId: string
+  ) => Promise<CreateFacilityOutcome> | CreateFacilityOutcome;
   onOpenFacilityDashboard: (facilityId: string) => void;
   onToast: (msg: string) => void;
 }
@@ -41,6 +51,7 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
   onCreateFacility,
   onUpdateFacility,
   onChangeFacilityStatus,
+  onDeleteFacility,
   onOpenFacilityDashboard,
   onToast,
 }) => {
@@ -55,6 +66,9 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [confirmDeleteFac, setConfirmDeleteFac] = useState<Facility | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [facName, setFacName] = useState('');
   const [facType, setFacType] = useState<FacilityType>('PHC');
@@ -200,15 +214,11 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       adminEmail: cleanAdminEmail || undefined,
     };
 
-    if (editingId) {
-      onUpdateFacility(editingId, payload);
-      setFormOpen(false);
-      return;
-    }
-
     setIsSubmitting(true);
     try {
-      const outcome = await onCreateFacility(payload);
+      const outcome = editingId
+        ? await onUpdateFacility(editingId, payload)
+        : await onCreateFacility(payload);
       if (outcome && !outcome.ok) {
         setFormError(outcome.error);
         onToast(outcome.error);
@@ -219,7 +229,9 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       const msg =
         err instanceof Error
           ? err.message
-          : 'Unable to register facility and send OC invitation.';
+          : editingId
+            ? 'Unable to save facility changes.'
+            : 'Unable to register facility and send OC invitation.';
       setFormError(msg);
       onToast(msg);
     } finally {
@@ -298,7 +310,9 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
             <select
               aria-label={`Operational status for ${fac.name}`}
               value={fac.status}
-              onChange={(e) => onChangeFacilityStatus(fac.id, e.target.value as FacilityStatus)}
+              onChange={(e) => {
+                void onChangeFacilityStatus(fac.id, e.target.value as FacilityStatus);
+              }}
               className={`min-h-[38px] rounded-xl border px-3 text-xs font-bold outline-none ${
                 fac.status === 'Active'
                   ? 'border-[#C6DED0] bg-[#E6F3EC] text-[#0B5D34] dark:border-[#254434] dark:bg-[#152A1F] dark:text-[#39C27A]'
@@ -321,6 +335,21 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
               <Edit3 className="h-3.5 w-3.5" />
               Edit
             </button>
+
+            {onDeleteFacility && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteError(null);
+                  setConfirmDeleteFac(fac);
+                }}
+                aria-label={`Archive ${fac.name}`}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-rose-200 dark:border-rose-900/60 px-3 text-xs font-semibold text-[#C62828] dark:text-rose-300 hover:bg-[#FDE4E4] dark:hover:bg-[#381B1B] whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Archive
+              </button>
+            )}
 
             <button
               type="button"
@@ -742,13 +771,92 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                 >
                   <Check className="h-4 w-4" />
                   {isSubmitting
-                    ? 'Registering & Sending Invite…'
+                    ? editingId
+                      ? 'Saving Changes…'
+                      : 'Registering & Sending Invite…'
                     : editingId
                       ? 'Save Changes'
                       : 'Register Facility'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteFac && onDeleteFacility && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                  Archive Facility Record?
+                </h3>
+                <p className="mt-1 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  <strong>{confirmDeleteFac.name}</strong> ({confirmDeleteFac.code}) will be soft-archived
+                  from active directories in SQLite and Supabase while preserving historical clinical audit trails.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setConfirmDeleteFac(null)}
+                aria-label="Close confirmation"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {deleteError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setConfirmDeleteFac(null)}
+                className="min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={async () => {
+                  if (isDeleting) return;
+                  setIsDeleting(true);
+                  setDeleteError(null);
+                  try {
+                    const res = await onDeleteFacility(confirmDeleteFac.id);
+                    if (res && !res.ok) {
+                      setDeleteError(res.error);
+                      onToast(res.error);
+                      return;
+                    }
+                    setConfirmDeleteFac(null);
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error ? err.message : 'Unable to archive facility.';
+                    setDeleteError(msg);
+                    onToast(msg);
+                  } finally {
+                    setIsDeleting(false);
+                  }
+                }}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#C62828] px-4 text-xs font-bold text-white hover:bg-[#A61E1E] disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isDeleting ? 'Archiving…' : 'Archive Facility'}
+              </button>
+            </div>
           </div>
         </div>
       )}

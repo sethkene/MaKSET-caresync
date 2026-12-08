@@ -32,7 +32,15 @@ interface FacilitySeedPayload {
 }
 
 interface ProvisionPayload {
-  action: 'provision' | 'set_status' | 'update_permissions' | 'sign_in';
+  action:
+    | 'provision'
+    | 'set_status'
+    | 'update_permissions'
+    | 'update_account'
+    | 'delete_account'
+    | 'resend_invite'
+    | 'reset_password'
+    | 'sign_in';
   identifier?: string;
   accountId?: string;
   staffCode?: string;
@@ -384,6 +392,10 @@ Deno.serve(async (req: Request) => {
       return jsonResponse(req, { error: 'Target user account not found in cloud registry' }, 404);
     }
 
+    if (targetAcc.id === callerAcc.id && nextStatus !== 'Active') {
+      return jsonResponse(req, { error: 'You cannot suspend or deactivate your own signed-in account.' }, 400);
+    }
+
     if (!isSupreme) {
       if (
         targetAcc.id === callerAcc.id ||
@@ -417,6 +429,248 @@ Deno.serve(async (req: Request) => {
     });
 
     return jsonResponse(req, { ok: true, accountId: targetAcc.id, status: nextStatus });
+  }
+
+  if (payload.action === 'update_account') {
+    if (!isSupreme) {
+      return jsonResponse(req, { error: 'Only Supreme Admin can edit administrative accounts.' }, 403);
+    }
+
+    const { data: targetAcc, error: targetErr } = await adminClient
+      .from('user_accounts')
+      .select(
+        'id, auth_user_id, full_name, username, contact_email, auth_login_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name'
+      )
+      .eq('id', payload.accountId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (targetErr || !targetAcc) {
+      return jsonResponse(req, { error: 'Target account not found in cloud registry.' }, 404);
+    }
+
+    const cleanFullName = (payload.fullName ?? targetAcc.full_name ?? '').trim();
+    const cleanUsername = (payload.username ?? targetAcc.username ?? '').trim().toLowerCase();
+    const nextRole = payload.role ?? targetAcc.role;
+    const nextStatus = payload.status ?? targetAcc.status;
+    const validRoles = [
+      'supreme_admin',
+      'lga_admin',
+      'state_admin',
+      'fmoh_admin',
+      'ncdc_admin',
+      'facility_admin',
+      'oc',
+      'nurse',
+      'lab',
+      'pharm',
+      'asst',
+    ];
+
+    if (!cleanFullName || !cleanUsername) {
+      return jsonResponse(req, { error: 'Full name and username are required.' }, 400);
+    }
+    if (!validRoles.includes(nextRole)) {
+      return jsonResponse(req, { error: 'Invalid target account role.' }, 400);
+    }
+    if (targetAcc.id === callerAcc.id && (nextRole !== callerAcc.role || nextStatus !== 'Active')) {
+      return jsonResponse(
+        req,
+        { error: 'You cannot demote or suspend your own active Supreme Admin account.' },
+        400
+      );
+    }
+
+    const cleanContactEmail =
+      payload.contactEmail !== undefined
+        ? (payload.contactEmail || '').trim().toLowerCase() || null
+        : targetAcc.contact_email;
+    const nextAuthEmail = (
+      payload.authLoginEmail?.trim().toLowerCase() ||
+      cleanContactEmail ||
+      targetAcc.auth_login_email ||
+      `${cleanUsername}@staff.makset.ng`
+    )
+      .trim()
+      .toLowerCase();
+
+    if (cleanContactEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanContactEmail)) {
+      return jsonResponse(req, { error: 'Enter a valid email address.' }, 400);
+    }
+
+    const escapedUsername = cleanUsername.replace(/([%_\\])/g, '\\$1');
+    const escapedEmail = nextAuthEmail.replace(/([%_\\])/g, '\\$1');
+
+    const [{ data: usernameConflict }, { data: emailConflict }] = await Promise.all([
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('username', escapedUsername)
+        .is('deleted_at', null)
+        .neq('id', targetAcc.id)
+        .limit(1)
+        .maybeSingle(),
+      adminClient
+        .from('user_accounts')
+        .select('id')
+        .ilike('auth_login_email', escapedEmail)
+        .is('deleted_at', null)
+        .neq('id', targetAcc.id)
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    if (usernameConflict) {
+      return jsonResponse(
+        req,
+        { error: `Username "@${cleanUsername}" is already used by another account.` },
+        409
+      );
+    }
+    if (emailConflict) {
+      return jsonResponse(
+        req,
+        { error: `Email "${nextAuthEmail}" is already assigned to another account.` },
+        409
+      );
+    }
+
+    const nextStateId =
+      payload.assignedStateId !== undefined ? payload.assignedStateId : targetAcc.assigned_state_id;
+    const nextLgaId =
+      payload.assignedLgaId !== undefined ? payload.assignedLgaId : targetAcc.assigned_lga_id;
+    const nextFacilityId =
+      payload.assignedFacilityId !== undefined
+        ? payload.assignedFacilityId
+        : targetAcc.assigned_facility_id;
+    const nextFacilityName =
+      payload.facilityName !== undefined ? payload.facilityName : targetAcc.facility_name;
+
+    if (targetAcc.auth_user_id) {
+      const authUpdate: {
+        email?: string;
+        email_confirm?: boolean;
+        password?: string;
+        ban_duration?: string;
+        user_metadata: Record<string, unknown>;
+      } = {
+        user_metadata: {
+          makset_account_id: targetAcc.id,
+          onboarding_role: nextRole,
+          assigned_facility_id: nextFacilityId,
+          full_name: cleanFullName,
+        },
+        ban_duration: nextStatus === 'Active' ? 'none' : '876000h',
+      };
+      if (nextAuthEmail && nextAuthEmail !== (targetAcc.auth_login_email || '').toLowerCase()) {
+        authUpdate.email = nextAuthEmail;
+        authUpdate.email_confirm = true;
+      }
+      if (payload.password && payload.password.trim().length >= 6) {
+        authUpdate.password = payload.password.trim();
+      }
+      const { error: authUpdErr } = await adminClient.auth.admin.updateUserById(
+        targetAcc.auth_user_id,
+        authUpdate
+      );
+      if (authUpdErr) {
+        return jsonResponse(
+          req,
+          { error: `Unable to update Supabase Auth account: ${authUpdErr.message}` },
+          400
+        );
+      }
+    }
+
+    const { error: updErr } = await adminClient
+      .from('user_accounts')
+      .update({
+        full_name: cleanFullName,
+        username: cleanUsername,
+        contact_email: cleanContactEmail,
+        auth_login_email: nextAuthEmail,
+        role: nextRole,
+        status: nextStatus,
+        assigned_state_id: nextStateId,
+        assigned_lga_id: nextLgaId,
+        assigned_facility_id: nextFacilityId,
+        facility_name: nextFacilityName || '',
+      })
+      .eq('id', targetAcc.id);
+
+    if (updErr) {
+      return jsonResponse(req, { error: updErr.message }, 400);
+    }
+
+    await adminClient.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_id: callerAcc.id,
+      actor_name: callerAcc.full_name,
+      facility_id: nextFacilityId,
+      action_type: 'UPDATE_ADMIN_ACCOUNT',
+      entity_table: 'user_accounts',
+      entity_id: targetAcc.id,
+      summary: `${callerAcc.full_name} updated account ${cleanFullName} (@${cleanUsername}, ${nextRole})`,
+    });
+
+    return jsonResponse(req, {
+      ok: true,
+      accountId: targetAcc.id,
+      authUserId: targetAcc.auth_user_id,
+      authLoginEmail: nextAuthEmail,
+    });
+  }
+
+  if (payload.action === 'delete_account') {
+    if (!isSupreme) {
+      return jsonResponse(req, { error: 'Only Supreme Admin can archive or delete accounts.' }, 403);
+    }
+    if (payload.accountId === callerAcc.id) {
+      return jsonResponse(req, { error: 'You cannot archive or delete your own signed-in account.' }, 400);
+    }
+
+    const { data: targetAcc } = await adminClient
+      .from('user_accounts')
+      .select('id, auth_user_id, full_name, username, assigned_facility_id')
+      .eq('id', payload.accountId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (!targetAcc) {
+      return jsonResponse(req, { ok: true, accountId: payload.accountId });
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: delErr } = await adminClient
+      .from('user_accounts')
+      .update({
+        status: 'Terminated',
+        deleted_at: nowIso,
+      })
+      .eq('id', targetAcc.id);
+
+    if (delErr) {
+      return jsonResponse(req, { error: delErr.message }, 400);
+    }
+
+    if (targetAcc.auth_user_id) {
+      await adminClient.auth.admin.updateUserById(targetAcc.auth_user_id, {
+        ban_duration: '876000h',
+      });
+    }
+
+    await adminClient.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_id: callerAcc.id,
+      actor_name: callerAcc.full_name,
+      facility_id: targetAcc.assigned_facility_id,
+      action_type: 'ARCHIVE_ACCOUNT',
+      entity_table: 'user_accounts',
+      entity_id: targetAcc.id,
+      summary: `${callerAcc.full_name} archived account ${targetAcc.full_name} (@${targetAcc.username})`,
+    });
+
+    return jsonResponse(req, { ok: true, accountId: targetAcc.id, deletedAt: nowIso });
   }
 
   if (payload.action === 'update_permissions') {
@@ -471,6 +725,272 @@ Deno.serve(async (req: Request) => {
     });
 
     return jsonResponse(req, { ok: true, accountId: targetAcc.id });
+  }
+
+  if (payload.action === 'resend_invite') {
+    const { data: targetAcc, error: targetErr } = await adminClient
+      .from('user_accounts')
+      .select(
+        'id, auth_user_id, staff_code, username, full_name, contact_email, auth_login_email, role, status, assigned_facility_id, invitation_status, onboarding_completed_at'
+      )
+      .eq('id', payload.accountId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (targetErr || !targetAcc) {
+      return jsonResponse(req, { error: 'Target account not found in cloud registry.' }, 404);
+    }
+
+    if (targetAcc.status !== 'Active') {
+      return jsonResponse(
+        req,
+        { error: `Cannot resend an invitation for a ${targetAcc.status} account. Activate the account first.` },
+        400
+      );
+    }
+
+    if (!isSupreme) {
+      if (
+        targetAcc.id === callerAcc.id ||
+        targetAcc.assigned_facility_id !== callerAcc.assigned_facility_id ||
+        !['nurse', 'lab', 'pharm', 'asst'].includes(targetAcc.role)
+      ) {
+        return jsonResponse(req, { error: 'Forbidden outside assigned facility staff scope.' }, 403);
+      }
+    }
+
+    const targetEmail = (targetAcc.contact_email || targetAcc.auth_login_email || '')
+      .trim()
+      .toLowerCase();
+
+    if (!isValidRealEmail(targetEmail)) {
+      return jsonResponse(
+        req,
+        { error: 'This account does not have a valid email address for invitation delivery.' },
+        400
+      );
+    }
+
+    const baseRedirect = resolveSafeInviteRedirect(req, payload.inviteRedirectTo);
+    const inviteMetadata = {
+      makset_account_id: targetAcc.id,
+      staff_code: targetAcc.staff_code || targetAcc.id,
+      onboarding_role: targetAcc.role,
+      assigned_facility_id: targetAcc.assigned_facility_id,
+      full_name: targetAcc.full_name,
+    };
+
+    let authUserId = targetAcc.auth_user_id || null;
+    let deliveryKind: 'invite' | 'recovery' = 'invite';
+
+    if (!targetAcc.onboarding_completed_at) {
+      const { data: inviteData, error: inviteErr } =
+        await adminClient.auth.admin.inviteUserByEmail(targetEmail, {
+          redirectTo: baseRedirect,
+          data: inviteMetadata,
+        });
+
+      if (!inviteErr && inviteData?.user) {
+        authUserId = inviteData.user.id;
+      } else if (
+        inviteErr &&
+        (inviteErr.message || '').toLowerCase().includes('already been registered')
+      ) {
+        // User already exists in Supabase Auth; update metadata and send a fresh recovery/setup email link
+        if (authUserId) {
+          await adminClient.auth.admin.updateUserById(authUserId, {
+            user_metadata: inviteMetadata,
+          });
+        }
+        const recoveryRedirect = baseRedirect
+          ? `${baseRedirect}${baseRedirect.includes('?') ? '&' : '?'}flow=recovery`
+          : undefined;
+        const authClient = createClient(supabaseUrl, anonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { error: recErr } = await authClient.auth.resetPasswordForEmail(targetEmail, {
+          redirectTo: recoveryRedirect,
+        });
+        if (recErr) {
+          return jsonResponse(req, { error: formatInviteErrorMessage(recErr.message) }, 400);
+        }
+        deliveryKind = 'recovery';
+      } else {
+        return jsonResponse(req, { error: formatInviteErrorMessage(inviteErr?.message) }, 400);
+      }
+    } else {
+      // Account has already completed onboarding; send a password recovery email link
+      const recoveryRedirect = baseRedirect
+        ? `${baseRedirect}${baseRedirect.includes('?') ? '&' : '?'}flow=recovery`
+        : undefined;
+      const authClient = createClient(supabaseUrl, anonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { error: recErr } = await authClient.auth.resetPasswordForEmail(targetEmail, {
+        redirectTo: recoveryRedirect,
+      });
+      if (recErr) {
+        return jsonResponse(req, { error: formatInviteErrorMessage(recErr.message) }, 400);
+      }
+      deliveryKind = 'recovery';
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextInvStatus = targetAcc.onboarding_completed_at ? targetAcc.invitation_status : 'invited';
+    await adminClient
+      .from('user_accounts')
+      .update({
+        auth_user_id: authUserId,
+        auth_login_email: targetEmail,
+        invitation_status: nextInvStatus,
+        invited_at: nowIso,
+        must_change_password: true,
+      })
+      .eq('id', targetAcc.id);
+
+    await adminClient.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_id: callerAcc.id,
+      actor_name: callerAcc.full_name,
+      facility_id: targetAcc.assigned_facility_id,
+      action_type: 'RESEND_STAFF_INVITE',
+      entity_table: 'user_accounts',
+      entity_id: targetAcc.id,
+      summary: `${callerAcc.full_name} resent ${deliveryKind === 'invite' ? 'onboarding invitation' : 'account recovery link'} to ${targetAcc.full_name}`,
+    });
+
+    return jsonResponse(req, {
+      ok: true,
+      accountId: targetAcc.id,
+      authUserId,
+      authLoginEmail: targetEmail,
+      invitationStatus: nextInvStatus,
+      invitedAt: nowIso,
+      mustChangePassword: true,
+      deliveryKind,
+    });
+  }
+
+  if (payload.action === 'reset_password') {
+    const cleanPassword = (payload.password || '').trim();
+    if (cleanPassword.length < 6) {
+      return jsonResponse(
+        req,
+        { error: 'Temporary password must be at least 6 characters.' },
+        400
+      );
+    }
+
+    const { data: targetAcc, error: targetErr } = await adminClient
+      .from('user_accounts')
+      .select(
+        'id, auth_user_id, staff_code, username, full_name, contact_email, auth_login_email, role, status, assigned_facility_id'
+      )
+      .eq('id', payload.accountId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (targetErr || !targetAcc) {
+      return jsonResponse(req, { error: 'Target account not found in cloud registry.' }, 404);
+    }
+
+    if (targetAcc.status !== 'Active') {
+      return jsonResponse(
+        req,
+        { error: `Cannot reset password for a ${targetAcc.status} account. Activate the account first.` },
+        400
+      );
+    }
+
+    if (!isSupreme) {
+      if (
+        targetAcc.id === callerAcc.id ||
+        targetAcc.assigned_facility_id !== callerAcc.assigned_facility_id ||
+        !['nurse', 'lab', 'pharm', 'asst'].includes(targetAcc.role)
+      ) {
+        return jsonResponse(req, { error: 'Forbidden outside assigned facility staff scope.' }, 403);
+      }
+    }
+
+    let authUserId = targetAcc.auth_user_id || null;
+    const authEmail = (
+      targetAcc.auth_login_email ||
+      targetAcc.contact_email ||
+      `${(targetAcc.username || targetAcc.id).toLowerCase()}@staff.makset.ng`
+    )
+      .trim()
+      .toLowerCase();
+
+    if (authUserId) {
+      const { error: updAuthErr } = await adminClient.auth.admin.updateUserById(authUserId, {
+        password: cleanPassword,
+        email_confirm: true,
+        ban_duration: 'none',
+      });
+      if (updAuthErr) {
+        return jsonResponse(
+          req,
+          { error: `Unable to reset password in Supabase Auth: ${updAuthErr.message}` },
+          400
+        );
+      }
+    } else {
+      const { data: createdAuth, error: createErr } = await adminClient.auth.admin.createUser({
+        email: authEmail,
+        password: cleanPassword,
+        email_confirm: true,
+        user_metadata: {
+          makset_account_id: targetAcc.id,
+          staff_code: targetAcc.staff_code || targetAcc.id,
+          onboarding_role: targetAcc.role,
+          assigned_facility_id: targetAcc.assigned_facility_id,
+          full_name: targetAcc.full_name,
+        },
+      });
+      if (createErr || !createdAuth?.user) {
+        return jsonResponse(
+          req,
+          { error: createErr?.message || 'Unable to provision auth user for password reset.' },
+          400
+        );
+      }
+      authUserId = createdAuth.user.id;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: dbErr } = await adminClient
+      .from('user_accounts')
+      .update({
+        auth_user_id: authUserId,
+        auth_login_email: authEmail,
+        must_change_password: true,
+        password_updated_at: nowIso,
+      })
+      .eq('id', targetAcc.id);
+
+    if (dbErr) {
+      return jsonResponse(req, { error: dbErr.message }, 400);
+    }
+
+    await adminClient.from('audit_logs').insert({
+      id: crypto.randomUUID(),
+      actor_id: callerAcc.id,
+      actor_name: callerAcc.full_name,
+      facility_id: targetAcc.assigned_facility_id,
+      action_type: 'ADMIN_RESET_PASSWORD',
+      entity_table: 'user_accounts',
+      entity_id: targetAcc.id,
+      summary: `${callerAcc.full_name} issued a temporary password reset for ${targetAcc.full_name} (password change required on next sign-in)`,
+    });
+
+    return jsonResponse(req, {
+      ok: true,
+      accountId: targetAcc.id,
+      authUserId,
+      authLoginEmail: authEmail,
+      mustChangePassword: true,
+      passwordUpdatedAt: nowIso,
+    });
   }
 
   if (payload.action === 'provision') {
@@ -553,6 +1073,7 @@ Deno.serve(async (req: Request) => {
         .from('user_accounts')
         .select('id')
         .ilike('username', escapedUsername)
+        .is('deleted_at', null)
         .neq('id', payload.accountId)
         .limit(1)
         .maybeSingle(),
@@ -560,6 +1081,7 @@ Deno.serve(async (req: Request) => {
         .from('user_accounts')
         .select('id')
         .ilike('staff_code', escapedStaffCode)
+        .is('deleted_at', null)
         .neq('id', payload.accountId)
         .limit(1)
         .maybeSingle(),
@@ -685,6 +1207,7 @@ Deno.serve(async (req: Request) => {
         .from('facilities')
         .select('id, name')
         .eq('code', cleanFacCode)
+        .is('deleted_at', null)
         .neq('id', payload.facilityRecord.id)
         .limit(1)
         .maybeSingle();

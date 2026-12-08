@@ -115,6 +115,64 @@ export const outboxRepository = {
     );
   },
 
+  async removeById(id: number): Promise<void> {
+    await sqliteClient.run(`DELETE FROM local_sync_outbox WHERE id = ?;`, [id]);
+  },
+
+  async removeForEntity(
+    entityTable: string,
+    entityId: string,
+    operation?: OutboxEntry['operation']
+  ): Promise<void> {
+    if (operation) {
+      await sqliteClient.run(
+        `DELETE FROM local_sync_outbox WHERE entity_table = ? AND entity_id = ? AND operation = ?;`,
+        [entityTable, entityId, operation]
+      );
+      return;
+    }
+    await sqliteClient.run(
+      `DELETE FROM local_sync_outbox WHERE entity_table = ? AND entity_id = ?;`,
+      [entityTable, entityId]
+    );
+  },
+
+  async resetConflictToPending(id: number): Promise<void> {
+    await sqliteClient.run(
+      `UPDATE local_sync_outbox
+         SET status = 'pending',
+             retry_count = 0,
+             next_retry_at = NULL,
+             last_error = NULL,
+             updated_at = ?
+       WHERE id = ?;`,
+      [new Date().toISOString(), id]
+    );
+  },
+
+  async listIssues(): Promise<OutboxEntry[]> {
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT * FROM local_sync_outbox
+       WHERE status IN ('conflict', 'failed')
+       ORDER BY updated_at DESC, id DESC;`
+    );
+    return rows.map(mapOutboxRow);
+  },
+
+  async resetAllIssuesToPending(): Promise<number> {
+    const res = await sqliteClient.run(
+      `UPDATE local_sync_outbox
+         SET status = 'pending',
+             retry_count = 0,
+             next_retry_at = NULL,
+             last_error = NULL,
+             updated_at = ?
+       WHERE status IN ('conflict', 'failed');`,
+      [new Date().toISOString()]
+    );
+    return res.changes?.changes ?? 0;
+  },
+
   async getCounts(): Promise<{ pending: number; conflict: number; failed: number }> {
     const rows = await sqliteClient.query<{ status: OutboxStatus; cnt: number }>(
       `SELECT status, COUNT(*) AS cnt FROM local_sync_outbox GROUP BY status;`

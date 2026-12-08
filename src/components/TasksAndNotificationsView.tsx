@@ -18,11 +18,24 @@ export const TasksView: React.FC<TasksViewProps> = ({
   onOpenLabTask,
   onOpenPharmTask,
 }) => {
-  const showLab = state.effectiveRole !== 'pharm';
-  const showPharm = state.effectiveRole !== 'lab';
+  const perms = state.activePermissions;
+  const showLab = perms.laboratory && state.effectiveRole !== 'pharm';
+  const showPharm = perms.pharmacy && state.effectiveRole !== 'lab';
+
+  if (!showLab && !showPharm) {
+    return (
+      <div className="max-w-xl rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 text-sm text-[#5D6E64] dark:text-[#98AEA1]">
+        Task queues are restricted to Laboratory and Pharmacy staff.
+      </div>
+    );
+  }
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+    <div
+      className={
+        showLab && showPharm ? 'grid grid-cols-1 gap-6 lg:grid-cols-2' : 'max-w-2xl space-y-6'
+      }
+    >
       {showLab && (
         <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3">
           <div className="flex items-center justify-between">

@@ -325,7 +325,8 @@ export const adminGeoRepository = {
 
       await tx.run(
         `UPDATE facilities
-           SET name = ?,
+           SET code = ?,
+               name = ?,
                type = ?,
                custom_type_label = ?,
                state_id = ?,
@@ -341,6 +342,7 @@ export const adminGeoRepository = {
                sync_version = ?
          WHERE id = ?;`,
         [
+          updates.code ?? String(cur.code),
           updates.name ?? String(cur.name),
           updates.type ?? String(cur.type),
           updates.customTypeLabel !== undefined ? updates.customTypeLabel : cur.custom_type_label,
@@ -358,6 +360,27 @@ export const adminGeoRepository = {
           facilityId,
         ]
       );
+
+      if (updates.name && updates.name !== String(cur.name)) {
+        await tx.run(
+          `UPDATE user_accounts_cache
+              SET facility_name = ?,
+                  client_updated_at = ?
+            WHERE assigned_facility_id = ?;`,
+          [updates.name, now, facilityId]
+        );
+      }
+
+      if (updates.status) {
+        const nextPct = updates.status === 'Active' ? 100 : 0;
+        await tx.run(
+          `UPDATE facility_health_metrics
+              SET reporting_performance_pct = ?,
+                  updated_at = ?
+            WHERE facility_id = ?;`,
+          [nextPct, now, facilityId]
+        );
+      }
 
       await enqueueOutboxMutation(tx, {
         entityTable: 'facilities',
@@ -396,6 +419,66 @@ export const adminGeoRepository = {
     await this.updateFacility(facilityId, { status }, actor);
   },
 
+  async softDeleteFacility(
+    facilityId: string,
+    actor: { actorId?: string; actorName: string },
+    options?: { enqueueSync?: boolean }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      const existing = await tx.query<Record<string, unknown>>(
+        `SELECT id, name, sync_version FROM facilities WHERE id = ? LIMIT 1;`,
+        [facilityId]
+      );
+      if (existing.length === 0) return;
+      const cur = existing[0];
+
+      await tx.run(
+        `UPDATE facilities
+            SET deleted_at = ?,
+                client_updated_at = ?,
+                sync_version = ?
+          WHERE id = ?;`,
+        [now, now, Number(cur.sync_version ?? 1) + 1, facilityId]
+      );
+
+      await tx.run(
+        `DELETE FROM local_sync_outbox
+          WHERE entity_table = 'facilities' AND entity_id = ?;`,
+        [facilityId]
+      );
+
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'facilities',
+          entityId: facilityId,
+          operation: 'delete',
+          payload: {
+            id: facilityId,
+            deleted_at: now,
+            client_updated_at: now,
+          },
+          baseSyncVersion: Number(cur.sync_version ?? 1),
+          dependencyTier: 1,
+        });
+      }
+
+      await insertAuditLogTx(
+        tx,
+        {
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          facilityId,
+          actionType: 'ARCHIVE_FACILITY',
+          entityTable: 'facilities',
+          entityId: facilityId,
+          summary: `${actor.actorName} archived facility ${String(cur.name)}`,
+        },
+        true
+      );
+    });
+  },
+
   async getDeviceConfig(): Promise<FacilityConfig | null> {
     const rows = await sqliteClient.query<Record<string, unknown>>(
       `SELECT * FROM device_config WHERE id = 'primary' LIMIT 1;`
@@ -420,7 +503,12 @@ export const adminGeoRepository = {
   async saveDeviceConfig(
     config: FacilityConfig,
     actor?: { actorId?: string; actorName: string },
-    facilityMeta?: { facility?: Facility; state?: StateRecord; lga?: LgaRecord }
+    facilityMeta?: {
+      facility?: Facility;
+      state?: StateRecord;
+      lga?: LgaRecord;
+      enqueueSync?: boolean;
+    }
   ): Promise<void> {
     const now = new Date().toISOString();
     const deviceFingerprint = await platformKeyProvider.getOrCreateDeviceFingerprint();
@@ -509,6 +597,24 @@ export const adminGeoRepository = {
         ]
       );
 
+      if (facilityMeta?.enqueueSync !== false) {
+        await tx.run(
+          `DELETE FROM local_sync_outbox WHERE entity_table = 'device_config' AND entity_id = 'primary' AND status = 'pending';`
+        );
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'device_config',
+          entityId: 'primary',
+          operation: 'upsert',
+          payload: {
+            deviceFingerprint,
+            facilityId: verifiedFacilityId,
+            configured: Boolean(config.configured),
+            updatedAt: now,
+          },
+          dependencyTier: 2,
+        });
+      }
+
       if (actor) {
         await insertAuditLogTx(
           tx,
@@ -573,6 +679,38 @@ export const adminGeoRepository = {
          updated_at = excluded.updated_at;`,
       [key, JSON.stringify(value), now]
     );
+  },
+
+  async setGlobalSetting(
+    key: string,
+    value: unknown,
+    options?: { enqueueSync?: boolean }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO system_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at;`,
+        [key, JSON.stringify(value), now]
+      );
+
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'system_settings',
+          entityId: key,
+          operation: 'upsert',
+          payload: {
+            key,
+            value_json: value,
+            updated_at: now,
+          },
+          dependencyTier: 1,
+        });
+      }
+    });
   },
 
   async getFacilityMetrics(facilityId?: string): Promise<FacilityHealthMetrics[]> {

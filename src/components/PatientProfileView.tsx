@@ -11,15 +11,18 @@ import {
   FlaskConical,
   HeartHandshake,
   History,
+  Loader2,
   Pencil,
   Pill,
   Printer,
   Scale,
   Share2,
+  ShieldAlert,
   Stethoscope,
   Syringe,
   X,
 } from 'lucide-react';
+import type { NinConflictMatch } from '../services/cloudSyncService';
 import {
   CareSyncState,
   Encounter,
@@ -174,7 +177,18 @@ interface PatientProfileViewProps {
   onTabChange: (tab: ProfileTab) => void;
   onNavigate: (route: ScreenRoute) => void;
   onContinueEncounter: (encounterUid: string) => void;
-  onUpdatePatientNin: (patientId: string, nin: string) => boolean;
+  onUpdatePatientNin: (patientId: string, nin: string) => Promise<boolean> | boolean;
+  onCheckNinConflict?: (
+    rawNin: string,
+    excludePatientId: string
+  ) => Promise<{
+    conflict: boolean;
+    source?: 'local' | 'cloud';
+    match: NinConflictMatch | null;
+    checkedCloud: boolean;
+  }>;
+  onOpenRemoteMatchedPatient?: (match: NinConflictMatch) => Promise<void> | void;
+  onOpenLocalPatient?: (patientId: string) => void;
 }
 
 export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
@@ -186,15 +200,25 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
   onNavigate,
   onContinueEncounter,
   onUpdatePatientNin,
+  onCheckNinConflict,
+  onOpenRemoteMatchedPatient,
+  onOpenLocalPatient,
 }) => {
   const [showFullNin, setShowFullNin] = useState(false);
   const [editingNin, setEditingNin] = useState(false);
   const [ninInput, setNinInput] = useState('');
+  const [checkingNin, setCheckingNin] = useState(false);
+  const [savingNin, setSavingNin] = useState(false);
+  const [ninConflict, setNinConflict] = useState<{
+    source?: 'local' | 'cloud';
+    match: NinConflictMatch | null;
+  } | null>(null);
 
   useEffect(() => {
     setShowFullNin(false);
     setEditingNin(false);
     setNinInput(patient.nin || '');
+    setNinConflict(null);
   }, [patient.id, patient.nin]);
 
   const patientEncounters = state.encounters
@@ -207,21 +231,53 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
   const emergencyReason = state.emergencyOverrides[patient.id];
   const cleanNinInput = normalizeNin(ninInput);
 
+  useEffect(() => {
+    if (!editingNin || !onCheckNinConflict || cleanNinInput.length !== 11 || cleanNinInput === patient.nin) {
+      setNinConflict(null);
+      setCheckingNin(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingNin(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await onCheckNinConflict(cleanNinInput, patient.id);
+        if (!cancelled) {
+          setNinConflict(res.conflict ? { source: res.source, match: res.match } : null);
+        }
+      } catch {
+        if (!cancelled) setNinConflict(null);
+      } finally {
+        if (!cancelled) setCheckingNin(false);
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [cleanNinInput, editingNin, onCheckNinConflict, patient.id, patient.nin]);
+
   const handleOpenNinEditor = () => {
     setNinInput(patient.nin || '');
+    setNinConflict(null);
     setEditingNin(true);
   };
 
-  const handleSaveNin = (e: React.FormEvent) => {
+  const handleSaveNin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isValidNin(cleanNinInput)) {
-      onUpdatePatientNin(patient.id, cleanNinInput);
-      return;
-    }
-    const ok = onUpdatePatientNin(patient.id, cleanNinInput);
-    if (ok) {
-      setEditingNin(false);
-      setShowFullNin(false);
+    if (savingNin) return;
+    setSavingNin(true);
+    try {
+      const ok = await onUpdatePatientNin(patient.id, cleanNinInput);
+      if (ok) {
+        setEditingNin(false);
+        setShowFullNin(false);
+        setNinConflict(null);
+      }
+    } finally {
+      setSavingNin(false);
     }
   };
 
@@ -364,22 +420,59 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
               <div className="flex gap-2">
                 <button
                   type="submit"
-                  className="min-h-[42px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap"
+                  disabled={savingNin || checkingNin || Boolean(ninConflict)}
+                  className="min-h-[42px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap disabled:opacity-60"
                 >
-                  Save NIN
+                  {savingNin ? 'Checking & Saving…' : 'Save NIN'}
                 </button>
                 <button
                   type="button"
+                  disabled={savingNin}
                   onClick={() => {
                     setEditingNin(false);
                     setNinInput(patient.nin || '');
+                    setNinConflict(null);
                   }}
-                  className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3.5 text-xs font-semibold hover:bg-white dark:hover:bg-[#15221B]"
+                  className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3.5 text-xs font-semibold hover:bg-white dark:hover:bg-[#15221B] disabled:opacity-50"
                 >
                   Cancel
                 </button>
               </div>
             </div>
+            {checkingNin && (
+              <div className="flex items-center gap-2 text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0B5D34] dark:text-[#39C27A]" />
+                <span>Checking NIN blind hash across facilities…</span>
+              </div>
+            )}
+            {ninConflict && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-rose-300 dark:border-rose-800 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs text-[#9B1C1C] dark:text-rose-200">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>NIN belongs to another patient:</strong>{' '}
+                    {ninConflict.match
+                      ? `${ninConflict.match.fullName} (ID ${ninConflict.match.shortId}) · ${ninConflict.match.originFacilityName}`
+                      : 'Already registered to another patient record in MaKSET.'}
+                  </div>
+                </div>
+                {ninConflict.match && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (ninConflict.source === 'cloud' && onOpenRemoteMatchedPatient) {
+                        void onOpenRemoteMatchedPatient(ninConflict.match!);
+                      } else if (onOpenLocalPatient) {
+                        onOpenLocalPatient(ninConflict.match!.id);
+                      }
+                    }}
+                    className="min-h-[34px] rounded-lg bg-[#9B1C1C] px-3 text-xs font-bold text-white whitespace-nowrap shrink-0"
+                  >
+                    Open Matched Record
+                  </button>
+                )}
+              </div>
+            )}
             <p className="text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
               Stored with masked privacy protection on the patient profile. External NIMC verification remains inactive pending formal authorization.
             </p>

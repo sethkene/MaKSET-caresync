@@ -1,18 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   Building2,
+  CheckCircle2,
   Eye,
   EyeOff,
   Globe,
-  HelpCircle,
   KeyRound,
+  Mail,
   Moon,
   ShieldCheck,
   Sun,
-  X,
 } from 'lucide-react';
-import { ROLE_LABELS } from '../data/initialData';
 import {
   AdminAccount,
   Facility,
@@ -27,6 +27,7 @@ export interface PendingPasswordSetup {
   staffName: string;
   usernameOrCode: string;
   facilityName: string;
+  mode?: 'first_login' | 'recovery';
 }
 
 interface LoginScreenProps {
@@ -40,6 +41,9 @@ interface LoginScreenProps {
   pendingPasswordSetup?: PendingPasswordSetup | null;
   onToggleDark: () => void;
   onSignIn: (username: string, password: string) => void | Promise<void>;
+  onRequestPasswordReset?: (
+    email: string
+  ) => Promise<{ ok: true; message: string } | { ok: false; error: string }>;
   onCompletePendingPassword?: (payload: {
     newPassword: string;
     confirmPassword: string;
@@ -60,6 +64,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   pendingPasswordSetup,
   onToggleDark,
   onSignIn,
+  onRequestPasswordReset,
   onCompletePendingPassword,
   onCancelPendingPassword,
   onOpenOnboarding,
@@ -72,8 +77,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [confirmPass, setConfirmPass] = useState('');
   const [passError, setPassError] = useState<string | null>(null);
   const [language, setLanguage] = useState('English');
-  const [guideOpen, setGuideOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
 
   const assignmentPreview = useMemo(() => {
     const rawQ = username.trim().toLowerCase();
@@ -360,11 +369,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <div className="space-y-1">
                 <div className="flex items-center gap-2 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
                   <KeyRound className="h-4 w-4" />
-                  <span>Set Your Personal Password</span>
+                  <span>
+                    {pendingPasswordSetup.mode === 'recovery'
+                      ? 'Reset Your Password'
+                      : 'Set Your Personal Password'}
+                  </span>
                 </div>
                 <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                  Welcome, <strong>{pendingPasswordSetup.staffName}</strong>. Please replace your
-                  initial password before accessing <strong>{pendingPasswordSetup.facilityName}</strong>.
+                  {pendingPasswordSetup.mode === 'recovery' ? (
+                    <>
+                      Resetting password for <strong>{pendingPasswordSetup.staffName}</strong>.
+                      Choose a new personal password (minimum 8 characters), then sign in.
+                    </>
+                  ) : (
+                    <>
+                      Welcome, <strong>{pendingPasswordSetup.staffName}</strong>. Please replace
+                      your initial password before accessing{' '}
+                      <strong>{pendingPasswordSetup.facilityName}</strong>.
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -436,7 +459,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   disabled={isSubmitting}
                   className="w-full min-h-[48px] rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition whitespace-nowrap disabled:opacity-60"
                 >
-                  {isSubmitting ? 'Saving Password…' : 'Update Password & Continue'}
+                  {isSubmitting
+                    ? 'Saving Password…'
+                    : pendingPasswordSetup.mode === 'recovery'
+                      ? 'Save New Password'
+                      : 'Update Password & Continue'}
                 </button>
                 {onCancelPendingPassword && (
                   <button
@@ -444,9 +471,111 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     onClick={onCancelPendingPassword}
                     className="w-full min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
                   >
-                    Cancel &amp; Use Another Account
+                    {pendingPasswordSetup.mode === 'recovery'
+                      ? 'Cancel & Return to Sign In'
+                      : 'Cancel & Use Another Account'}
                   </button>
                 )}
+              </div>
+            </form>
+          ) : forgotOpen && onRequestPasswordReset ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (resetBusy) return;
+                const cleanEmail = resetEmail.trim().toLowerCase();
+                if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+                  setResetError('Enter the email address registered on your MaKSET account.');
+                  return;
+                }
+                setResetBusy(true);
+                setResetError(null);
+                setResetMessage(null);
+                try {
+                  const res = await onRequestPasswordReset(cleanEmail);
+                  if (!res.ok) {
+                    setResetError(res.error);
+                  } else {
+                    setResetMessage(res.message);
+                  }
+                } finally {
+                  setResetBusy(false);
+                }
+              }}
+              className="space-y-4 rounded-2xl border border-[#C6DED0] dark:border-[#254434] bg-white dark:bg-[#15221B] p-5"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                  <Mail className="h-4 w-4" />
+                  <span>Reset Your Password</span>
+                </div>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  Enter your registered account email address. If it matches an active MaKSET
+                  account, a password recovery link will be sent to your inbox.
+                </p>
+              </div>
+
+              {resetError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{resetError}</span>
+                </div>
+              )}
+
+              {resetMessage && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A]"
+                >
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{resetMessage}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="lg_reset_email"
+                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  Registered Email Address
+                </label>
+                <input
+                  id="lg_reset_email"
+                  type="email"
+                  autoComplete="email"
+                  value={resetEmail}
+                  onChange={(e) => {
+                    setResetEmail(e.target.value);
+                    if (resetError) setResetError(null);
+                  }}
+                  placeholder="name@facility.ng"
+                  className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
+                />
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="submit"
+                  disabled={resetBusy}
+                  className="w-full min-h-[48px] rounded-xl bg-[#0B5D34] px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-[#094D2B] active:scale-[0.99] transition whitespace-nowrap disabled:opacity-60"
+                >
+                  {resetBusy ? 'Sending Recovery Link…' : 'Send Password Recovery Link'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotOpen(false);
+                    setResetError(null);
+                    setResetMessage(null);
+                  }}
+                  className="inline-flex w-full min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back to sign in
+                </button>
               </div>
             </form>
           ) : (
@@ -456,7 +585,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   htmlFor="lg_user"
                   className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
                 >
-                  Username or Staff ID
+                  Username, Email, or Staff ID
                 </label>
                 <input
                   id="lg_user"
@@ -464,18 +593,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Enter username or staff ID"
+                  placeholder="Enter username, email, or staff ID"
                   className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3.5 py-2.5 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
                 />
               </div>
 
               <div>
-                <label
-                  htmlFor="lg_pass"
-                  className="mb-1.5 block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
-                >
-                  Password
-                </label>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="lg_pass"
+                    className="block text-xs font-semibold text-[#4C6155] dark:text-[#98AEA1]"
+                  >
+                    Password
+                  </label>
+                  {onRequestPasswordReset && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetError(null);
+                        setResetMessage(null);
+                        if (username.includes('@')) {
+                          setResetEmail(username.trim());
+                        }
+                        setForgotOpen(true);
+                      }}
+                      className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
                 <div className="relative">
                   <input
                     id="lg_pass"
@@ -510,136 +657,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
         <div className="flex flex-col items-center gap-1.5 text-center text-xs text-[#6B7C72] dark:text-[#84998D]">
           <span>MaKSET · Offline-first Clinical &amp; Health Administration System</span>
-          <button
-            type="button"
-            onClick={() => setGuideOpen(true)}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A] hover:underline"
-          >
-            <HelpCircle className="h-3.5 w-3.5" />
-            Demonstration login accounts
-          </button>
         </div>
       </div>
-
-      {guideOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                  Frontend Demonstration Accounts
-                </h3>
-                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                  Frontend demonstration only — production authentication will connect to MTN Cloud.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setGuideOpen(false)}
-                aria-label="Close demonstration accounts"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <div className="mb-1.5 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                  Administrative Roles
-                </div>
-                <div className="divide-y divide-[#EEF3F0] dark:divide-[#223229] rounded-xl border border-[#D9E3DD] dark:border-[#24352B]">
-                  {adminAccounts.map((acc) => (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      onClick={() => {
-                        setUsername(acc.username);
-                        setPassword(acc.password || 'password');
-                        setGuideOpen(false);
-                      }}
-                      className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
-                    >
-                      <div>
-                        <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                          {ROLE_LABELS[acc.role]}
-                        </div>
-                        <div className="text-[#5D6E64] dark:text-[#98AEA1]">{acc.name}</div>
-                      </div>
-                      <span className="font-mono-tabular font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                        {acc.role === 'supreme_admin' ? `admin / @${acc.username}` : `@${acc.username}`}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1.5 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                  {facilityConfig.configured
-                    ? `Facility Clinical Staff (${facilityConfig.name})`
-                    : 'Facility Clinical Staff (Requires Facility Onboarding)'}
-                </div>
-                {!facilityConfig.configured ? (
-                  <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] p-3 text-[#5D6E64] dark:text-[#98AEA1] space-y-2">
-                    <p>
-                      This device has not completed first-time facility configuration yet. Verify a
-                      registered staff email and full name on the Facility Configuration screen
-                      first.
-                    </p>
-                    {onOpenOnboarding && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setGuideOpen(false);
-                          onOpenOnboarding();
-                        }}
-                        className="min-h-[34px] rounded-lg bg-[#0B5D34] px-3 text-xs font-bold text-white"
-                      >
-                        Go to Facility Configuration
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-[#EEF3F0] dark:divide-[#223229] rounded-xl border border-[#D9E3DD] dark:border-[#24352B]">
-                    {staffList
-                      .filter(
-                        (stf) =>
-                          stf.facilityId === facilityConfig.facilityId ||
-                          stf.fac === facilityConfig.name
-                      )
-                      .slice(0, 5)
-                      .map((stf) => (
-                        <button
-                          key={stf.id}
-                          type="button"
-                          onClick={() => {
-                            setUsername(stf.username);
-                            setPassword(stf.password || 'password');
-                            setGuideOpen(false);
-                          }}
-                          className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
-                        >
-                          <div>
-                            <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                              {stf.name}
-                            </div>
-                            <div className="text-[#5D6E64] dark:text-[#98AEA1]">
-                              {ROLE_LABELS[stf.role]} · {stf.fac}
-                            </div>
-                          </div>
-                          <span className="font-mono-tabular font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                            @{stf.username}
-                          </span>
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

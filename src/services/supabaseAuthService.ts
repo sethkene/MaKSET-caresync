@@ -1,5 +1,6 @@
 import { defaultPermissionsForRole, isAdminRole } from '../data/initialData';
 import { platformKeyProvider } from '../db/platformKeyProvider';
+import { sqliteClient } from '../db/sqliteClient';
 import {
   createEphemeralSupabaseClient,
   isSupabaseConfigured,
@@ -14,6 +15,7 @@ import {
   type CachedUserAccount,
   type InvitationStatus,
 } from '../repositories/authCacheRepository';
+import { getInviteRedirectUrl } from '../utils/mobile';
 import type {
   AccessPermissions,
   AdminAccount,
@@ -23,11 +25,15 @@ import type {
   EffectiveRole,
   Facility,
   FacilityConfig,
+  FacilityHealthMetrics,
   FacilityType,
+  InvestigationStatus,
   LgaRecord,
   StaffMember,
   StaffStatus,
   StateRecord,
+  SurveillanceCaseClassification,
+  SurveillanceNotification,
 } from '../types/caresync';
 
 export interface InviteSessionContext {
@@ -80,8 +86,11 @@ export interface AuthenticatedSessionPayload {
   resolvedFacility?: Facility;
   resolvedFacilityConfig?: FacilityConfig;
   syncedFacilities?: Facility[];
+  syncedFacilityMetrics?: Record<string, FacilityHealthMetrics>;
+  syncedSurveillance?: SurveillanceNotification[];
   syncedStaffList?: StaffMember[];
   syncedAdminAccounts?: AdminAccount[];
+  cloudHydrated?: boolean;
   warningMessage?: string;
 }
 
@@ -408,8 +417,11 @@ function mapCloudAccountToPayload(
     resolvedFacility?: Facility;
     resolvedFacilityConfig?: FacilityConfig;
     syncedFacilities?: Facility[];
+    syncedFacilityMetrics?: Record<string, FacilityHealthMetrics>;
+    syncedSurveillance?: SurveillanceNotification[];
     syncedStaffList?: StaffMember[];
     syncedAdminAccounts?: AdminAccount[];
+    cloudHydrated?: boolean;
   }
 ): AuthenticatedSessionPayload {
   const adminAccount = isAdminRole(refreshed.role);
@@ -439,8 +451,11 @@ function mapCloudAccountToPayload(
     resolvedFacility: opts?.resolvedFacility,
     resolvedFacilityConfig: opts?.resolvedFacilityConfig,
     syncedFacilities: opts?.syncedFacilities,
+    syncedFacilityMetrics: opts?.syncedFacilityMetrics,
+    syncedSurveillance: opts?.syncedSurveillance,
     syncedStaffList: opts?.syncedStaffList,
     syncedAdminAccounts: opts?.syncedAdminAccounts,
+    cloudHydrated: opts?.cloudHydrated,
     warningMessage: opts?.warningMessage,
     refreshedAdminAccount: adminAccount
       ? {
@@ -481,9 +496,19 @@ function scrubBrowserAuthUrl(targetPath = '/invite'): void {
   }
 }
 
+export interface RecoverySessionContext {
+  authUserId: string;
+  email: string;
+  accountId: string | null;
+  staffName: string;
+  usernameOrCode: string;
+  facilityName: string;
+}
+
 export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
   detected: boolean;
   invite?: InviteSessionContext;
+  recovery?: RecoverySessionContext;
   error?: string;
 }> {
   const href = rawUrl || (typeof window !== 'undefined' ? window.location.href : '');
@@ -505,6 +530,7 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
   const code = parsed.searchParams.get('code');
   const tokenHash = parsed.searchParams.get('token_hash') || hashParams.get('token_hash');
   const otpType = parsed.searchParams.get('type') || hashParams.get('type');
+  const flowHint = parsed.searchParams.get('flow');
   const accessToken =
     hashParams.get('access_token') || parsed.searchParams.get('access_token');
   const refreshToken =
@@ -515,8 +541,14 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
     parsed.searchParams.get('error') ||
     hashParams.get('error');
 
+  const isRecoveryLink =
+    otpType === 'recovery' ||
+    flowHint === 'recovery' ||
+    parsed.pathname === '/reset-password';
+
   const isInviteRoute =
     parsed.pathname === '/invite' ||
+    parsed.pathname === '/reset-password' ||
     href.startsWith('ng.makset.phc://onboarding') ||
     Boolean(code) ||
     Boolean(tokenHash) ||
@@ -527,15 +559,17 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
   }
 
   if (errorDesc) {
-    if (!rawUrl) scrubBrowserAuthUrl('/invite');
+    if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
     return {
       detected: true,
-      error: 'This invitation link is invalid or has expired. Ask your administrator to send a new invitation.',
+      error: isRecoveryLink
+        ? 'This password reset link is invalid or has expired. Request a new password reset link on the sign-in screen.'
+        : 'This invitation link is invalid or has expired. Ask your administrator to send a new invitation.',
     };
   }
 
   if (!code && !(tokenHash && otpType) && !(accessToken && refreshToken)) {
-    if (parsed.pathname === '/invite' && isSupabaseConfigured && supabase) {
+    if ((parsed.pathname === '/invite' || parsed.pathname === '/reset-password') && isSupabaseConfigured && supabase) {
       try {
         const {
           data: { user },
@@ -547,30 +581,52 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
         const accountId =
           typeof meta.makset_account_id === 'string' ? meta.makset_account_id : null;
 
-        if (!userErr && user?.email && (onboardingRole || accountId)) {
-          return {
-            detected: true,
-            invite: {
-              authUserId: user.id,
-              email: user.email.toLowerCase(),
-              accountId,
-              staffCode: typeof meta.staff_code === 'string' ? meta.staff_code : null,
-              onboardingRole,
-              assignedFacilityId:
-                typeof meta.assigned_facility_id === 'string' ? meta.assigned_facility_id : null,
-              hasInitialPasswordHint:
-                onboardingRole !== null &&
-                ['nurse', 'lab', 'pharm', 'asst'].includes(onboardingRole),
-            },
-          };
+        if (!userErr && user?.email) {
+          if (isRecoveryLink) {
+            return {
+              detected: true,
+              recovery: {
+                authUserId: user.id,
+                email: user.email.toLowerCase(),
+                accountId,
+                staffName:
+                  typeof meta.full_name === 'string' && meta.full_name.trim()
+                    ? meta.full_name.trim()
+                    : user.email.toLowerCase(),
+                usernameOrCode:
+                  typeof meta.staff_code === 'string' && meta.staff_code.trim()
+                    ? meta.staff_code.trim()
+                    : user.email.toLowerCase(),
+                facilityName: 'MaKSET',
+              },
+            };
+          }
+          if (onboardingRole || accountId) {
+            return {
+              detected: true,
+              invite: {
+                authUserId: user.id,
+                email: user.email.toLowerCase(),
+                accountId,
+                staffCode: typeof meta.staff_code === 'string' ? meta.staff_code : null,
+                onboardingRole,
+                assignedFacilityId:
+                  typeof meta.assigned_facility_id === 'string' ? meta.assigned_facility_id : null,
+                hasInitialPasswordHint:
+                  onboardingRole !== null &&
+                  ['nurse', 'lab', 'pharm', 'asst'].includes(onboardingRole),
+              },
+            };
+          }
         }
       } catch {
         // Fall through to incomplete link notice
       }
       return {
         detected: true,
-        error:
-          'This invitation link is incomplete or has expired. Ask your administrator to send a new invitation.',
+        error: isRecoveryLink
+          ? 'This password reset link is incomplete or has expired. Request a new password reset link.'
+          : 'This invitation link is incomplete or has expired. Ask your administrator to send a new invitation.',
       };
     }
     return { detected: false };
@@ -587,24 +643,28 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
     if (code) {
       const { error } = await supabase.auth.exchangeCodeForSession(code);
       if (error) {
-        if (!rawUrl) scrubBrowserAuthUrl('/invite');
+        if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
         return {
           detected: true,
-          error: 'Unable to validate invitation link. It may have expired or already been used.',
+          error: isRecoveryLink
+            ? 'Unable to validate password reset link. It may have expired or already been used.'
+            : 'Unable to validate invitation link. It may have expired or already been used.',
         };
       }
     } else if (tokenHash && otpType) {
       const allowedTypes = new Set(['invite', 'email', 'recovery', 'signup', 'magiclink']);
-      const safeType = allowedTypes.has(otpType) ? otpType : 'invite';
+      const safeType = allowedTypes.has(otpType) ? otpType : isRecoveryLink ? 'recovery' : 'invite';
       const { error } = await supabase.auth.verifyOtp({
         token_hash: tokenHash,
         type: safeType as 'invite' | 'email' | 'recovery' | 'signup' | 'magiclink',
       });
       if (error) {
-        if (!rawUrl) scrubBrowserAuthUrl('/invite');
+        if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
         return {
           detected: true,
-          error: 'Unable to validate invitation token. Request a fresh invitation from your administrator.',
+          error: isRecoveryLink
+            ? 'Unable to validate password reset token. Request a fresh password reset link.'
+            : 'Unable to validate invitation token. Request a fresh invitation from your administrator.',
         };
       }
     } else if (accessToken && refreshToken) {
@@ -613,15 +673,17 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
         refresh_token: refreshToken,
       });
       if (error) {
-        if (!rawUrl) scrubBrowserAuthUrl('/invite');
+        if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
         return {
           detected: true,
-          error: 'Unable to open invitation session. Request a fresh invitation from your administrator.',
+          error: isRecoveryLink
+            ? 'Unable to open password reset session. Request a fresh reset link.'
+            : 'Unable to open invitation session. Request a fresh invitation from your administrator.',
         };
       }
     }
 
-    if (!rawUrl) scrubBrowserAuthUrl('/invite');
+    if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
 
     const {
       data: { user },
@@ -631,11 +693,53 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
     if (userErr || !user || !user.email) {
       return {
         detected: true,
-        error: 'Unable to verify the invited account session. Please reopen the invitation link.',
+        error: isRecoveryLink
+          ? 'Unable to verify the password reset session. Please request a fresh reset link.'
+          : 'Unable to verify the invited account session. Please reopen the invitation link.',
       };
     }
 
     const meta = (user.user_metadata || {}) as Record<string, unknown>;
+
+    if (isRecoveryLink) {
+      let accountId =
+        typeof meta.makset_account_id === 'string' ? meta.makset_account_id : null;
+      let staffName =
+        typeof meta.full_name === 'string' && meta.full_name.trim()
+          ? meta.full_name.trim()
+          : user.email.toLowerCase();
+      let usernameOrCode =
+        typeof meta.staff_code === 'string' && meta.staff_code.trim()
+          ? meta.staff_code.trim()
+          : user.email.toLowerCase();
+      let facilityName = 'MaKSET';
+
+      try {
+        const { data: rpcData } = await supabase.rpc('link_and_fetch_staff_profile');
+        const profile = (rpcData as RpcStaffProfileResponse | null)?.account;
+        if (profile) {
+          accountId = profile.id || accountId;
+          staffName = profile.fullName || staffName;
+          usernameOrCode = profile.username || profile.staffCode || usernameOrCode;
+          facilityName = profile.facilityName || 'MaKSET';
+        }
+      } catch {
+        // Keep metadata fallback
+      }
+
+      return {
+        detected: true,
+        recovery: {
+          authUserId: user.id,
+          email: user.email.toLowerCase(),
+          accountId,
+          staffName,
+          usernameOrCode,
+          facilityName,
+        },
+      };
+    }
+
     const onboardingRole =
       typeof meta.onboarding_role === 'string' ? meta.onboarding_role : null;
 
@@ -655,10 +759,12 @@ export async function consumeInviteUrlIfPresent(rawUrl?: string): Promise<{
       },
     };
   } catch {
-    if (!rawUrl) scrubBrowserAuthUrl('/invite');
+    if (!rawUrl) scrubBrowserAuthUrl(isRecoveryLink ? '/' : '/invite');
     return {
       detected: true,
-      error: 'Unable to process invitation link. Check your internet connection and try again.',
+      error: isRecoveryLink
+        ? 'Unable to process password reset link. Check your internet connection and try again.'
+        : 'Unable to process invitation link. Check your internet connection and try again.',
     };
   }
 }
@@ -1108,6 +1214,128 @@ export async function completePendingPasswordChange(params: {
   return { ok: true, passwordUpdatedAt: now };
 }
 
+export async function requestPasswordRecoveryEmail(
+  email: string
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+    return { ok: false, error: 'Enter a valid registered email address.' };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      ok: false,
+      error: 'Password recovery requires an active internet connection and cloud authentication.',
+    };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      error: 'You are currently offline. Connect to the internet to request a password reset email.',
+    };
+  }
+
+  try {
+    const baseRedirect = getInviteRedirectUrl();
+    const redirectTo = baseRedirect
+      ? `${baseRedirect}${baseRedirect.includes('?') ? '&' : '?'}flow=recovery`
+      : undefined;
+
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo,
+    });
+
+    if (error) {
+      const lower = (error.message || '').toLowerCase();
+      if (lower.includes('rate limit') || lower.includes('over_email_send_rate_limit')) {
+        return {
+          ok: false,
+          error: 'Too many reset requests. Please wait a few minutes before trying again.',
+        };
+      }
+      if (isNetworkOrUnavailableAuthError(error.message || '')) {
+        return {
+          ok: false,
+          error: 'Unable to reach MaKSET authentication service. Check your internet connection.',
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      message:
+        'If an active MaKSET account exists for that email address, a password reset link has been sent.',
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to reach MaKSET authentication service. Check your internet connection.',
+    };
+  }
+}
+
+export async function completePasswordRecovery(params: {
+  accountId: string | null;
+  usernameOrCode: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ ok: true; passwordUpdatedAt: string } | { ok: false; error: string }> {
+  const cleanNew = params.newPassword.trim();
+  const cleanConfirm = params.confirmPassword.trim();
+  if (cleanNew.length < 8) {
+    return { ok: false, error: 'Choose a new password of at least 8 characters.' };
+  }
+  if (cleanNew !== cleanConfirm) {
+    return { ok: false, error: 'New password and confirmation do not match.' };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: 'Cloud authentication is required to complete password reset.' };
+  }
+
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session?.access_token) {
+    return {
+      ok: false,
+      error: 'Your password reset session has expired. Request a new password reset link.',
+    };
+  }
+
+  const { error: updateErr } = await supabase.auth.updateUser({
+    password: cleanNew,
+  });
+  if (updateErr) {
+    return {
+      ok: false,
+      error: updateErr.message || 'Unable to update your password.',
+    };
+  }
+
+  const now = new Date().toISOString();
+  if (params.usernameOrCode.trim()) {
+    try {
+      await supabase.rpc('complete_staff_onboarding', {
+        p_username_or_code: params.usernameOrCode.trim(),
+        p_password_updated: true,
+      });
+    } catch {
+      // Best-effort onboarding flag update
+    }
+  }
+
+  if (params.accountId) {
+    await authCacheRepository
+      .updateAccountPasswordAndOnboarding(params.accountId, cleanNew, {
+        passwordUpdatedAt: now,
+        mustChangePassword: false,
+      })
+      .catch(() => {});
+  }
+
+  await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+  return { ok: true, passwordUpdatedAt: now };
+}
+
 async function verifyOfflineLocalLogin(
   state: CareSyncState,
   identifier: string,
@@ -1450,13 +1678,10 @@ export async function authenticateStaffOrAdmin(params: {
 
     const registrySync = adminAccount
       ? await hydrateCloudRegistryForAdmin()
-      : cloudAcc.assignedFacilityId &&
-          (cloudAcc.role === 'oc' || cloudAcc.permissions.manageStaff)
-        ? await hydrateFacilityStaffForManager(
-            cloudAcc.assignedFacilityId,
-            resolvedFacility?.name || params.state.facilityConfig.name || cloudAcc.facilityName
-          )
-        : undefined;
+      : await hydrateClinicalSessionAnalytics(
+          cloudAcc,
+          resolvedFacility?.name || params.state.facilityConfig.name || cloudAcc.facilityName
+        );
 
     const availableFacilities =
       registrySync?.syncedFacilities && registrySync.syncedFacilities.length > 0
@@ -1475,8 +1700,11 @@ export async function authenticateStaffOrAdmin(params: {
       resolvedFacility,
       resolvedFacilityConfig,
       syncedFacilities: registrySync?.syncedFacilities,
+      syncedFacilityMetrics: registrySync?.syncedFacilityMetrics,
+      syncedSurveillance: registrySync?.syncedSurveillance,
       syncedStaffList: registrySync?.syncedStaffList,
       syncedAdminAccounts: registrySync?.syncedAdminAccounts,
+      cloudHydrated: registrySync?.cloudHydrated,
     });
   }
 
@@ -1519,7 +1747,14 @@ export async function signOutMaKsetSession(): Promise<void> {
 }
 
 export async function syncStaffAccountProvisioning(payload: {
-  action: 'provision' | 'set_status' | 'update_permissions';
+  action:
+    | 'provision'
+    | 'set_status'
+    | 'update_permissions'
+    | 'update_account'
+    | 'delete_account'
+    | 'resend_invite'
+    | 'reset_password';
   accountId: string;
   staffCode?: string;
   username?: string;
@@ -1561,6 +1796,8 @@ export async function syncStaffAccountProvisioning(payload: {
   invitationStatus?: InvitationStatus;
   invitedAt?: string | null;
   mustChangePassword?: boolean;
+  deliveryKind?: 'invite' | 'recovery';
+  passwordUpdatedAt?: string | null;
 }> {
   if (!isSupabaseConfigured || !supabase) {
     return { synced: false };
@@ -1572,7 +1809,7 @@ export async function syncStaffAccountProvisioning(payload: {
     if (!session?.access_token) {
       return {
         synced: false,
-        error: 'No active Supabase session. Sign out and sign back in online before registering facilities.',
+        error: 'No active Supabase session. Sign out and sign back in online to continue.',
       };
     }
 
@@ -1606,6 +1843,11 @@ export async function syncStaffAccountProvisioning(payload: {
     const mustChangePassword =
       typeof data?.mustChangePassword === 'boolean' ? data.mustChangePassword : undefined;
     const authUserId = data?.authUserId ? String(data.authUserId) : null;
+    const deliveryKind =
+      data?.deliveryKind === 'invite' || data?.deliveryKind === 'recovery'
+        ? (data.deliveryKind as 'invite' | 'recovery')
+        : undefined;
+    const passwordUpdatedAt = data?.passwordUpdatedAt ? String(data.passwordUpdatedAt) : null;
 
     if (authUserId && data?.accountId) {
       await authCacheRepository.bindAuthUser(
@@ -1625,6 +1867,8 @@ export async function syncStaffAccountProvisioning(payload: {
       invitationStatus: invStatus,
       invitedAt,
       mustChangePassword,
+      deliveryKind,
+      passwordUpdatedAt,
     };
   } catch (err) {
     return {
@@ -1634,15 +1878,213 @@ export async function syncStaffAccountProvisioning(payload: {
   }
 }
 
+function parseJsonArray<T>(raw: unknown, fallback: T): T {
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  if (raw !== undefined && raw !== null) {
+    return raw as T;
+  }
+  return fallback;
+}
+
+function mapSupabaseMetricRow(r: Record<string, unknown>): FacilityHealthMetrics {
+  return {
+    facilityId: String(r.facility_id),
+    isSampleData: Boolean(r.is_sample_data),
+    periodLabel: String(r.period_label || 'Live facility records'),
+    patientsRegistered: Number(r.patients_registered ?? 0),
+    clinicalEncounters: Number(r.clinical_encounters ?? 0),
+    opdVisits: Number(r.opd_visits ?? 0),
+    ancVisits: Number(r.anc_visits ?? 0),
+    immunizations: Number(r.immunizations ?? 0),
+    maternalHealthVisits: Number(r.maternal_health_visits ?? 0),
+    childHealthVisits: Number(r.child_health_visits ?? 0),
+    deliveries: Number(r.deliveries ?? 0),
+    referralsOut: Number(r.referrals_out ?? 0),
+    referralsIn: Number(r.referrals_in ?? 0),
+    labTests: Number(r.lab_tests ?? 0),
+    pharmacyDispensed: Number(r.pharmacy_dispensed ?? 0),
+    reportingPerformancePct: Number(r.reporting_performance_pct ?? 0),
+    monthlyTrend: parseJsonArray<FacilityHealthMetrics['monthlyTrend']>(
+      r.monthly_trend_json,
+      []
+    ),
+  };
+}
+
+function mapSupabaseSurveillanceRows(
+  survRows: Record<string, unknown>[],
+  histRows: Record<string, unknown>[]
+): SurveillanceNotification[] {
+  const histBySurvId = new Map<
+    string,
+    { time: string; actor: string; action: string }[]
+  >();
+  for (const h of histRows) {
+    const svId = String(h.surveillance_id);
+    const list = histBySurvId.get(svId) || [];
+    list.push({
+      time: String(h.occurred_at || ''),
+      actor: String(h.actor_label || ''),
+      action: String(h.action || ''),
+    });
+    histBySurvId.set(svId, list);
+  }
+
+  return survRows.map((r) => {
+    const id = String(r.id);
+    return {
+      id,
+      disease: String(r.disease),
+      onsetDate: String(r.onset_date),
+      reportedAt: String(r.reported_at),
+      facilityId: String(r.facility_id),
+      lgaId: String(r.lga_id),
+      stateId: String(r.state_id),
+      patientId: r.patient_id ? String(r.patient_id) : undefined,
+      patientLabel: String(r.patient_label || ''),
+      ageGroup: String(r.age_group || ''),
+      sex: String(r.sex || ''),
+      symptoms: parseJsonArray<string[]>(r.symptoms_json, []),
+      sampleTaken: String(r.sample_taken || 'No'),
+      labResult: r.lab_result ? String(r.lab_result) : undefined,
+      caseClassification: r.case_classification as SurveillanceCaseClassification,
+      investigationStatus: r.investigation_status as InvestigationStatus,
+      confirmationStatus: r.confirmation_status as SurveillanceNotification['confirmationStatus'],
+      isNewAlert: Boolean(r.is_new_alert),
+      reportedBy: String(r.reported_by || ''),
+      notes: String(r.notes ?? ''),
+      isSampleData: Boolean(r.is_sample_data),
+      history: histBySurvId.get(id) || [],
+    };
+  });
+}
+
+async function persistSurveillanceToSqlite(
+  survRows: Record<string, unknown>[],
+  histRows: Record<string, unknown>[]
+): Promise<void> {
+  if (survRows.length === 0) return;
+  const nowIso = new Date().toISOString();
+  await sqliteClient.withTransaction(async (tx) => {
+    const dirtyRows = await tx.query<{ entity_table: string; entity_id: string }>(
+      `SELECT entity_table, entity_id FROM local_sync_outbox WHERE status IN ('pending', 'in_flight');`
+    );
+    const isDirty = (id: string) =>
+      dirtyRows.some(
+        (d) => d.entity_table === 'surveillance_notifications' && d.entity_id === id
+      );
+    const knownStateIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM states;`)).map((r) => String(r.id))
+    );
+    const knownLgaIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM lgas;`)).map((r) => String(r.id))
+    );
+    const knownFacIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM facilities;`)).map((r) => String(r.id))
+    );
+    const knownPatientIds = new Set(
+      (await tx.query<{ id: string }>(`SELECT id FROM patients;`)).map((r) => String(r.id))
+    );
+
+    for (const sv of survRows) {
+      const svId = String(sv.id);
+      const fid = String(sv.facility_id);
+      const lgaId = String(sv.lga_id);
+      const stId = String(sv.state_id);
+      if (isDirty(svId)) continue;
+      if (!knownFacIds.has(fid) || !knownLgaIds.has(lgaId) || !knownStateIds.has(stId)) {
+        continue;
+      }
+      const pid =
+        sv.patient_id && knownPatientIds.has(String(sv.patient_id))
+          ? String(sv.patient_id)
+          : null;
+      await tx.run(
+        `INSERT INTO surveillance_notifications (
+          id, disease, onset_date, reported_at, facility_id, lga_id, state_id,
+          patient_id, patient_label, age_group, sex, symptoms_json, sample_taken,
+          lab_result, case_classification, investigation_status, confirmation_status,
+          is_new_alert, reported_by, notes, is_sample_data, client_updated_at,
+          server_updated_at, sync_version, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          lab_result = excluded.lab_result,
+          case_classification = excluded.case_classification,
+          investigation_status = excluded.investigation_status,
+          confirmation_status = excluded.confirmation_status,
+          is_new_alert = excluded.is_new_alert,
+          notes = excluded.notes,
+          client_updated_at = excluded.client_updated_at,
+          server_updated_at = excluded.server_updated_at,
+          sync_version = excluded.sync_version;`,
+        [
+          svId,
+          String(sv.disease),
+          String(sv.onset_date),
+          String(sv.reported_at || nowIso),
+          fid,
+          lgaId,
+          stId,
+          pid,
+          String(sv.patient_label || ''),
+          String(sv.age_group || ''),
+          String(sv.sex || ''),
+          JSON.stringify(parseJsonArray<string[]>(sv.symptoms_json, [])),
+          String(sv.sample_taken || 'No'),
+          sv.lab_result ? String(sv.lab_result) : null,
+          String(sv.case_classification || 'Suspected'),
+          String(sv.investigation_status || 'Pending Investigation'),
+          String(sv.confirmation_status || 'Pending Lab'),
+          sv.is_new_alert ? 1 : 0,
+          String(sv.reported_by || ''),
+          String(sv.notes ?? ''),
+          sv.is_sample_data ? 1 : 0,
+          String(sv.client_updated_at || nowIso),
+          sv.server_updated_at ? String(sv.server_updated_at) : nowIso,
+          Number(sv.sync_version ?? 1),
+          sv.idempotency_key ? String(sv.idempotency_key) : null,
+        ]
+      );
+    }
+
+    for (const h of histRows) {
+      const svId = String(h.surveillance_id);
+      if (isDirty(svId)) continue;
+      await tx.run(
+        `INSERT INTO surveillance_case_history (
+          id, surveillance_id, occurred_at, actor_label, action
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING;`,
+        [
+          String(h.id),
+          svId,
+          String(h.occurred_at || ''),
+          String(h.actor_label || ''),
+          String(h.action || ''),
+        ]
+      );
+    }
+  });
+}
+
 async function hydrateCloudRegistryForAdmin(): Promise<{
   syncedFacilities?: Facility[];
+  syncedFacilityMetrics?: Record<string, FacilityHealthMetrics>;
+  syncedSurveillance?: SurveillanceNotification[];
   syncedStaffList?: StaffMember[];
   syncedAdminAccounts?: AdminAccount[];
+  cloudHydrated?: boolean;
 }> {
   if (!isSupabaseConfigured || !supabase) return {};
 
   try {
-    const [statesRes, lgasRes, facRes, accRes] = await Promise.all([
+    const [statesRes, lgasRes, facRes, metricsRes, survRes, accRes] = await Promise.all([
       supabase.from('states').select('id, name, code, zone'),
       supabase.from('lgas').select('id, state_id, name, code'),
       supabase
@@ -1651,6 +2093,8 @@ async function hydrateCloudRegistryForAdmin(): Promise<{
           'id, code, name, type, custom_type_label, state_id, state_name, lga_id, lga_name, ward, address, status, admin_name, admin_email, is_sample'
         )
         .is('deleted_at', null),
+      supabase.from('facility_health_metrics').select('*'),
+      supabase.from('surveillance_notifications').select('*'),
       supabase
         .from('user_accounts')
         .select(
@@ -1697,6 +2141,35 @@ async function hydrateCloudRegistryForAdmin(): Promise<{
       } catch (err) {
         console.warn('[MaKSET Auth] Cloud facility SQLite hydration warning:', err);
       }
+    }
+
+    const syncedFacilityMetrics: Record<string, FacilityHealthMetrics> = {};
+    for (const row of (metricsRes.data || []) as Record<string, unknown>[]) {
+      const m = mapSupabaseMetricRow(row);
+      syncedFacilityMetrics[m.facilityId] = m;
+      try {
+        await adminGeoRepository.upsertFacilityMetrics(m);
+      } catch {
+        // Ignore metric SQLite hydration warning if facility row absent
+      }
+    }
+
+    const survRows = (survRes.data || []) as Record<string, unknown>[];
+    const survIds = survRows.map((s) => String(s.id));
+    const survHistRes =
+      survIds.length > 0
+        ? await supabase
+            .from('surveillance_case_history')
+            .select('*')
+            .in('surveillance_id', survIds)
+        : { data: [] as Record<string, unknown>[], error: null };
+    const histRows = (survHistRes.data || []) as Record<string, unknown>[];
+    const syncedSurveillance = mapSupabaseSurveillanceRows(survRows, histRows);
+
+    try {
+      await persistSurveillanceToSqlite(survRows, histRows);
+    } catch (err) {
+      console.warn('[MaKSET Auth] Cloud surveillance SQLite hydration warning:', err);
     }
 
     const syncedStaffList: StaffMember[] = [];
@@ -1791,9 +2264,12 @@ async function hydrateCloudRegistryForAdmin(): Promise<{
     }
 
     return {
-      syncedFacilities: facilities.length > 0 ? facilities : undefined,
-      syncedStaffList: syncedStaffList.length > 0 ? syncedStaffList : undefined,
-      syncedAdminAccounts: syncedAdminAccounts.length > 0 ? syncedAdminAccounts : undefined,
+      syncedFacilities: facilities,
+      syncedFacilityMetrics,
+      syncedSurveillance,
+      syncedStaffList,
+      syncedAdminAccounts,
+      cloudHydrated: !facRes.error && !metricsRes.error && !survRes.error,
     };
   } catch (err) {
     console.warn('[MaKSET Auth] Admin registry hydration warning:', err);
@@ -1801,98 +2277,196 @@ async function hydrateCloudRegistryForAdmin(): Promise<{
   }
 }
 
-async function hydrateFacilityStaffForManager(
-  facilityId: string,
+async function hydrateClinicalSessionAnalytics(
+  cloudAcc: RpcAccountPayload,
   facilityNameFallback: string
 ): Promise<{
   syncedFacilities?: Facility[];
+  syncedFacilityMetrics?: Record<string, FacilityHealthMetrics>;
+  syncedSurveillance?: SurveillanceNotification[];
   syncedStaffList?: StaffMember[];
   syncedAdminAccounts?: AdminAccount[];
+  cloudHydrated?: boolean;
 }> {
+  const facilityId = cloudAcc.assignedFacilityId || '';
   if (!isSupabaseConfigured || !supabase || !facilityId) return {};
 
   try {
-    const { data: staffRows, error } = await supabase
-      .from('user_accounts')
-      .select(
-        'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, created_at'
-      )
-      .eq('assigned_facility_id', facilityId)
-      .in('role', ['oc', 'nurse', 'lab', 'pharm', 'asst'])
-      .is('deleted_at', null);
+    const canManageStaff =
+      cloudAcc.role === 'oc' || Boolean(cloudAcc.permissions.manageStaff);
 
-    if (error || !staffRows) {
-      return {};
+    const [statesRes, lgasRes, facRes, metricsRes, survRes, staffRes] =
+      await Promise.all([
+        supabase.from('states').select('id, name, code, zone'),
+        supabase.from('lgas').select('id, state_id, name, code'),
+        supabase
+          .from('facilities')
+          .select(
+            'id, code, name, type, custom_type_label, state_id, state_name, lga_id, lga_name, ward, address, status, admin_name, admin_email, is_sample'
+          )
+          .is('deleted_at', null),
+        supabase
+          .from('facility_health_metrics')
+          .select('*')
+          .eq('facility_id', facilityId),
+        supabase
+          .from('surveillance_notifications')
+          .select('*')
+          .eq('facility_id', facilityId),
+        canManageStaff
+          ? supabase
+              .from('user_accounts')
+              .select(
+                'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, created_at'
+              )
+              .eq('assigned_facility_id', facilityId)
+              .in('role', ['oc', 'nurse', 'lab', 'pharm', 'asst'])
+              .is('deleted_at', null)
+          : Promise.resolve({ data: null as Record<string, unknown>[] | null, error: null }),
+      ]);
+
+    const states: StateRecord[] = (statesRes.data || []).map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      code: String(r.code),
+      zone: String(r.zone || 'Nigeria'),
+    }));
+    const lgas: LgaRecord[] = (lgasRes.data || []).map((r) => ({
+      id: String(r.id),
+      stateId: String(r.state_id),
+      name: String(r.name),
+      code: String(r.code),
+    }));
+    const facilities: Facility[] = (facRes.data || []).map((r) => ({
+      id: String(r.id),
+      code: String(r.code),
+      name: String(r.name),
+      type: (r.type as FacilityType) || 'PHC',
+      customTypeLabel: r.custom_type_label ? String(r.custom_type_label) : undefined,
+      stateId: String(r.state_id),
+      stateName: String(r.state_name || ''),
+      lgaId: String(r.lga_id),
+      lga: String(r.lga_name || ''),
+      ward: String(r.ward || 'Central Ward'),
+      address: String(r.address || ''),
+      status: (r.status as Facility['status']) || 'Active',
+      adminName: r.admin_name ? String(r.admin_name) : undefined,
+      adminEmail: r.admin_email ? String(r.admin_email) : undefined,
+      isSample: Boolean(r.is_sample),
+    }));
+
+    if (states.length > 0 || lgas.length > 0 || facilities.length > 0) {
+      try {
+        await adminGeoRepository.seedGeographyIfEmpty(states, lgas, facilities);
+      } catch {
+        // Non-fatal
+      }
     }
 
-    const syncedStaffList: StaffMember[] = [];
-    for (const row of staffRows) {
-      const role = String(row.role) as ClinicalRole;
-      const permissions: AccessPermissions = {
-        patients: Boolean(row.perm_patients),
-        clinicalEncounters: Boolean(row.perm_clinical_encounters),
-        laboratory: Boolean(row.perm_laboratory),
-        pharmacy: Boolean(row.perm_pharmacy),
-        referrals: Boolean(row.perm_referrals),
-        reportsDashboards: Boolean(row.perm_reports_dashboards),
-        manageStaff: Boolean(row.perm_manage_staff),
-      };
-      const facName = String(row.facility_name || '') || facilityNameFallback;
-
-      syncedStaffList.push({
-        id: String(row.id),
-        username: String(row.username),
-        password: '',
-        name: String(row.full_name),
-        email: row.contact_email
-          ? String(row.contact_email)
-          : row.auth_login_email
-            ? String(row.auth_login_email)
-            : '',
-        role,
-        facilityId: row.assigned_facility_id ? String(row.assigned_facility_id) : facilityId,
-        fac: facName,
-        status: (row.status as StaffStatus) || 'Active',
-        permissions,
-      });
-
+    const syncedFacilityMetrics: Record<string, FacilityHealthMetrics> = {};
+    for (const row of (metricsRes.data || []) as Record<string, unknown>[]) {
+      const m = mapSupabaseMetricRow(row);
+      syncedFacilityMetrics[m.facilityId] = m;
       try {
-        await authCacheRepository.upsertAccount({
+        await adminGeoRepository.upsertFacilityMetrics(m);
+      } catch {
+        // Ignore
+      }
+    }
+
+    const survRows = (survRes.data || []) as Record<string, unknown>[];
+    const survIds = survRows.map((s) => String(s.id));
+    const survHistRes =
+      survIds.length > 0
+        ? await supabase
+            .from('surveillance_case_history')
+            .select('*')
+            .in('surveillance_id', survIds)
+        : { data: [] as Record<string, unknown>[], error: null };
+    const histRows = (survHistRes.data || []) as Record<string, unknown>[];
+    const syncedSurveillance = mapSupabaseSurveillanceRows(survRows, histRows);
+
+    try {
+      await persistSurveillanceToSqlite(survRows, histRows);
+    } catch {
+      // Non-fatal
+    }
+
+    let syncedStaffList: StaffMember[] | undefined;
+    if (staffRes.data) {
+      syncedStaffList = [];
+      for (const row of staffRes.data) {
+        const role = String(row.role) as ClinicalRole;
+        const permissions: AccessPermissions = {
+          patients: Boolean(row.perm_patients),
+          clinicalEncounters: Boolean(row.perm_clinical_encounters),
+          laboratory: Boolean(row.perm_laboratory),
+          pharmacy: Boolean(row.perm_pharmacy),
+          referrals: Boolean(row.perm_referrals),
+          reportsDashboards: Boolean(row.perm_reports_dashboards),
+          manageStaff: Boolean(row.perm_manage_staff),
+        };
+        const facName = String(row.facility_name || '') || facilityNameFallback;
+
+        syncedStaffList.push({
           id: String(row.id),
-          authUserId: row.auth_user_id ? String(row.auth_user_id) : null,
-          authLoginEmail: row.auth_login_email ? String(row.auth_login_email) : null,
-          staffCode: row.staff_code ? String(row.staff_code) : String(row.id),
           username: String(row.username),
-          fullName: String(row.full_name),
-          contactEmail: row.contact_email ? String(row.contact_email) : undefined,
+          password: '',
+          name: String(row.full_name),
+          email: row.contact_email
+            ? String(row.contact_email)
+            : row.auth_login_email
+              ? String(row.auth_login_email)
+              : '',
           role,
+          facilityId: row.assigned_facility_id ? String(row.assigned_facility_id) : facilityId,
+          fac: facName,
           status: (row.status as StaffStatus) || 'Active',
-          assignedStateId: row.assigned_state_id ? String(row.assigned_state_id) : undefined,
-          assignedLgaId: row.assigned_lga_id ? String(row.assigned_lga_id) : undefined,
-          assignedFacilityId: row.assigned_facility_id
-            ? String(row.assigned_facility_id)
-            : facilityId,
-          facilityName: facName,
           permissions,
-          invitationStatus: (row.invitation_status as InvitationStatus) || 'not_sent',
-          invitedAt: row.invited_at ? String(row.invited_at) : null,
-          onboardingCompletedAt: row.onboarding_completed_at
-            ? String(row.onboarding_completed_at)
-            : null,
-          passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
-          mustChangePassword: Boolean(row.must_change_password),
-          createdAt: row.created_at ? String(row.created_at) : undefined,
         });
-      } catch (cacheErr) {
-        console.warn('[MaKSET Auth] Facility staff SQLite cache warning:', cacheErr);
+
+        try {
+          await authCacheRepository.upsertAccount({
+            id: String(row.id),
+            authUserId: row.auth_user_id ? String(row.auth_user_id) : null,
+            authLoginEmail: row.auth_login_email ? String(row.auth_login_email) : null,
+            staffCode: row.staff_code ? String(row.staff_code) : String(row.id),
+            username: String(row.username),
+            fullName: String(row.full_name),
+            contactEmail: row.contact_email ? String(row.contact_email) : undefined,
+            role,
+            status: (row.status as StaffStatus) || 'Active',
+            assignedStateId: row.assigned_state_id ? String(row.assigned_state_id) : undefined,
+            assignedLgaId: row.assigned_lga_id ? String(row.assigned_lga_id) : undefined,
+            assignedFacilityId: row.assigned_facility_id
+              ? String(row.assigned_facility_id)
+              : facilityId,
+            facilityName: facName,
+            permissions,
+            invitationStatus: (row.invitation_status as InvitationStatus) || 'not_sent',
+            invitedAt: row.invited_at ? String(row.invited_at) : null,
+            onboardingCompletedAt: row.onboarding_completed_at
+              ? String(row.onboarding_completed_at)
+              : null,
+            passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
+            mustChangePassword: Boolean(row.must_change_password),
+            createdAt: row.created_at ? String(row.created_at) : undefined,
+          });
+        } catch (cacheErr) {
+          console.warn('[MaKSET Auth] Facility staff SQLite cache warning:', cacheErr);
+        }
       }
     }
 
     return {
-      syncedStaffList: syncedStaffList.length > 0 ? syncedStaffList : undefined,
+      syncedFacilities: facilities.length > 0 ? facilities : undefined,
+      syncedFacilityMetrics,
+      syncedSurveillance,
+      syncedStaffList,
+      cloudHydrated: !metricsRes.error && !survRes.error,
     };
   } catch (err) {
-    console.warn('[MaKSET Auth] Facility staff hydration warning:', err);
+    console.warn('[MaKSET Auth] Clinical session analytics hydration warning:', err);
     return {};
   }
 }

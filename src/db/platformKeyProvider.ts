@@ -8,7 +8,8 @@ export type StorageProtectionMode =
   | 'android-keystore'
   | 'ios-keychain'
   | 'os-sandbox'
-  | 'web-indexeddb';
+  | 'web-indexeddb'
+  | 'web-memory';
 
 export interface DatabaseEncryptionConfig {
   encrypted: boolean;

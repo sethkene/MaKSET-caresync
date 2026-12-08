@@ -1,14 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Fingerprint,
+  Loader2,
   QrCode,
   Search,
   ShieldAlert,
   UserPlus,
   X,
 } from 'lucide-react';
+import type { NinConflictMatch } from '../services/cloudSyncService';
 import { CareSyncState, Patient } from '../types/caresync';
 import {
   getDisplayPatientId,
@@ -206,6 +208,13 @@ interface RegisterPatientViewProps {
   ninGateEnabled: boolean;
   onSavePatient: (patient: Omit<Patient, 'id'>) => void;
   onSelectExisting: (patientId: string) => void;
+  onCheckNinConflict?: (rawNin: string) => Promise<{
+    conflict: boolean;
+    source?: 'local' | 'cloud';
+    match: NinConflictMatch | null;
+    checkedCloud: boolean;
+  }>;
+  onOpenRemoteMatchedPatient?: (match: NinConflictMatch) => Promise<void> | void;
   onToast: (msg: string) => void;
 }
 
@@ -214,6 +223,8 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
   ninGateEnabled,
   onSavePatient,
   onSelectExisting,
+  onCheckNinConflict,
+  onOpenRemoteMatchedPatient,
   onToast,
 }) => {
   const [firstName, setFirstName] = useState('Hauwa');
@@ -230,9 +241,46 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
   const [nin, setNin] = useState('');
   const [pin, setPin] = useState('');
   const [biometricConsent, setBiometricConsent] = useState(false);
+  const [checkingNin, setCheckingNin] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [ninConflict, setNinConflict] = useState<{
+    source?: 'local' | 'cloud';
+    match: NinConflictMatch | null;
+  } | null>(null);
 
   const fullName = `${firstName.trim()} ${surname.trim()}`.trim();
   const cleanNin = normalizeNin(nin);
+
+  useEffect(() => {
+    if (!onCheckNinConflict || cleanNin.length !== 11) {
+      setNinConflict(null);
+      setCheckingNin(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingNin(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await onCheckNinConflict(cleanNin);
+        if (cancelled) return;
+        if (res.conflict) {
+          setNinConflict({ source: res.source, match: res.match });
+        } else {
+          setNinConflict(null);
+        }
+      } catch {
+        if (!cancelled) setNinConflict(null);
+      } finally {
+        if (!cancelled) setCheckingNin(false);
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [cleanNin, onCheckNinConflict]);
 
   const potentialDuplicate = useMemo(() => {
     if (!fullName && cleanNin.length !== 11) return null;
@@ -263,8 +311,9 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
     return `${years} years`;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!firstName.trim() || !surname.trim()) {
       onToast('Enter both first name and surname');
       return;
@@ -280,6 +329,25 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
           `This NIN is already associated with ${existingWithNin.name} (ID ${getDisplayPatientId(existingWithNin)}).`
         );
         return;
+      }
+
+      if (onCheckNinConflict) {
+        setIsSaving(true);
+        try {
+          const check = await onCheckNinConflict(cleanNin);
+          if (check.conflict) {
+            setNinConflict({ source: check.source, match: check.match });
+            onToast(
+              check.match
+                ? `This NIN is already registered to ${check.match.fullName} (ID ${check.match.shortId}) at ${check.match.originFacilityName}. Open the existing record or clear the NIN.`
+                : 'This NIN is already registered to another MaKSET patient across facilities.'
+            );
+            setIsSaving(false);
+            return;
+          }
+        } finally {
+          setIsSaving(false);
+        }
       }
     }
 
@@ -507,7 +575,63 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
         </div>
       )}
 
-      {potentialDuplicate ? (
+      {checkingNin && cleanNin.length === 11 && (
+        <div className="flex items-center gap-2 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] px-4 py-3 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+          <Loader2 className="h-4 w-4 animate-spin shrink-0 text-[#0B5D34] dark:text-[#39C27A]" />
+          <span>Checking NIN blind hash across MaKSET facilities…</span>
+        </div>
+      )}
+
+      {ninConflict ? (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-[#FDE4E4] dark:bg-[#381B1B] p-4 text-xs text-[#9B1C1C] dark:text-rose-200">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold">
+                NIN already registered {ninConflict.source === 'cloud' ? 'in MaKSET cloud registry' : 'on this device'}
+              </div>
+              {ninConflict.match ? (
+                <div>
+                  Matched Patient: <strong>{ninConflict.match.fullName}</strong> (ID{' '}
+                  <span className="font-mono-tabular font-semibold">{ninConflict.match.shortId}</span>) ·{' '}
+                  {ninConflict.match.originFacilityName} · NIN {ninConflict.match.ninMasked || maskNin(cleanNin)}
+                </div>
+              ) : (
+                <div>
+                  Another MaKSET patient already owns this NIN. Search for the existing patient or clear the NIN field before saving.
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2 shrink-0">
+            {ninConflict.match && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (ninConflict.source === 'cloud' && onOpenRemoteMatchedPatient) {
+                    void onOpenRemoteMatchedPatient(ninConflict.match!);
+                  } else {
+                    onSelectExisting(ninConflict.match!.id);
+                  }
+                }}
+                className="min-h-[38px] rounded-lg bg-[#9B1C1C] px-3 py-1.5 text-xs font-bold text-white whitespace-nowrap"
+              >
+                Open Existing Record
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setNin('');
+                setNinConflict(null);
+              }}
+              className="min-h-[38px] rounded-lg border border-rose-400/70 bg-white/80 dark:bg-black/20 px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            >
+              Clear NIN
+            </button>
+          </div>
+        </div>
+      ) : potentialDuplicate ? (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-[#FFF3D6] dark:bg-[#2F250D] p-4 text-xs text-[#7A5100] dark:text-amber-200">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -527,15 +651,16 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
       ) : (
         <div className="flex items-center gap-2.5 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A]">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>Local duplicate check passed on this device before saving.</span>
+          <span>Duplicate &amp; cross-facility NIN check passed.</span>
         </div>
       )}
 
       <button
         type="submit"
-        className="w-full sm:w-auto min-h-[48px] rounded-xl bg-[#0B5D34] px-8 py-3 text-sm font-bold text-white hover:bg-[#094D2B] transition"
+        disabled={isSaving || checkingNin}
+        className="w-full sm:w-auto min-h-[48px] rounded-xl bg-[#0B5D34] px-8 py-3 text-sm font-bold text-white hover:bg-[#094D2B] transition disabled:opacity-60"
       >
-        Save patient
+        {isSaving ? 'Checking & Saving…' : 'Save patient'}
       </button>
     </form>
   );

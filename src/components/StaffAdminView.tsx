@@ -4,7 +4,11 @@ import {
   AlertCircle,
   BarChart3,
   Check,
+  Eye,
+  EyeOff,
+  KeyRound,
   LogOut,
+  Mail,
   RotateCcw,
   ShieldCheck,
   UserCheck,
@@ -18,6 +22,7 @@ import {
   StaffMember,
   StaffStatus,
 } from '../types/caresync';
+import type { OutboxEntry } from '../repositories/types';
 
 function getInitials(name: string): string {
   return name
@@ -51,6 +56,13 @@ interface StaffManagementViewProps {
     role: Exclude<StaffMember['role'], 'oc'>;
     permissions: AccessPermissions;
   }) => Promise<{ ok: true } | { ok: false; error: string } | void> | void;
+  onResendInvite?: (
+    staffId: string
+  ) => Promise<{ ok: true; message?: string } | { ok: false; error: string }>;
+  onResetStaffPassword?: (
+    staffId: string,
+    newPassword: string
+  ) => Promise<{ ok: true; message?: string } | { ok: false; error: string }>;
   onToast: (msg: string) => void;
 }
 
@@ -59,6 +71,8 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   onSetStaffStatus,
   onUpdateStaffPermissions,
   onEnrollStaff,
+  onResendInvite,
+  onResetStaffPassword,
   onToast,
 }) => {
   const [name, setName] = useState('');
@@ -70,6 +84,12 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
     defaultPermissionsForRole('nurse')
   );
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
+  const [resettingStaffId, setResettingStaffId] = useState<string | null>(null);
+  const [tempPassword, setTempPassword] = useState('');
+  const [showTempPass, setShowTempPass] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resendingStaffId, setResendingStaffId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -200,6 +220,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             (state.position === 'oc' && s.role !== 'oc') ||
             (state.activePermissions.manageStaff && s.role !== 'oc' && s.id !== state.staffId);
           const isEditing = editingStaffId === s.id;
+          const isResetting = resettingStaffId === s.id;
           const activePermCount = Object.values(s.permissions).filter(Boolean).length;
 
           return (
@@ -237,11 +258,52 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                     <>
                       <button
                         type="button"
-                        onClick={() => setEditingStaffId(isEditing ? null : s.id)}
+                        onClick={() => {
+                          setResettingStaffId(null);
+                          setEditingStaffId(isEditing ? null : s.id);
+                        }}
                         className="min-h-[38px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34]"
                       >
                         {isEditing ? 'Done' : 'Access Control'}
                       </button>
+                      {s.status === 'Active' && onResendInvite && s.email && (
+                        <button
+                          type="button"
+                          disabled={resendingStaffId === s.id}
+                          onClick={async () => {
+                            if (resendingStaffId) return;
+                            setResendingStaffId(s.id);
+                            try {
+                              const res = await onResendInvite(s.id);
+                              if (!res.ok) {
+                                onToast(res.error);
+                              }
+                            } finally {
+                              setResendingStaffId(null);
+                            }
+                          }}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34] disabled:opacity-60"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          {resendingStaffId === s.id ? 'Sending…' : 'Resend Invite'}
+                        </button>
+                      )}
+                      {s.status === 'Active' && onResetStaffPassword && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingStaffId(null);
+                            setResetError(null);
+                            setTempPassword('');
+                            setShowTempPass(false);
+                            setResettingStaffId(isResetting ? null : s.id);
+                          }}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34]"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          {isResetting ? 'Close' : 'Reset Password'}
+                        </button>
+                      )}
                       {s.status === 'Active' && (
                         <button
                           type="button"
@@ -303,6 +365,93 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+
+              {isResetting && onResetStaffPassword && (
+                <div className="border-t border-[#EEF3F0] dark:border-[#223229] pt-3 space-y-2.5">
+                  <div>
+                    <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                      Set Temporary Password for {s.name}
+                    </div>
+                    <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                      Share this temporary password privately with the staff member. They will be
+                      prompted to set a personal password on next sign-in.
+                    </p>
+                  </div>
+
+                  {resetError && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs font-medium text-[#C62828] dark:text-rose-300"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>{resetError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showTempPass ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={tempPassword}
+                        onChange={(e) => {
+                          setTempPassword(e.target.value);
+                          if (resetError) setResetError(null);
+                        }}
+                        placeholder="Temporary password (minimum 6 characters)"
+                        className="w-full min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 pr-10 text-xs outline-none focus:border-[#0B5D34]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTempPass((v) => !v)}
+                        aria-label={showTempPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#5D6E64] hover:bg-[#F2F6F3] dark:text-[#98AEA1]"
+                      >
+                        {showTempPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={resetBusy}
+                      onClick={async () => {
+                        if (resetBusy) return;
+                        const cleanTemp = tempPassword.trim();
+                        if (cleanTemp.length < 6) {
+                          setResetError('Temporary password must be at least 6 characters.');
+                          return;
+                        }
+                        setResetBusy(true);
+                        setResetError(null);
+                        try {
+                          const res = await onResetStaffPassword(s.id, cleanTemp);
+                          if (!res.ok) {
+                            setResetError(res.error);
+                          } else {
+                            setTempPassword('');
+                            setResettingStaffId(null);
+                          }
+                        } finally {
+                          setResetBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {resetBusy ? 'Updating…' : 'Apply Temporary Password'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResettingStaffId(null);
+                        setTempPassword('');
+                        setResetError(null);
+                      }}
+                      className="min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                    >
+                      Cancel
+                    </button>
                   </div>
                 </div>
               )}
@@ -448,8 +597,32 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   );
 };
 
+const OUTBOX_TABLE_LABELS: Record<string, string> = {
+  patients: 'Patient record',
+  patient_sensitive_identifiers: 'Patient NIN record',
+  patient_verification_events: 'Patient verification event',
+  encounters: 'Clinical encounter',
+  encounter_amendments: 'Encounter amendment',
+  lab_orders: 'Laboratory order',
+  pharmacy_orders: 'Pharmacy order',
+  referrals: 'Referral',
+  case_notifications: 'IDSR case notification',
+  surveillance_notifications: 'Surveillance report',
+  notifications: 'Facility notification',
+  share_logs: 'History share log',
+  audit_logs: 'Audit log entry',
+  facilities: 'Facility registry update',
+  user_accounts_cache: 'Staff account update',
+  system_settings: 'Global policy setting',
+  device_config: 'Device registration',
+};
+
 interface SyncMoreViewProps {
   state: CareSyncState;
+  syncIssues?: OutboxEntry[];
+  onRetrySyncIssue?: (outboxId: number) => void;
+  onRetryAllSyncIssues?: () => void;
+  onDismissSyncIssue?: (outboxId: number) => void;
   onNavigate: (route: ScreenRoute) => void;
   onResetDemoData: () => void;
   onLogout: () => void;
@@ -457,6 +630,10 @@ interface SyncMoreViewProps {
 
 export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
   state,
+  syncIssues = [],
+  onRetrySyncIssue,
+  onRetryAllSyncIssues,
+  onDismissSyncIssue,
   onNavigate,
   onResetDemoData,
   onLogout,
@@ -505,6 +682,68 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
             : `Automatic cloud synchronization is active. Last sync: ${state.lastSyncedLabel}.`}
         </p>
       </div>
+
+      {syncIssues.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-[#7A5100] dark:text-amber-300">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>
+                Records needing attention ({syncIssues.length})
+              </span>
+            </div>
+            {syncIssues.length > 1 && onRetryAllSyncIssues && (
+              <button
+                type="button"
+                onClick={onRetryAllSyncIssues}
+                className="min-h-[34px] rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-[#15221B] px-3 text-xs font-bold text-[#7A5100] dark:text-amber-200 hover:bg-amber-100/60"
+              >
+                Re-queue all
+              </button>
+            )}
+          </div>
+          <p className="text-xs text-[#7A5100]/90 dark:text-amber-200/85">
+            These local updates could not finish syncing automatically. Re-queue to retry on the next automatic sync cycle, or dismiss to clear the alert while keeping local records intact.
+          </p>
+          <div className="space-y-2">
+            {syncIssues.map((issue) => (
+              <div
+                key={issue.id}
+                className="flex flex-col gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-[#15221B] p-3.5 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-xs font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                    {OUTBOX_TABLE_LABELS[issue.entityTable] || issue.entityTable}
+                  </div>
+                  <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1] break-words">
+                    {issue.lastError || 'Blocked during automatic sync.'}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {onRetrySyncIssue && (
+                    <button
+                      type="button"
+                      onClick={() => onRetrySyncIssue(issue.id)}
+                      className="min-h-[36px] rounded-lg bg-[#0B5D34] px-3 text-xs font-bold text-white hover:bg-[#094D2B]"
+                    >
+                      Re-queue
+                    </button>
+                  )}
+                  {onDismissSyncIssue && (
+                    <button
+                      type="button"
+                      onClick={() => onDismissSyncIssue(issue.id)}
+                      className="min-h-[36px] rounded-lg border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1] hover:border-[#C62828] hover:text-[#C62828]"
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {(state.activePermissions.reportsDashboards ||
         state.activePermissions.manageStaff ||

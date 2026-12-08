@@ -1,7 +1,6 @@
 import {
   ALL_VACCINES,
   createInitialState,
-  DEFAULT_FACILITY_CONFIG,
   defaultPermissionsForRole,
   IMMUNIZATION_SCHEDULE,
 } from '../data/initialData';
@@ -291,9 +290,7 @@ export async function migrateCareSyncStateIntoExecutor(
     (sourceState.facilityConfig.facilityId &&
     validFacilityIds.has(sourceState.facilityConfig.facilityId)
       ? sourceState.facilityConfig.facilityId
-      : sourceState.facilities.find((f) => f.id === DEFAULT_FACILITY_CONFIG.facilityId)?.id) ||
-    sourceState.facilities[0]?.id ||
-    'fac-bau-kat-001';
+      : sourceState.facilities[0]?.id) || '';
 
   const resolveFacilityId = (
     candidateId?: string | null,
@@ -464,11 +461,11 @@ export async function migrateCareSyncStateIntoExecutor(
       status: staff.status || 'Active',
       assignedStateId: null,
       assignedLgaId: null,
-      assignedFacilityId: resolvedFacId,
+      assignedFacilityId: resolvedFacId || null,
       facilityName:
         staff.fac ||
         sourceState.facilities.find((f) => f.id === resolvedFacId)?.name ||
-        DEFAULT_FACILITY_CONFIG.name,
+        '',
       permissions: safePermissions(staff.permissions),
       verifierHash,
       createdAt: now,
@@ -1479,6 +1476,167 @@ export async function migrateCareSyncStateIntoExecutor(
   return report;
 }
 
+const DEMO_PURGE_META_KEY = 'demo_data_purged_v1';
+
+async function purgeLegacyDemoSeedData(): Promise<void> {
+  const now = new Date().toISOString();
+  await sqliteClient.withTransaction(async (tx) => {
+    const done = await tx.query<{ value: string }>(
+      `SELECT value FROM migration_meta WHERE key = ? LIMIT 1;`,
+      [DEMO_PURGE_META_KEY]
+    );
+    if (done.length > 0 && done[0].value === 'completed') {
+      return;
+    }
+
+    // 1. Delete demo queue orders, referrals, surveillance notifications, encounters, and patients
+    await tx.run(
+      `DELETE FROM encounter_medication_orders WHERE pharmacy_order_id IN ('ph-seed-1') OR encounter_id IN ('enc-seed-1', 'enc-seed-2', 'enc-seed-3');`
+    );
+    await tx.run(`DELETE FROM pharmacy_orders WHERE id IN ('ph-seed-1');`);
+    await tx.run(
+      `DELETE FROM lab_order_items WHERE lab_order_id IN ('lab-seed-1', 'lab-seed-2');`
+    );
+    await tx.run(`DELETE FROM lab_orders WHERE id IN ('lab-seed-1', 'lab-seed-2');`);
+    await tx.run(
+      `DELETE FROM referral_clinical_snapshots WHERE referral_id IN ('REF-1001', 'REF-1002');`
+    );
+    await tx.run(`DELETE FROM referrals WHERE id IN ('REF-1001', 'REF-1002');`);
+    await tx.run(
+      `DELETE FROM surveillance_case_history
+       WHERE surveillance_id IN (
+         SELECT id FROM surveillance_notifications
+         WHERE is_sample_data = 1 OR id LIKE 'NCDC-IDSR-2026-00%'
+       );`
+    );
+    await tx.run(
+      `DELETE FROM surveillance_notifications WHERE is_sample_data = 1 OR id LIKE 'NCDC-IDSR-2026-00%';`
+    );
+    await tx.run(
+      `DELETE FROM encounter_immunizations WHERE encounter_id IN ('enc-seed-1', 'enc-seed-2', 'enc-seed-3');`
+    );
+    await tx.run(
+      `DELETE FROM encounter_amendments WHERE encounter_id IN ('enc-seed-1', 'enc-seed-2', 'enc-seed-3');`
+    );
+    await tx.run(
+      `DELETE FROM encounters WHERE id IN ('enc-seed-1', 'enc-seed-2', 'enc-seed-3');`
+    );
+    await tx.run(
+      `DELETE FROM patient_sensitive_local
+       WHERE patient_id IN (
+         SELECT id FROM patients
+         WHERE id IN (
+           '11111111-1111-4111-8111-000000002431',
+           '11111111-1111-4111-8111-000000002377',
+           '11111111-1111-4111-8111-000000002402'
+         ) OR legacy_patient_code IN ('MAK-002431', 'MAK-002377', 'MAK-002402')
+       );`
+    );
+    await tx.run(
+      `DELETE FROM patient_verification_events
+       WHERE patient_id IN (
+         SELECT id FROM patients
+         WHERE id IN (
+           '11111111-1111-4111-8111-000000002431',
+           '11111111-1111-4111-8111-000000002377',
+           '11111111-1111-4111-8111-000000002402'
+         ) OR legacy_patient_code IN ('MAK-002431', 'MAK-002377', 'MAK-002402')
+       );`
+    );
+    await tx.run(
+      `DELETE FROM patient_id_reconciliations
+       WHERE patient_id IN (
+         SELECT id FROM patients
+         WHERE id IN (
+           '11111111-1111-4111-8111-000000002431',
+           '11111111-1111-4111-8111-000000002377',
+           '11111111-1111-4111-8111-000000002402'
+         ) OR legacy_patient_code IN ('MAK-002431', 'MAK-002377', 'MAK-002402')
+       );`
+    );
+    await tx.run(
+      `DELETE FROM patients
+       WHERE id IN (
+         '11111111-1111-4111-8111-000000002431',
+         '11111111-1111-4111-8111-000000002377',
+         '11111111-1111-4111-8111-000000002402'
+       ) OR legacy_patient_code IN ('MAK-002431', 'MAK-002377', 'MAK-002402');`
+    );
+
+    // 2. Delete sample facility metrics and unlinked demo staff/admin accounts (never touch Supabase-linked accounts)
+    await tx.run(`DELETE FROM facility_health_metrics WHERE is_sample_data = 1;`);
+    await tx.run(
+      `DELETE FROM user_accounts_cache
+       WHERE auth_user_id IS NULL
+         AND (
+           id IN (
+             'SUP-0001', 'LGA-0001', 'STA-0001', 'FMO-0001', 'NCD-0001', 'FAD-0001',
+             'OC-0001', 'AST-0002', 'NRS-0142', 'LAB-0031', 'PHM-0017'
+           )
+           OR id LIKE 'OC-1%'
+         );`
+    );
+
+    // 3. Reset device binding if it was bound to a removed demo facility
+    await tx.run(
+      `UPDATE device_config
+       SET configured = 0, facility_id = NULL, code = NULL, name = '',
+           lga_id = NULL, lga_name = '', state_id = NULL, state_name = '',
+           ward = '', address = NULL, updated_at = ?
+       WHERE facility_id = 'fac-bau-kat-001'
+          OR facility_id IN (SELECT id FROM facilities WHERE is_sample = 1);`,
+      [now]
+    );
+
+    // 4. Delete unreferenced sample facilities (including legacy Chinade PHC seed)
+    await tx.run(
+      `DELETE FROM facilities
+       WHERE (is_sample = 1 OR id = 'fac-bau-kat-001')
+         AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.origin_facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM encounters e WHERE e.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM user_accounts_cache u WHERE u.assigned_facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM referrals r WHERE r.from_facility_id = facilities.id OR r.to_facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM surveillance_notifications s WHERE s.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM case_notifications c WHERE c.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM lab_orders l WHERE l.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM pharmacy_orders ph WHERE ph.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM share_logs sh WHERE sh.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM audit_logs a WHERE a.facility_id = facilities.id)
+         AND NOT EXISTS (SELECT 1 FROM device_config d WHERE d.facility_id = facilities.id);`
+    );
+
+    // 5. Reset legacy hardcoded demo sync counters if untouched
+    const lastLabelRows = await tx.query<{ value_json: string }>(
+      `SELECT value_json FROM system_settings WHERE key = 'lastSyncedLabel' LIMIT 1;`
+    );
+    if (lastLabelRows.length > 0 && lastLabelRows[0].value_json === '"Today, 8:40 AM"') {
+      await tx.run(
+        `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('pendingCount', '0', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = '0', updated_at = excluded.updated_at;`,
+        [now]
+      );
+      await tx.run(
+        `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('syncedCount', '0', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = '0', updated_at = excluded.updated_at;`,
+        [now]
+      );
+      await tx.run(
+        `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('lastSyncedLabel', '"Not synced yet"', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = '"Not synced yet"', updated_at = excluded.updated_at;`,
+        [now]
+      );
+    }
+
+    await tx.run(
+      `INSERT INTO migration_meta (key, value, updated_at)
+       VALUES (?, 'completed', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'completed', updated_at = excluded.updated_at;`,
+      [DEMO_PURGE_META_KEY, now]
+    );
+  });
+}
+
 /**
  * Bootstraps SQLite on app startup, backs up any legacy `makset_phc_state_v2` storage,
  * migrates all legacy records or initial seed data into SQLite idempotently, and verifies integrity.
@@ -1501,7 +1659,7 @@ export async function bootstrapSqliteMigration(
     sourceState = { ...createInitialState(), offline: liveOffline };
   }
 
-  return migrateCareSyncStateIntoExecutor(
+  const report = await migrateCareSyncStateIntoExecutor(
     (fn) => sqliteClient.withTransaction(fn),
     sourceState,
     {
@@ -1509,4 +1667,10 @@ export async function bootstrapSqliteMigration(
       backupCreated,
     }
   );
+
+  await purgeLegacyDemoSeedData().catch((err) => {
+    console.warn('[MaKSET SQLite] Demo seed purge warning:', err);
+  });
+
+  return report;
 }

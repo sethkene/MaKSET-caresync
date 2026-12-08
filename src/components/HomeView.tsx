@@ -52,7 +52,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="rounded-xl border border-[#E3ECE6] dark:border-[#24352B] bg-[#F7FAF8] dark:bg-[#192820] p-4">
               <div className="font-display text-3xl font-extrabold text-[#0B5D34] dark:text-[#39C27A] tabular-nums">
-                {state.facilities.length + (state.facilityConfig.configured ? 1 : 0)}
+                {state.facilities.some((f) => f.id === state.facilityConfig.facilityId)
+                  ? state.facilities.length
+                  : state.facilities.length + (state.facilityConfig.configured ? 1 : 0)}
               </div>
               <div className="mt-1 text-xs font-medium text-[#5D6E64] dark:text-[#98AEA1]">
                 Registered facilities
@@ -206,6 +208,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   // Clinical & Full Access Home (permission-gated)
   const activeFacId = state.facilityConfig.facilityId;
+  const facilityPatientsCount = state.patients.filter((p) =>
+    activeFacId && p.facilityId ? p.facilityId === activeFacId : true
+  ).length;
   const pendingFollowUpRefs = state.referrals.filter(
     (r) =>
       (activeFacId && r.fromFacilityId
@@ -226,7 +231,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     {
       name: 'Laboratory',
       icon: FlaskConical,
-      desc: `${state.labQueue.length} pending`,
+      desc: `${state.labQueue.length} in queue`,
       allowed: perms.laboratory || perms.clinicalEncounters,
     },
     {
@@ -291,7 +296,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
               Services
             </h3>
             <span className="text-xs text-[#5D6E64] dark:text-[#98AEA1] tabular-nums">
-              {state.patients.length} patients on device
+              {activeFacId
+                ? `${facilityPatientsCount} patients at facility`
+                : `${state.patients.length} patients on device`}
             </span>
           </div>
 
@@ -304,7 +311,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (svc.name === 'Laboratory') {
-                      onNavigate('tasks', true);
+                      if (perms.laboratory) {
+                        onNavigate('tasks', true);
+                      } else {
+                        onToast(
+                          `${state.labQueue.length} ${
+                            state.labQueue.length === 1
+                              ? 'investigation'
+                              : 'investigations'
+                          } currently in the laboratory queue.`
+                        );
+                      }
                     } else if (svc.name === 'Referrals') {
                       onNavigate('refs');
                     } else {
@@ -348,19 +365,45 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         )}
 
-        {(perms.clinicalEncounters || perms.laboratory || perms.pharmacy) && (
+        {perms.clinicalEncounters && !perms.laboratory && !perms.pharmacy && (
+          <button
+            type="button"
+            onClick={() => onNavigate('notif')}
+            className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] px-4 py-3 text-left text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] transition"
+          >
+            <span className="flex items-center gap-3">
+              <FlaskConical className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
+              <span>
+                {state.labQueue.length} lab{' '}
+                {state.labQueue.length === 1 ? 'investigation' : 'investigations'} in queue ·{' '}
+                {openLabWaits} open consultations
+              </span>
+            </span>
+            <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
+              Results
+            </span>
+          </button>
+        )}
+
+        {(perms.laboratory || perms.pharmacy) && (
           <button
             type="button"
             onClick={() =>
-              onNavigate(openLabWaits > 0 ? 'notif' : 'tasks', openLabWaits === 0)
+              onNavigate(
+                perms.clinicalEncounters && openLabWaits > 0 ? 'notif' : 'tasks',
+                !(perms.clinicalEncounters && openLabWaits > 0)
+              )
             }
             className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] px-4 py-3 text-left text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] transition"
           >
             <span className="flex items-center gap-3">
               <ClipboardList className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
               <span>
-                {state.labQueue.length} lab &amp; {state.pharmQueue.length} pharmacy tasks ·{' '}
-                {openLabWaits} open consultations
+                {perms.laboratory && perms.pharmacy
+                  ? `${state.labQueue.length} lab & ${state.pharmQueue.length} pharmacy tasks · ${openLabWaits} open consultations`
+                  : perms.laboratory
+                    ? `${state.labQueue.length} lab ${state.labQueue.length === 1 ? 'investigation' : 'investigations'} waiting`
+                    : `${state.pharmQueue.length} pharmacy ${state.pharmQueue.length === 1 ? 'order' : 'orders'} waiting`}
               </span>
             </span>
             <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">

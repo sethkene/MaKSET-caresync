@@ -194,15 +194,11 @@ export const DashboardsView: React.FC<DashboardsViewProps> = ({
     () => getFacilityMetrics(state, assignedFacility),
     [assignedFacility, state]
   );
-  const isChinadeSeed = assignedFacility.id === 'fac-bau-kat-001';
   const isHospital = assignedFacility.type === 'Hospital';
 
   const facilityEncounters = useMemo(
-    () =>
-      state.encounters.filter((e) =>
-        e.facilityId ? e.facilityId === assignedFacility.id : isChinadeSeed
-      ),
-    [assignedFacility.id, isChinadeSeed, state.encounters]
+    () => state.encounters.filter((e) => e.facilityId === assignedFacility.id),
+    [assignedFacility.id, state.encounters]
   );
 
   const facilityReferralsIn = useMemo(
@@ -470,7 +466,6 @@ export const SurveillanceView: React.FC<SurveillanceViewProps> = ({
 }) => {
   const assignedFacility = useMemo(() => resolveAssignedFacility(state), [state]);
   const [activeAlert, setActiveAlert] = useState<SurveillanceNotification | null>(null);
-  const isChinadeSeed = assignedFacility.id === 'fac-bau-kat-001';
 
   const facilityAlerts = useMemo(
     () =>
@@ -481,11 +476,8 @@ export const SurveillanceView: React.FC<SurveillanceViewProps> = ({
   );
 
   const facilityCases = useMemo(
-    () =>
-      state.caseNotifications.filter((cn) =>
-        cn.facilityId ? cn.facilityId === assignedFacility.id : isChinadeSeed
-      ),
-    [assignedFacility.id, isChinadeSeed, state.caseNotifications]
+    () => state.caseNotifications.filter((cn) => cn.facilityId === assignedFacility.id),
+    [assignedFacility.id, state.caseNotifications]
   );
 
   return (

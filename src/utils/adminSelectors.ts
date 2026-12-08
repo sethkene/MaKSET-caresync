@@ -69,67 +69,38 @@ export function getFacilityMetrics(
   range: DateRangeFilter = 'all'
 ): FacilityHealthMetrics {
   const existing = state.facilityMetrics[facility.id];
-  const isChinadeSeed = facility.id === 'fac-bau-kat-001';
 
-  const facPatients = state.patients.filter((p) =>
-    p.facilityId ? p.facilityId === facility.id : isChinadeSeed
-  );
-  const facEncounters = state.encounters.filter((e) =>
-    e.facilityId ? e.facilityId === facility.id : isChinadeSeed
-  );
+  const facPatients = state.patients.filter((p) => p.facilityId === facility.id);
+  const facEncounters = state.encounters.filter((e) => e.facilityId === facility.id);
   const facReferralsOut = state.referrals.filter((r) =>
-    r.fromFacilityId
-      ? r.fromFacilityId === facility.id
-      : r.from === facility.name || (isChinadeSeed && !r.fromFacilityId)
+    r.fromFacilityId ? r.fromFacilityId === facility.id : r.from === facility.name
   );
   const facReferralsIn = state.referrals.filter((r) =>
     r.toFacilityId ? r.toFacilityId === facility.id : r.to === facility.name
   );
 
-  const extraPatients = Math.max(0, facPatients.length - (isChinadeSeed ? 3 : 0));
-  const extraEncounters = Math.max(0, facEncounters.length - (isChinadeSeed ? 3 : 0));
-  const extraOpd = Math.max(
-    0,
-    facEncounters.filter((e) => e.type === 'OPD').length - (isChinadeSeed ? 1 : 0)
-  );
-  const extraAnc = Math.max(
-    0,
-    facEncounters.filter((e) => e.type === 'ANC').length - (isChinadeSeed ? 1 : 0)
-  );
-  const extraImm = Math.max(
-    0,
-    facEncounters.filter((e) => e.type === 'Immunization').length - (isChinadeSeed ? 1 : 0)
-  );
-  const extraMaternal = Math.max(
-    0,
-    facEncounters.filter(
-      (e) => e.type === 'ANC' || e.type === 'Labour/Delivery' || e.type === 'PNC'
-    ).length - (isChinadeSeed ? 1 : 0)
-  );
-  const extraChild = Math.max(
-    0,
-    facEncounters.filter(
-      (e) => e.type === 'Immunization' || e.type === 'Growth and Nutrition'
-    ).length - (isChinadeSeed ? 1 : 0)
-  );
-  const extraDeliveries = facEncounters.filter((e) => e.type === 'Labour/Delivery').length;
-  const extraLab = Math.max(
-    0,
-    facEncounters.reduce((sum, e) => sum + e.labs.length, 0) - (isChinadeSeed ? 2 : 0)
-  );
-  const extraPharm = Math.max(
-    0,
-    facEncounters.filter((e) => e.rxStatus.toLowerCase().includes('dispensed')).length -
-      (isChinadeSeed ? 2 : 0)
-  );
-  const extraRefsOut = Math.max(0, facReferralsOut.length - (isChinadeSeed ? 2 : 0));
-  const seedRefsInOffset =
-    facility.id === 'fac-bau-bau-001' ? 1 : facility.id === 'fac-bau-kat-003' ? 1 : 0;
-  const extraRefsIn = Math.max(0, facReferralsIn.length - seedRefsInOffset);
+  const livePatients = facPatients.length;
+  const liveEncounters = facEncounters.length;
+  const liveOpd = facEncounters.filter((e) => e.type === 'OPD').length;
+  const liveAnc = facEncounters.filter((e) => e.type === 'ANC').length;
+  const liveImm = facEncounters.filter((e) => e.type === 'Immunization').length;
+  const liveMaternal = facEncounters.filter(
+    (e) => e.type === 'ANC' || e.type === 'Labour/Delivery' || e.type === 'PNC'
+  ).length;
+  const liveChild = facEncounters.filter(
+    (e) => e.type === 'Immunization' || e.type === 'Growth and Nutrition'
+  ).length;
+  const liveDeliveries = facEncounters.filter((e) => e.type === 'Labour/Delivery').length;
+  const liveLab = facEncounters.reduce((sum, e) => sum + e.labs.length, 0);
+  const livePharm = facEncounters.filter((e) =>
+    e.rxStatus.toLowerCase().includes('dispensed')
+  ).length;
+  const liveRefsOut = facReferralsOut.length;
+  const liveRefsIn = facReferralsIn.length;
 
   const base: FacilityHealthMetrics = existing || {
     facilityId: facility.id,
-    isSampleData: Boolean(facility.isSample),
+    isSampleData: false,
     periodLabel: 'Live facility records',
     patientsRegistered: 0,
     clinicalEncounters: 0,
@@ -157,26 +128,26 @@ export function getFacilityMetrics(
 
   return {
     ...base,
-    isSampleData: Boolean(existing ? existing.isSampleData : facility.isSample),
-    patientsRegistered: s(base.patientsRegistered) + extraPatients,
-    clinicalEncounters: s(base.clinicalEncounters) + extraEncounters,
-    opdVisits: s(base.opdVisits) + extraOpd,
-    ancVisits: s(base.ancVisits) + extraAnc,
-    immunizations: s(base.immunizations) + extraImm,
-    maternalHealthVisits: s(base.maternalHealthVisits) + extraMaternal,
-    childHealthVisits: s(base.childHealthVisits) + extraChild,
-    deliveries: s(base.deliveries) + extraDeliveries,
-    referralsOut: s(base.referralsOut) + extraRefsOut,
-    referralsIn: s(base.referralsIn) + extraRefsIn,
-    labTests: s(base.labTests) + extraLab,
-    pharmacyDispensed: s(base.pharmacyDispensed) + extraPharm,
+    isSampleData: false,
+    patientsRegistered: Math.max(s(base.patientsRegistered), s(livePatients)),
+    clinicalEncounters: Math.max(s(base.clinicalEncounters), s(liveEncounters)),
+    opdVisits: Math.max(s(base.opdVisits), s(liveOpd)),
+    ancVisits: Math.max(s(base.ancVisits), s(liveAnc)),
+    immunizations: Math.max(s(base.immunizations), s(liveImm)),
+    maternalHealthVisits: Math.max(s(base.maternalHealthVisits), s(liveMaternal)),
+    childHealthVisits: Math.max(s(base.childHealthVisits), s(liveChild)),
+    deliveries: Math.max(s(base.deliveries), s(liveDeliveries)),
+    referralsOut: Math.max(s(base.referralsOut), s(liveRefsOut)),
+    referralsIn: Math.max(s(base.referralsIn), s(liveRefsIn)),
+    labTests: Math.max(s(base.labTests), s(liveLab)),
+    pharmacyDispensed: Math.max(s(base.pharmacyDispensed), s(livePharm)),
     monthlyTrend: base.monthlyTrend.map((m, idx) =>
       idx === base.monthlyTrend.length - 1
         ? {
             ...m,
-            opd: s(m.opd) + extraOpd,
-            anc: s(m.anc) + extraAnc,
-            imm: s(m.imm) + extraImm,
+            opd: Math.max(s(m.opd), s(liveOpd)),
+            anc: Math.max(s(m.anc), s(liveAnc)),
+            imm: Math.max(s(m.imm), s(liveImm)),
           }
         : {
             ...m,
@@ -324,3 +295,136 @@ export function getNationalSummary(
     registeredLgaCount: registeredLgaIds.size,
   };
 }
+
+export function scopeCareSyncStateForSession(state: CareSyncState): CareSyncState {
+  // Keep Supreme Admin governance view completely unchanged
+  if (state.position === 'supreme_admin') {
+    return state;
+  }
+
+  const activeAdmin = getActiveAdminAccount(state);
+  const pickMetrics = (facilityIds: Set<string>): Record<string, FacilityHealthMetrics> => {
+    const next: Record<string, FacilityHealthMetrics> = {};
+    for (const [fid, metrics] of Object.entries(state.facilityMetrics)) {
+      if (facilityIds.has(fid)) {
+        next[fid] = metrics;
+      }
+    }
+    return next;
+  };
+
+  if (state.position === 'facility_admin' || state.position === 'creator') {
+    const facId =
+      activeAdmin?.assignedFacilityId || state.facilityConfig.facilityId || '';
+    const scopedFacilities = facId
+      ? state.facilities.filter((f) => f.id === facId)
+      : [];
+    const facIds = new Set(scopedFacilities.map((f) => f.id));
+    if (facId) facIds.add(facId);
+    const facName = scopedFacilities[0]?.name || state.facilityConfig.name || state.activeFacility;
+
+    return {
+      ...state,
+      facilities: scopedFacilities,
+      facilityMetrics: pickMetrics(facIds),
+      surveillanceNotifications: state.surveillanceNotifications.filter(
+        (n) => facIds.has(n.facilityId)
+      ),
+      staffList: state.staffList.filter((s) =>
+        s.facilityId ? facIds.has(s.facilityId) : s.fac === facName
+      ),
+      adminAccounts: state.adminAccounts.filter(
+        (a) =>
+          a.id === state.activeAdminAccountId ||
+          (Boolean(facId) && a.assignedFacilityId === facId)
+      ),
+    };
+  }
+
+  if (state.position === 'lga_admin') {
+    const lgaId = activeAdmin?.assignedLgaId || '';
+    const scopedFacilities = lgaId
+      ? state.facilities.filter((f) => f.lgaId === lgaId)
+      : [];
+    const facIds = new Set(scopedFacilities.map((f) => f.id));
+
+    return {
+      ...state,
+      facilities: scopedFacilities,
+      facilityMetrics: pickMetrics(facIds),
+      surveillanceNotifications: lgaId
+        ? state.surveillanceNotifications.filter((n) => n.lgaId === lgaId)
+        : [],
+      staffList: state.staffList.filter((s) =>
+        s.facilityId ? facIds.has(s.facilityId) : false
+      ),
+      adminAccounts: state.adminAccounts.filter(
+        (a) =>
+          a.id === state.activeAdminAccountId ||
+          (Boolean(lgaId) && a.assignedLgaId === lgaId && a.role === 'facility_admin')
+      ),
+    };
+  }
+
+  if (state.position === 'state_admin') {
+    const stateId = activeAdmin?.assignedStateId || '';
+    const scopedFacilities = stateId
+      ? state.facilities.filter((f) => f.stateId === stateId)
+      : [];
+    const facIds = new Set(scopedFacilities.map((f) => f.id));
+
+    return {
+      ...state,
+      facilities: scopedFacilities,
+      facilityMetrics: pickMetrics(facIds),
+      surveillanceNotifications: stateId
+        ? state.surveillanceNotifications.filter((n) => n.stateId === stateId)
+        : [],
+      staffList: state.staffList.filter((s) =>
+        s.facilityId ? facIds.has(s.facilityId) : false
+      ),
+      adminAccounts: state.adminAccounts.filter(
+        (a) =>
+          a.id === state.activeAdminAccountId ||
+          (Boolean(stateId) && a.assignedStateId === stateId)
+      ),
+    };
+  }
+
+  if (state.position === 'fmoh_admin' || state.position === 'ncdc_admin') {
+    return {
+      ...state,
+      staffList: [],
+      adminAccounts: state.adminAccounts.filter(
+        (a) => a.id === state.activeAdminAccountId
+      ),
+    };
+  }
+
+  // Clinical facility roles ('oc', 'nurse', 'lab', 'pharm', 'asst'):
+  // Keep active facilities list intact for cross-facility referral routing,
+  // but strictly isolate metrics, IDSR surveillance alerts, encounters, queues, and staff to the assigned facility.
+  const activeFacId = state.facilityConfig.facilityId || '';
+  const activeFacName = state.facilityConfig.name || state.activeFacility;
+  const facIds = new Set(activeFacId ? [activeFacId] : []);
+
+  return {
+    ...state,
+    facilityMetrics: pickMetrics(facIds),
+    surveillanceNotifications: state.surveillanceNotifications.filter((n) =>
+      activeFacId ? n.facilityId === activeFacId : false
+    ),
+    caseNotifications: state.caseNotifications.filter((cn) =>
+      activeFacId ? cn.facilityId === activeFacId : false
+    ),
+    encounters: state.encounters.filter((e) =>
+      activeFacId ? e.facilityId === activeFacId : false
+    ),
+    staffList: state.staffList.filter((s) =>
+      activeFacId && s.facilityId
+        ? s.facilityId === activeFacId
+        : s.fac === activeFacName
+    ),
+  };
+}
+

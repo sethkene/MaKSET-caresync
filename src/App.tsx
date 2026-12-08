@@ -47,7 +47,6 @@ import { SupremeAdminDashboard } from './components/admin/SupremeAdminDashboard'
 import {
   buildSummaryLines,
   createInitialState,
-  DEFAULT_FACILITY_CONFIG,
   defaultPermissionsForRole,
   ENCOUNTER_FLAGS,
   isAdminRole,
@@ -66,6 +65,7 @@ import {
   FacilityStatus,
   InvestigationStatus,
   MedicationOrder,
+  Patient,
   ProfileTab,
   Referral,
   ScreenRoute,
@@ -87,7 +87,22 @@ import {
   resetSqliteDemoDatabase,
   surveillanceRepository,
 } from './repositories';
-import { syncClinicalDataWithCloud } from './services/cloudSyncService';
+import type { OutboxEntry } from './repositories/types';
+import {
+  checkNinBlindHashAcrossFacilities,
+  hydratePatientLongitudinalFromCloud,
+  listConflictedNinEntries,
+  type NinConflictMatch,
+  type PendingNinConflict,
+  pushFacilityHealthMetricsToCloud,
+  pushFacilityMutationNow,
+  pushGlobalSystemSettingToCloud,
+  type RealtimeChangeNotice,
+  resolveNinConflictClearLocal,
+  subscribeCloudRealtimeChanges,
+  syncClinicalDataWithCloud,
+} from './services/cloudSyncService';
+import { scopeCareSyncStateForSession } from './utils/adminSelectors';
 import { playAlertChime } from './utils/audio';
 import {
   getInitialNetworkConnected,
@@ -107,7 +122,6 @@ import {
   normalizeNin,
 } from './utils/patientIdentity';
 import {
-  DEMO_ONBOARDING_ENABLED,
   FACILITY_ONBOARDING_DISABLED_FOR_DEMO,
   getPostSplashRoute,
   hydrateCareSyncState,
@@ -117,11 +131,13 @@ import {
   type AuthenticatedSessionPayload,
   authenticateStaffOrAdmin,
   completeInvitedOnboardingSetup,
+  completePasswordRecovery,
   completePendingPasswordChange,
   consumeInviteUrlIfPresent,
   deriveCanonicalStaffAuthEmail,
   type InviteSessionContext,
   registerDeviceInSupabase,
+  requestPasswordRecoveryEmail,
   signOutMaKsetSession,
   syncStaffAccountProvisioning,
   verifyStaffFacilityInSupabase,
@@ -176,7 +192,7 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(false);
   const [stack, setStack] = useState<ScreenRoute[]>(['splash']);
   const [selectedPatientId, setSelectedPatientId] = useState<string>(
-    initialState.patients[0]?.id || 'MAK-002431'
+    initialState.patients[0]?.id || ''
   );
   const [profileTab, setProfileTab] = useState<ProfileTab>('Summary');
   const [searchQuery, setSearchQuery] = useState('');
@@ -189,6 +205,10 @@ export default function App() {
   );
   const [pendingNextRoute, setPendingNextRoute] = useState<ScreenRoute | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [pendingNinConflicts, setPendingNinConflicts] = useState<PendingNinConflict[]>([]);
+  const [ninConflictBusyId, setNinConflictBusyId] = useState<string | null>(null);
+  const [syncIssues, setSyncIssues] = useState<OutboxEntry[]>([]);
+  const dismissedNinConflictIdsRef = useRef<Set<number>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const sqliteReadyRef = useRef(false);
   const sqliteStartupPromiseRef = useRef<Promise<void> | null>(null);
@@ -255,12 +275,7 @@ export default function App() {
         );
         if (byName) return byName.id;
       }
-      return (
-        cur.facilityConfig.facilityId ||
-        cur.facilities[0]?.id ||
-        DEFAULT_FACILITY_CONFIG.facilityId ||
-        'fac-bau-kat-001'
-      );
+      return cur.facilityConfig.facilityId || cur.facilities[0]?.id || '';
     },
     []
   );
@@ -303,10 +318,15 @@ export default function App() {
         if (!active) return;
 
         sqliteReadyRef.current = true;
+        const scopedStartupState =
+          cur.position !== 'supreme_admin' &&
+          (hydrated.state.facilityConfig.configured || Boolean(cur.activeAdminAccountId))
+            ? scopeCareSyncStateForSession(hydrated.state)
+            : hydrated.state;
         setState(
           outboxCounts
-            ? { ...hydrated.state, pendingCount: outboxCounts.pending }
-            : hydrated.state
+            ? { ...scopedStartupState, pendingCount: outboxCounts.pending }
+            : scopedStartupState
         );
         setSelectedPatientId((prevPid) => {
           const mapped = migrationReport.patientIdMappings[prevPid] || prevPid;
@@ -322,6 +342,16 @@ export default function App() {
         );
         if (hydrated.invalidStoredFacilityNotice) {
           setOnboardingNotice(hydrated.invalidStoredFacilityNotice);
+        }
+        if (outboxCounts && (outboxCounts.conflict > 0 || outboxCounts.failed > 0)) {
+          const [conflicts, issues] = await Promise.all([
+            listConflictedNinEntries().catch(() => []),
+            outboxRepository.listIssues().catch(() => []),
+          ]);
+          if (active) {
+            if (conflicts.length > 0) setPendingNinConflicts(conflicts);
+            setSyncIssues(issues);
+          }
         }
         if (!offlineRef.current) {
           scheduleAutoSync(350, { silent: true });
@@ -370,6 +400,20 @@ export default function App() {
         setOnboardingNotice(result.error);
         setStack(['login']);
         showToast(result.error);
+        return true;
+      }
+      if (result.recovery) {
+        setOnboardingNotice(null);
+        setInviteContext(null);
+        pendingAuthSessionRef.current = null;
+        setPendingPasswordSetup({
+          accountId: result.recovery.accountId || '',
+          staffName: result.recovery.staffName,
+          usernameOrCode: result.recovery.usernameOrCode,
+          facilityName: result.recovery.facilityName,
+          mode: 'recovery',
+        });
+        setStack(['login']);
         return true;
       }
       if (result.invite) {
@@ -445,28 +489,46 @@ export default function App() {
           activeFacility: latest.activeFacility,
           assistantGranted: latest.assistantGranted,
         });
-        setState((prev) => ({
-          ...hydrated.state,
-          offline: offlineRef.current,
-          pendingCount: effectivePending,
-          syncedCount: nextSyncedCount,
-          lastSyncedLabel: syncLabel,
-          verifiedPatients: prev.verifiedPatients,
-          emergencyOverrides: prev.emergencyOverrides,
-          muteSound: prev.muteSound,
-          ninGateEnabled: prev.ninGateEnabled,
-        }));
+        setState((prev) =>
+          scopeCareSyncStateForSession({
+            ...hydrated.state,
+            offline: offlineRef.current,
+            pendingCount: effectivePending,
+            syncedCount: nextSyncedCount,
+            lastSyncedLabel: syncLabel,
+            verifiedPatients: prev.verifiedPatients,
+            emergencyOverrides: prev.emergencyOverrides,
+            muteSound: prev.muteSound,
+            ninGateEnabled: hydrated.state.ninGateEnabled,
+          })
+        );
       } else {
-        setState((prev) => ({
-          ...prev,
-          offline: false,
-          pendingCount: effectivePending,
-          syncedCount: nextSyncedCount,
-          lastSyncedLabel: syncLabel,
-        }));
+        setState((prev) =>
+          scopeCareSyncStateForSession({
+            ...prev,
+            offline: false,
+            pendingCount: effectivePending,
+            syncedCount: nextSyncedCount,
+            lastSyncedLabel: syncLabel,
+          })
+        );
       }
 
-      if (cloudRes.incomingReferrals.length > 0) {
+      const activeNinConflicts = cloudRes.ninConflicts.filter(
+        (c) => !dismissedNinConflictIdsRef.current.has(c.outboxId)
+      );
+      if (activeNinConflicts.length > 0) {
+        setPendingNinConflicts(activeNinConflicts);
+      }
+
+      const refreshedIssues = await outboxRepository.listIssues().catch(() => []);
+      setSyncIssues(refreshedIssues);
+
+      if (activeNinConflicts.length > 0) {
+        showToast(
+          `Duplicate NIN detected for ${activeNinConflicts[0].localPatientName}. Resolve conflict to complete sync.`
+        );
+      } else if (cloudRes.incomingReferrals.length > 0) {
         playAlertChime(stateRef.current.muteSound);
         showToast(
           `Incoming referral received for ${cloudRes.incomingReferrals[0].patientName} from ${cloudRes.incomingReferrals[0].fromFacilityName}.`
@@ -571,10 +633,96 @@ export default function App() {
 
   const currentScreen = stack[stack.length - 1] || 'splash';
 
-  const currentPatient = useMemo(
+  const currentPatient: Patient | undefined = useMemo(
     () => state.patients.find((p) => p.id === selectedPatientId) || state.patients[0],
     [selectedPatientId, state.patients]
   );
+
+  const isAuthenticatedScreen = !['splash', 'login', 'onboarding'].includes(currentScreen);
+  const realtimeFacilityId = state.facilityConfig.configured
+    ? state.facilityConfig.facilityId
+    : null;
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || state.offline || !isAuthenticatedScreen) {
+      return;
+    }
+
+    return subscribeCloudRealtimeChanges({
+      facilityId: realtimeFacilityId,
+      role: state.position,
+      onEvent: (notice: RealtimeChangeNotice) => {
+        const cur = stateRef.current;
+
+        if (notice.table === 'system_settings') {
+          const key = String(notice.row.key || '');
+          if (key === 'ninGateEnabled' && notice.eventType !== 'DELETE') {
+            const enabled = Boolean(notice.row.value_json);
+            if (cur.ninGateEnabled !== enabled) {
+              setState((prev) => ({ ...prev, ninGateEnabled: enabled }));
+              enqueuePersist(() =>
+                adminGeoRepository.setGlobalSetting('ninGateEnabled', enabled, {
+                  enqueueSync: false,
+                })
+              );
+              showToast(
+                enabled
+                  ? 'NIN biometric verification gate enabled by Supreme Admin.'
+                  : 'NIN biometric verification gate disabled by Supreme Admin.'
+              );
+            }
+          }
+          return;
+        }
+
+        if (notice.table === 'surveillance_notifications' && notice.eventType === 'INSERT') {
+          const survId = String(notice.row.id || '');
+          const alreadyLocal =
+            Boolean(survId) && cur.surveillanceNotifications.some((s) => s.id === survId);
+          if (!alreadyLocal) {
+            playAlertChime(cur.muteSound);
+            showToast('New IDSR surveillance alert received.');
+          }
+        } else if (notice.table === 'notifications' && notice.eventType === 'INSERT') {
+          const notifId = String(notice.row.id || '');
+          const alreadyLocal =
+            Boolean(notifId) && cur.notifications.some((n) => n.uid === notifId);
+          if (
+            !alreadyLocal &&
+            (cur.activePermissions.clinicalEncounters || cur.activePermissions.referrals)
+          ) {
+            playAlertChime(cur.muteSound);
+            const msg = typeof notice.row.message === 'string' ? notice.row.message : '';
+            if (msg) {
+              showToast(msg);
+            }
+          }
+        } else if (notice.table === 'lab_orders' && notice.eventType === 'INSERT') {
+          const orderId = String(notice.row.id || '');
+          const alreadyLocal = Boolean(orderId) && cur.labQueue.some((l) => l.uid === orderId);
+          if (!alreadyLocal && cur.activePermissions.laboratory) {
+            playAlertChime(cur.muteSound);
+          }
+        } else if (notice.table === 'pharmacy_orders' && notice.eventType === 'INSERT') {
+          const orderId = String(notice.row.id || '');
+          const alreadyLocal = Boolean(orderId) && cur.pharmQueue.some((p) => p.uid === orderId);
+          if (!alreadyLocal && cur.activePermissions.pharmacy) {
+            playAlertChime(cur.muteSound);
+          }
+        }
+
+        scheduleAutoSync(250, { silent: true });
+      },
+    });
+  }, [
+    enqueuePersist,
+    isAuthenticatedScreen,
+    realtimeFacilityId,
+    scheduleAutoSync,
+    showToast,
+    state.offline,
+    state.position,
+  ]);
 
   const unreadNotifications = useMemo(() => {
     const pendingLabUids = new Set(
@@ -591,17 +739,15 @@ export default function App() {
 
   const taskBadgeCount = useMemo(() => {
     const perms = state.activePermissions;
-    if (perms.laboratory && !perms.clinicalEncounters && !perms.pharmacy) {
-      return state.labQueue.length;
-    }
-    if (perms.pharmacy && !perms.clinicalEncounters && !perms.laboratory) {
-      return state.pharmQueue.length;
-    }
-    if (perms.laboratory || perms.pharmacy || perms.clinicalEncounters) {
-      return state.labQueue.length + state.pharmQueue.length;
-    }
-    return 0;
-  }, [state.activePermissions, state.labQueue.length, state.pharmQueue.length]);
+    const showLab = perms.laboratory && state.effectiveRole !== 'pharm';
+    const showPharm = perms.pharmacy && state.effectiveRole !== 'lab';
+    return (showLab ? state.labQueue.length : 0) + (showPharm ? state.pharmQueue.length : 0);
+  }, [
+    state.activePermissions,
+    state.effectiveRole,
+    state.labQueue.length,
+    state.pharmQueue.length,
+  ]);
 
   const navigate = useCallback(
     (route: ScreenRoute, reset = false, overridePatientId?: string) => {
@@ -664,10 +810,9 @@ export default function App() {
           if (
             ['tasks', 'tdet'].includes(route) &&
             !perms.laboratory &&
-            !perms.pharmacy &&
-            !perms.clinicalEncounters
+            !perms.pharmacy
           ) {
-            showToast('Laboratory / Pharmacy access not enabled for your account.');
+            showToast('Task center is restricted to Laboratory and Pharmacy staff.');
             return;
           }
           if (['ref', 'note', 'refs', 'rfo'].includes(route) && !perms.referrals) {
@@ -760,8 +905,7 @@ export default function App() {
       const cur = stateRef.current;
       setState((prev) => {
         const oldName = prev.facilityConfig.name;
-        const shouldMigrate = (fac: string) =>
-          fac === oldName || fac === DEFAULT_FACILITY_CONFIG.name;
+        const shouldMigrate = (fac: string) => Boolean(oldName && fac === oldName);
         return {
           ...prev,
           facilityConfig: nextConfig,
@@ -956,6 +1100,9 @@ export default function App() {
           actorName: cur.staffName,
         });
         await adminGeoRepository.upsertFacilityMetrics(initialMetrics);
+        if (!cur.offline && isSupabaseConfigured) {
+          await pushFacilityHealthMetricsToCloud(initialMetrics).catch(() => {});
+        }
         if (createdAdminAcc) {
           await authCacheRepository.upsertAccount(
             {
@@ -974,7 +1121,7 @@ export default function App() {
               createdAt: createdAdminAcc.createdAt,
             },
             undefined,
-            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: cur.offline }
+            { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: false }
           );
         }
         if (createdOcStaff) {
@@ -1026,11 +1173,65 @@ export default function App() {
   );
 
   const handleUpdateFacility = useCallback(
-    (facilityId: string, updates: Partial<Facility>) => {
+    async (
+      facilityId: string,
+      updates: Partial<Facility>
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+      await writeQueueRef.current.catch(() => {});
+
       const cur = stateRef.current;
       const existing = cur.facilities.find((f) => f.id === facilityId);
-      if (!existing) return;
+      if (!existing) {
+        return { ok: false, error: 'Facility record not found.' };
+      }
+
       const nextName = updates.name?.trim() || existing.name;
+      const nextCode =
+        updates.code !== undefined ? updates.code.trim() : existing.code;
+
+      if (
+        nextCode &&
+        cur.facilities.some(
+          (f) =>
+            f.id !== facilityId &&
+            f.code.trim().toLowerCase() === nextCode.toLowerCase()
+        )
+      ) {
+        return {
+          ok: false,
+          error: `Facility code "${nextCode}" is already assigned to another facility.`,
+        };
+      }
+
+      const mergedUpdates: Partial<Facility> = {
+        ...updates,
+        name: nextName,
+        code: nextCode || existing.code,
+      };
+
+      await adminGeoRepository.updateFacility(facilityId, mergedUpdates, {
+        actorId: cur.staffId,
+        actorName: cur.staffName,
+      });
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudRes = await pushFacilityMutationNow(facilityId, 'update');
+        if (!cloudRes.synced && cloudRes.error) {
+          await adminGeoRepository.updateFacility(facilityId, existing, {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          });
+          await outboxRepository.removeForEntity('facilities', facilityId);
+          return {
+            ok: false,
+            error: cloudRes.error || 'Unable to sync facility changes to Supabase.',
+          };
+        }
+      }
+
       const isDeviceBound =
         cur.facilityConfig.facilityId === facilityId ||
         cur.facilityConfig.name === existing.name;
@@ -1044,73 +1245,250 @@ export default function App() {
             stateName: updates.stateName || cur.facilityConfig.stateName,
             stateId: updates.stateId || cur.facilityConfig.stateId,
             ward: updates.ward || cur.facilityConfig.ward,
-            code: updates.code || cur.facilityConfig.code,
+            code: mergedUpdates.code || cur.facilityConfig.code,
             address: updates.address || cur.facilityConfig.address,
           }
         : cur.facilityConfig;
 
-      setState((prev) => ({
-        ...prev,
-        facilities: prev.facilities.map((f) =>
-          f.id === facilityId ? { ...f, ...updates, name: nextName } : f
-        ),
-        facilityConfig: isDeviceBound ? updatedConfig : prev.facilityConfig,
-        staffList: prev.staffList.map((s) =>
-          s.facilityId === facilityId || s.fac === existing.name
-            ? { ...s, fac: nextName, facilityId }
-            : s
-        ),
-        auditLog: [`${prev.staffName} updated facility ${nextName}`, ...prev.auditLog],
-      }));
-
-      enqueuePersist(async () => {
-        await adminGeoRepository.updateFacility(facilityId, { ...updates, name: nextName }, {
-          actorId: cur.staffId,
-          actorName: cur.staffName,
-        });
-        if (isDeviceBound) {
-          await adminGeoRepository.saveDeviceConfig(updatedConfig, {
+      if (isDeviceBound) {
+        enqueuePersist(() =>
+          adminGeoRepository.saveDeviceConfig(updatedConfig, {
             actorId: cur.staffId,
             actorName: cur.staffName,
-          });
-        }
+          })
+        );
+      }
+
+      const outboxCounts = await outboxRepository.getCounts().catch(() => null);
+
+      setState((prev) => {
+        const prevMetric = prev.facilityMetrics[facilityId];
+        const nextMetrics =
+          updates.status && prevMetric
+            ? {
+                ...prev.facilityMetrics,
+                [facilityId]: {
+                  ...prevMetric,
+                  reportingPerformancePct: updates.status === 'Active' ? 100 : 0,
+                },
+              }
+            : prev.facilityMetrics;
+
+        return {
+          ...prev,
+          facilities: prev.facilities.map((f) =>
+            f.id === facilityId ? { ...f, ...mergedUpdates } : f
+          ),
+          facilityConfig: isDeviceBound ? updatedConfig : prev.facilityConfig,
+          facilityMetrics: nextMetrics,
+          staffList: prev.staffList.map((s) =>
+            s.facilityId === facilityId || s.fac === existing.name
+              ? { ...s, fac: nextName, facilityId }
+              : s
+          ),
+          pendingCount: outboxCounts ? outboxCounts.pending : prev.pendingCount,
+          auditLog: [`${prev.staffName} updated facility ${nextName}`, ...prev.auditLog],
+        };
       });
 
-      showToast('Facility details updated');
+      showToast(
+        cur.offline
+          ? `Facility updated offline (${nextName}). Will sync when online.`
+          : `Facility details updated (${nextName})`
+      );
+      return { ok: true };
     },
     [enqueuePersist, showToast]
   );
 
   const handleChangeFacilityStatus = useCallback(
-    (facilityId: string, status: FacilityStatus) => {
+    async (
+      facilityId: string,
+      status: FacilityStatus
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+      await writeQueueRef.current.catch(() => {});
+
       const cur = stateRef.current;
+      const existing = cur.facilities.find((f) => f.id === facilityId);
+      if (!existing) {
+        return { ok: false, error: 'Facility record not found.' };
+      }
+
+      await adminGeoRepository.changeFacilityStatus(facilityId, status, {
+        actorId: cur.staffId,
+        actorName: cur.staffName,
+      });
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudRes = await pushFacilityMutationNow(facilityId, 'update');
+        if (!cloudRes.synced && cloudRes.error) {
+          await adminGeoRepository.changeFacilityStatus(facilityId, existing.status, {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          });
+          await outboxRepository.removeForEntity('facilities', facilityId);
+          showToast(cloudRes.error);
+          return { ok: false, error: cloudRes.error };
+        }
+      }
+
+      const outboxCounts = await outboxRepository.getCounts().catch(() => null);
+
       setState((prev) => {
         const target = prev.facilities.find((f) => f.id === facilityId);
+        const prevMetric = prev.facilityMetrics[facilityId];
         return {
           ...prev,
           facilities: prev.facilities.map((f) =>
             f.id === facilityId ? { ...f, status } : f
           ),
+          facilityMetrics: prevMetric
+            ? {
+                ...prev.facilityMetrics,
+                [facilityId]: {
+                  ...prevMetric,
+                  reportingPerformancePct: status === 'Active' ? 100 : 0,
+                },
+              }
+            : prev.facilityMetrics,
+          pendingCount: outboxCounts ? outboxCounts.pending : prev.pendingCount,
           auditLog: [
             `${prev.staffName} set ${target?.name || facilityId} status to ${status}`,
             ...prev.auditLog,
           ],
         };
       });
-      enqueuePersist(() =>
-        adminGeoRepository.changeFacilityStatus(facilityId, status, {
-          actorId: cur.staffId,
-          actorName: cur.staffName,
-        })
-      );
+
       showToast(`Facility status updated to ${status}`);
+      return { ok: true };
     },
-    [enqueuePersist, showToast]
+    [showToast]
+  );
+
+  const handleDeleteFacility = useCallback(
+    async (
+      facilityId: string
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+      await writeQueueRef.current.catch(() => {});
+
+      const cur = stateRef.current;
+      const existing = cur.facilities.find((f) => f.id === facilityId);
+      if (!existing) {
+        return { ok: false, error: 'Facility record not found.' };
+      }
+      if (
+        cur.facilityConfig.configured &&
+        cur.facilityConfig.facilityId === facilityId
+      ) {
+        return {
+          ok: false,
+          error:
+            'Clear this device facility binding in System Settings before archiving the currently bound facility.',
+        };
+      }
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudRes = await pushFacilityMutationNow(facilityId, 'delete');
+        if (!cloudRes.synced && cloudRes.error) {
+          return {
+            ok: false,
+            error: cloudRes.error || 'Unable to archive facility in Supabase.',
+          };
+        }
+      }
+
+      await adminGeoRepository.softDeleteFacility(
+        facilityId,
+        { actorId: cur.staffId, actorName: cur.staffName },
+        { enqueueSync: cur.offline }
+      );
+
+      const outboxCounts = await outboxRepository.getCounts().catch(() => null);
+
+      setState((prev) => {
+        const nextMetrics = { ...prev.facilityMetrics };
+        delete nextMetrics[facilityId];
+        return {
+          ...prev,
+          facilities: prev.facilities.filter((f) => f.id !== facilityId),
+          facilityMetrics: nextMetrics,
+          viewingFacilityId:
+            prev.viewingFacilityId === facilityId ? null : prev.viewingFacilityId,
+          pendingCount: outboxCounts ? outboxCounts.pending : prev.pendingCount,
+          auditLog: [
+            `${prev.staffName} archived facility ${existing.name}`,
+            ...prev.auditLog,
+          ],
+        };
+      });
+
+      showToast(
+        cur.offline
+          ? `Facility archived locally (${existing.name}). Will sync when online.`
+          : `Facility archived: ${existing.name}`
+      );
+      return { ok: true };
+    },
+    [showToast]
   );
 
   const handleCreateAdminAccount = useCallback(
-    (payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>) => {
+    async (
+      payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
       const cur = stateRef.current;
+      const cleanName = payload.name.trim();
+      const cleanUsername = payload.username.trim().toLowerCase();
+      const cleanEmail = payload.email.trim().toLowerCase();
+      const cleanPassword = payload.password.trim();
+
+      if (!cleanName || !cleanUsername) {
+        return { ok: false, error: 'Enter a valid full name and username.' };
+      }
+      if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+        return { ok: false, error: 'Enter a valid administrative email address.' };
+      }
+      if (cleanPassword.length < 6) {
+        return {
+          ok: false,
+          error: 'Temporary password must be at least 6 characters.',
+        };
+      }
+
+      const duplicateUsername =
+        cur.adminAccounts.some(
+          (a) => a.username.trim().toLowerCase() === cleanUsername
+        ) ||
+        cur.staffList.some((s) => s.username.trim().toLowerCase() === cleanUsername);
+      if (duplicateUsername) {
+        return {
+          ok: false,
+          error: `Username "@${cleanUsername}" is already in use.`,
+        };
+      }
+
+      const duplicateEmail =
+        cur.adminAccounts.some(
+          (a) => (a.email || '').trim().toLowerCase() === cleanEmail
+        ) ||
+        cur.staffList.some((s) => (s.email || '').trim().toLowerCase() === cleanEmail);
+      if (duplicateEmail) {
+        return {
+          ok: false,
+          error: `Email "${cleanEmail}" is already registered to another account.`,
+        };
+      }
+
       const prefixMap: Record<AdminAccount['role'], string> = {
         supreme_admin: 'SUP',
         lga_admin: 'LGA',
@@ -1119,36 +1497,89 @@ export default function App() {
         ncdc_admin: 'NCD',
         facility_admin: 'FAD',
       };
-      const newId = `${prefixMap[payload.role]}-${String(cur.adminAccounts.length + 1).padStart(
-        4,
-        '0'
+      let newId = `${prefixMap[payload.role]}-${String(Date.now()).slice(-6)}${Math.floor(
+        10 + Math.random() * 90
       )}`;
+      while (
+        cur.adminAccounts.some((a) => a.id === newId) ||
+        cur.staffList.some((s) => s.id === newId)
+      ) {
+        newId = `${prefixMap[payload.role]}-${String(Date.now()).slice(-6)}${Math.floor(
+          10 + Math.random() * 90
+        )}`;
+      }
+
+      const assignedFacName =
+        payload.role === 'facility_admin'
+          ? cur.facilities.find((f) => f.id === payload.assignedFacilityId)?.name || ''
+          : '';
+      const matchedState = cur.states.find((s) => s.id === payload.assignedStateId);
+      const matchedLga = cur.lgas.find((l) => l.id === payload.assignedLgaId);
+
+      const authLoginEmail = deriveCanonicalStaffAuthEmail({
+        contactEmail: cleanEmail,
+        username: cleanUsername,
+        staffCode: newId,
+        id: newId,
+      });
+
+      let cloudRes: Awaited<ReturnType<typeof syncStaffAccountProvisioning>> | null = null;
+      if (!cur.offline && isSupabaseConfigured) {
+        cloudRes = await syncStaffAccountProvisioning({
+          action: 'provision',
+          accountId: newId,
+          staffCode: newId,
+          username: cleanUsername,
+          fullName: cleanName,
+          contactEmail: cleanEmail,
+          authLoginEmail,
+          password: cleanPassword,
+          role: payload.role,
+          status: 'Active',
+          assignedStateId: payload.assignedStateId,
+          assignedLgaId: payload.assignedLgaId,
+          assignedFacilityId: payload.assignedFacilityId,
+          facilityName: assignedFacName,
+          stateRecord: matchedState,
+          lgaRecord: matchedLga,
+        });
+
+        if (!cloudRes.synced) {
+          return {
+            ok: false,
+            error:
+              cloudRes.error ||
+              'Unable to provision administrative account in Supabase Auth.',
+          };
+        }
+      }
+
       const account: AdminAccount = {
         ...payload,
         id: newId,
+        name: cleanName,
+        username: cleanUsername,
+        email: cleanEmail,
+        password: '',
         status: 'Active',
         createdAt: new Date().toISOString().slice(0, 10),
       };
-      const assignedFacName =
-        cur.facilities.find((f) => f.id === account.assignedFacilityId)?.name || '';
+
       setState((prev) => ({
         ...prev,
         adminAccounts: [...prev.adminAccounts, account],
+        pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
         auditLog: [
           `${prev.staffName} created ${ROLE_LABELS[payload.role]} account (${account.username})`,
           ...prev.auditLog,
         ],
       }));
-      const authLoginEmail = deriveCanonicalStaffAuthEmail({
-        contactEmail: account.email,
-        username: account.username,
-        staffCode: account.id,
-        id: account.id,
-      });
+
       enqueuePersist(async () => {
         await authCacheRepository.upsertAccount(
           {
             id: account.id,
+            authUserId: cloudRes?.authUserId || null,
             authLoginEmail,
             staffCode: account.id,
             username: account.username,
@@ -1161,56 +1592,311 @@ export default function App() {
             assignedFacilityId: account.assignedFacilityId,
             facilityName: assignedFacName,
             createdAt: account.createdAt,
+            mustChangePassword: cloudRes?.mustChangePassword ?? true,
           },
-          payload.password,
-          { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: true }
+          cleanPassword,
+          { actorId: cur.staffId, actorName: cur.staffName, enqueueSync: cur.offline }
         );
-        if (!cur.offline) {
-          await syncStaffAccountProvisioning({
-            action: 'provision',
-            accountId: account.id,
-            staffCode: account.id,
-            username: account.username,
-            fullName: account.name,
-            contactEmail: account.email,
-            authLoginEmail,
-            password: payload.password,
-            role: account.role,
-            status: account.status,
-            assignedStateId: account.assignedStateId,
-            assignedLgaId: account.assignedLgaId,
-            assignedFacilityId: account.assignedFacilityId,
-            facilityName: assignedFacName,
-          });
-        }
       });
-      showToast(`Admin account created: @${account.username}`);
+
+      showToast(
+        cur.offline
+          ? `Admin account saved offline (@${account.username}). Pending cloud sync.`
+          : `Admin account created & synced: @${account.username}`
+      );
+      return { ok: true };
+    },
+    [enqueuePersist, showToast]
+  );
+
+  const handleUpdateAdminAccount = useCallback(
+    async (
+      adminId: string,
+      updates: {
+        name: string;
+        username: string;
+        email: string;
+        role: AdminAccount['role'];
+        status: StaffStatus;
+        assignedStateId?: string;
+        assignedLgaId?: string;
+        assignedFacilityId?: string;
+        password?: string;
+      }
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
+      const cur = stateRef.current;
+      const existing = cur.adminAccounts.find((a) => a.id === adminId);
+      if (!existing) {
+        return { ok: false, error: 'Administrative account not found.' };
+      }
+
+      const cleanName = updates.name.trim();
+      const cleanUsername = updates.username.trim().toLowerCase();
+      const cleanEmail = updates.email.trim().toLowerCase();
+      const cleanPassword = updates.password?.trim() || '';
+
+      if (!cleanName || !cleanUsername) {
+        return { ok: false, error: 'Full name and username are required.' };
+      }
+      if (cleanEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+        return { ok: false, error: 'Enter a valid administrative email address.' };
+      }
+      if (cleanPassword && cleanPassword.length < 6) {
+        return { ok: false, error: 'Reset password must be at least 6 characters.' };
+      }
+
+      const duplicateUsername =
+        cur.adminAccounts.some(
+          (a) => a.id !== adminId && a.username.trim().toLowerCase() === cleanUsername
+        ) ||
+        cur.staffList.some(
+          (s) => s.id !== adminId && s.username.trim().toLowerCase() === cleanUsername
+        );
+      if (duplicateUsername) {
+        return {
+          ok: false,
+          error: `Username "@${cleanUsername}" is already assigned to another account.`,
+        };
+      }
+
+      if (cleanEmail) {
+        const duplicateEmail =
+          cur.adminAccounts.some(
+            (a) =>
+              a.id !== adminId && (a.email || '').trim().toLowerCase() === cleanEmail
+          ) ||
+          cur.staffList.some(
+            (s) =>
+              s.id !== adminId && (s.email || '').trim().toLowerCase() === cleanEmail
+          );
+        if (duplicateEmail) {
+          return {
+            ok: false,
+            error: `Email "${cleanEmail}" is already registered to another account.`,
+          };
+        }
+      }
+
+      const isSelf = adminId === cur.staffId;
+      const nextRole = isSelf ? existing.role : updates.role;
+      const nextStatus = isSelf ? existing.status : updates.status;
+      const assignedStateId =
+        nextRole === 'state_admin' ||
+        nextRole === 'lga_admin' ||
+        nextRole === 'facility_admin'
+          ? updates.assignedStateId
+          : undefined;
+      const assignedLgaId =
+        nextRole === 'lga_admin' || nextRole === 'facility_admin'
+          ? updates.assignedLgaId
+          : undefined;
+      const assignedFacilityId =
+        nextRole === 'facility_admin' ? updates.assignedFacilityId : undefined;
+
+      const assignedFacName = assignedFacilityId
+        ? cur.facilities.find((f) => f.id === assignedFacilityId)?.name || ''
+        : '';
+      const matchedState = cur.states.find((s) => s.id === assignedStateId);
+      const matchedLga = cur.lgas.find((l) => l.id === assignedLgaId);
+      const effectiveEmail = cleanEmail || existing.email;
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudRes = await syncStaffAccountProvisioning({
+          action: 'update_account',
+          accountId: adminId,
+          username: cleanUsername,
+          fullName: cleanName,
+          contactEmail: effectiveEmail,
+          authLoginEmail: effectiveEmail,
+          password: cleanPassword || undefined,
+          role: nextRole,
+          status: nextStatus,
+          assignedStateId,
+          assignedLgaId,
+          assignedFacilityId,
+          facilityName: assignedFacName,
+          stateRecord: matchedState,
+          lgaRecord: matchedLga,
+        });
+
+        if (!cloudRes.synced) {
+          return {
+            ok: false,
+            error:
+              cloudRes.error ||
+              'Unable to update administrative account in Supabase Auth.',
+          };
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        adminAccounts: prev.adminAccounts.map((a) =>
+          a.id === adminId
+            ? {
+                ...a,
+                name: cleanName,
+                username: cleanUsername,
+                email: effectiveEmail,
+                role: nextRole,
+                status: nextStatus,
+                assignedStateId,
+                assignedLgaId,
+                assignedFacilityId,
+              }
+            : a
+        ),
+        staffName: prev.staffId === adminId ? cleanName : prev.staffName,
+        pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+        auditLog: [
+          `${prev.staffName} updated administrative account ${cleanName} (@${cleanUsername})`,
+          ...prev.auditLog,
+        ],
+      }));
+
+      enqueuePersist(async () => {
+        await authCacheRepository.updateAccountDetails(
+          adminId,
+          {
+            fullName: cleanName,
+            username: cleanUsername,
+            contactEmail: effectiveEmail,
+            authLoginEmail: effectiveEmail,
+            role: nextRole,
+            status: nextStatus,
+            assignedStateId: assignedStateId || null,
+            assignedLgaId: assignedLgaId || null,
+            assignedFacilityId: assignedFacilityId || null,
+            facilityName: assignedFacName,
+          },
+          { actorId: cur.staffId, actorName: cur.staffName },
+          {
+            enqueueSync: cur.offline,
+            newPassword: cleanPassword || undefined,
+          }
+        );
+      });
+
+      showToast(
+        cur.offline
+          ? `Account updated locally (@${cleanUsername}). Will sync when online.`
+          : `Administrative account updated & synced (@${cleanUsername})`
+      );
+      return { ok: true };
+    },
+    [enqueuePersist, showToast]
+  );
+
+  const handleDeleteAdminAccount = useCallback(
+    async (
+      adminId: string
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      if (!sqliteReadyRef.current && sqliteStartupPromiseRef.current) {
+        await sqliteStartupPromiseRef.current;
+      }
+
+      const cur = stateRef.current;
+      const existing = cur.adminAccounts.find((a) => a.id === adminId);
+      if (!existing) {
+        return { ok: false, error: 'Administrative account not found.' };
+      }
+      if (adminId === cur.staffId) {
+        return {
+          ok: false,
+          error: 'You cannot archive the currently signed-in account.',
+        };
+      }
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const cloudRes = await syncStaffAccountProvisioning({
+          action: 'delete_account',
+          accountId: adminId,
+        });
+        if (!cloudRes.synced) {
+          return {
+            ok: false,
+            error:
+              cloudRes.error ||
+              'Unable to archive administrative account in Supabase Auth.',
+          };
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        adminAccounts: prev.adminAccounts.filter((a) => a.id !== adminId),
+        pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+        auditLog: [
+          `${prev.staffName} archived administrative account ${existing.name} (@${existing.username})`,
+          ...prev.auditLog,
+        ],
+      }));
+
+      enqueuePersist(async () => {
+        await authCacheRepository.softDeleteAccount(
+          adminId,
+          { actorId: cur.staffId, actorName: cur.staffName },
+          { enqueueSync: cur.offline }
+        );
+      });
+
+      showToast(
+        cur.offline
+          ? `Account archived locally (@${existing.username}). Will sync when online.`
+          : `Administrative account archived (@${existing.username})`
+      );
+      return { ok: true };
     },
     [enqueuePersist, showToast]
   );
 
   const handleSetAdminStatus = useCallback(
-    (adminId: string, status: StaffStatus) => {
+    async (adminId: string, status: StaffStatus) => {
       const cur = stateRef.current;
+      if (adminId === cur.staffId && status !== 'Active') {
+        showToast('You cannot suspend your currently signed-in account.');
+        return;
+      }
+      const existing = cur.adminAccounts.find((a) => a.id === adminId);
+      if (!existing) return;
+
+      if (!cur.offline && isSupabaseConfigured) {
+        const res = await syncStaffAccountProvisioning({
+          action: 'set_status',
+          accountId: adminId,
+          status,
+        });
+        if (!res.synced && res.error) {
+          showToast(res.error);
+          return;
+        }
+      }
+
       setState((prev) => ({
         ...prev,
         adminAccounts: prev.adminAccounts.map((a) =>
           a.id === adminId ? { ...a, status } : a
         ),
-        auditLog: [`${prev.staffName} updated admin ${adminId} status to ${status}`, ...prev.auditLog],
+        pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+        auditLog: [
+          `${prev.staffName} updated admin ${adminId} status to ${status}`,
+          ...prev.auditLog,
+        ],
       }));
       enqueuePersist(async () => {
-        await authCacheRepository.setAccountStatus(adminId, status, {
-          actorId: cur.staffId,
-          actorName: cur.staffName,
-        });
-        if (!cur.offline) {
-          await syncStaffAccountProvisioning({
-            action: 'set_status',
-            accountId: adminId,
-            status,
-          });
-        }
+        await authCacheRepository.setAccountStatus(
+          adminId,
+          status,
+          {
+            actorId: cur.staffId,
+            actorName: cur.staffName,
+          },
+          { enqueueSync: cur.offline }
+        );
       });
       showToast(`Administrative account status: ${status}`);
     },
@@ -1395,28 +2081,63 @@ export default function App() {
         return Array.from(map.values());
       };
 
-      setState((prev) => ({
-        ...prev,
-        facilities: mergeById(prev.facilities, res.syncedFacilities, res.resolvedFacility),
-        facilityConfig: res.resolvedFacilityConfig || prev.facilityConfig,
-        position: res.role,
-        effectiveRole: res.effectiveRole,
-        activePermissions: res.permissions,
-        staffName: res.staffName,
-        staffId: res.staffId,
-        activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
-        viewingFacilityId: null,
-        adminViewContext: null,
-        activeFacility: res.activeFacility,
-        verifiedPatients: {},
-        emergencyOverrides: {},
-        adminAccounts: mergeById(
-          prev.adminAccounts,
-          res.syncedAdminAccounts,
-          res.refreshedAdminAccount
-        ),
-        staffList: mergeById(prev.staffList, res.syncedStaffList, res.refreshedStaffMember),
-      }));
+      setState((prev) => {
+        const shouldReplaceScopedCloud =
+          res.role !== 'supreme_admin' && Boolean(res.cloudHydrated);
+
+        const nextFacilities =
+          shouldReplaceScopedCloud && res.kind === 'admin'
+            ? mergeById([], res.syncedFacilities, res.resolvedFacility)
+            : mergeById(prev.facilities, res.syncedFacilities, res.resolvedFacility);
+
+        const nextAdminAccounts = shouldReplaceScopedCloud
+          ? mergeById([], res.syncedAdminAccounts, res.refreshedAdminAccount)
+          : mergeById(
+              prev.adminAccounts,
+              res.syncedAdminAccounts,
+              res.refreshedAdminAccount
+            );
+
+        const nextStaffList =
+          shouldReplaceScopedCloud && res.syncedStaffList !== undefined
+            ? mergeById([], res.syncedStaffList, res.refreshedStaffMember)
+            : mergeById(prev.staffList, res.syncedStaffList, res.refreshedStaffMember);
+
+        const nextMetrics =
+          shouldReplaceScopedCloud && res.syncedFacilityMetrics !== undefined
+            ? res.syncedFacilityMetrics
+            : res.syncedFacilityMetrics
+              ? { ...prev.facilityMetrics, ...res.syncedFacilityMetrics }
+              : prev.facilityMetrics;
+
+        const nextSurveillance =
+          shouldReplaceScopedCloud && res.syncedSurveillance !== undefined
+            ? res.syncedSurveillance
+            : res.syncedSurveillance
+              ? mergeById(prev.surveillanceNotifications, res.syncedSurveillance)
+              : prev.surveillanceNotifications;
+
+        return scopeCareSyncStateForSession({
+          ...prev,
+          facilities: nextFacilities,
+          facilityMetrics: nextMetrics,
+          surveillanceNotifications: nextSurveillance,
+          facilityConfig: res.resolvedFacilityConfig || prev.facilityConfig,
+          position: res.role,
+          effectiveRole: res.effectiveRole,
+          activePermissions: res.permissions,
+          staffName: res.staffName,
+          staffId: res.staffId,
+          activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
+          viewingFacilityId: null,
+          adminViewContext: null,
+          activeFacility: res.activeFacility,
+          verifiedPatients: {},
+          emergencyOverrides: {},
+          adminAccounts: nextAdminAccounts,
+          staffList: nextStaffList,
+        });
+      });
 
       setOnboardingNotice(null);
       setStack(['home']);
@@ -1497,36 +2218,6 @@ export default function App() {
         showToast(`Device configured for ${cloudLookup.facility.name}. Sign in with your username and password.`);
         setStack(['login']);
         return { ok: true, facilityName: cloudLookup.facility.name };
-      }
-
-      if (DEMO_ONBOARDING_ENABLED) {
-        const result = verifyStaffOnboarding(cur, email, fullName);
-        if (!result.ok) {
-          return result;
-        }
-        setState((prev) => ({
-          ...prev,
-          facilityConfig: result.facilityConfig,
-          activeFacility: result.facility.name,
-          auditLog: [
-            `Device configured for ${result.facility.name} via verified staff ${result.staff.name} (${result.staff.email})`,
-            ...prev.auditLog,
-          ],
-        }));
-        enqueuePersist(() =>
-          adminGeoRepository.saveDeviceConfig(
-            result.facilityConfig,
-            {
-              actorId: result.staff.id,
-              actorName: result.staff.name,
-            },
-            { facility: result.facility }
-          )
-        );
-        setOnboardingNotice(null);
-        showToast(`Device configured for ${result.facility.name}`);
-        setStack(['login']);
-        return { ok: true, facilityName: result.facility.name };
       }
 
       const localResult = verifyStaffOnboarding(cur, email, fullName);
@@ -1683,8 +2374,29 @@ export default function App() {
       confirmPassword: string;
     }): Promise<{ ok: true } | { ok: false; error: string }> => {
       const pendingMeta = pendingPasswordSetup;
+      if (!pendingMeta) {
+        return { ok: false, error: 'Sign-in session expired. Please sign in again.' };
+      }
+
+      if (pendingMeta.mode === 'recovery') {
+        const res = await completePasswordRecovery({
+          accountId: pendingMeta.accountId || null,
+          usernameOrCode: pendingMeta.usernameOrCode,
+          newPassword: payload.newPassword,
+          confirmPassword: payload.confirmPassword,
+        });
+        if (!res.ok) {
+          return res;
+        }
+
+        pendingAuthSessionRef.current = null;
+        setPendingPasswordSetup(null);
+        showToast('Password updated. Sign in with your new password.');
+        return { ok: true };
+      }
+
       const pendingSession = pendingAuthSessionRef.current;
-      if (!pendingMeta || !pendingSession) {
+      if (!pendingSession) {
         return { ok: false, error: 'Sign-in session expired. Please sign in again.' };
       }
 
@@ -1710,6 +2422,119 @@ export default function App() {
       return { ok: true };
     },
     [applyAuthenticatedSession, pendingPasswordSetup, showToast]
+  );
+
+  const handleRequestPasswordReset = useCallback(
+    async (
+      email: string
+    ): Promise<{ ok: true; message: string } | { ok: false; error: string }> => {
+      if (offlineRef.current) {
+        return {
+          ok: false,
+          error:
+            'Password recovery emails require an internet connection. Connect to the internet or ask your Officer in Charge / Administrator to reset your password.',
+        };
+      }
+      const res = await requestPasswordRecoveryEmail(email);
+      if (res.ok) {
+        showToast('If an active account matches that email, a recovery link has been sent.');
+      }
+      return res;
+    },
+    [showToast]
+  );
+
+  const handleResendAccountInvite = useCallback(
+    async (
+      accountId: string
+    ): Promise<{ ok: true; message?: string } | { ok: false; error: string }> => {
+      const cur = stateRef.current;
+      if (cur.offline || !isSupabaseConfigured) {
+        return {
+          ok: false,
+          error: 'Resending invitation emails requires an active online connection.',
+        };
+      }
+      const res = await syncStaffAccountProvisioning({
+        action: 'resend_invite',
+        accountId,
+        inviteRedirectTo: getInviteRedirectUrl(),
+      });
+      if (!res.synced) {
+        return {
+          ok: false,
+          error: res.error || 'Unable to resend invitation email right now.',
+        };
+      }
+      const target =
+        cur.staffList.find((s) => s.id === accountId) ||
+        cur.adminAccounts.find((a) => a.id === accountId);
+      const deliveryText =
+        res.deliveryKind === 'recovery'
+          ? `Account recovery email sent to ${target?.name || accountId}`
+          : `Invitation email resent to ${target?.name || accountId}`;
+      setState((prev) => ({
+        ...prev,
+        auditLog: [deliveryText, ...prev.auditLog],
+      }));
+      showToast(deliveryText);
+      return { ok: true, message: deliveryText };
+    },
+    [showToast]
+  );
+
+  const handleResetAccountPassword = useCallback(
+    async (
+      accountId: string,
+      newPassword: string
+    ): Promise<{ ok: true; message?: string } | { ok: false; error: string }> => {
+      const cur = stateRef.current;
+      if (cur.offline || !isSupabaseConfigured) {
+        return {
+          ok: false,
+          error: 'Resetting staff passwords requires an active online connection.',
+        };
+      }
+      const cleanPass = newPassword.trim();
+      if (cleanPass.length < 6) {
+        return {
+          ok: false,
+          error: 'Temporary password must be at least 6 characters.',
+        };
+      }
+      const res = await syncStaffAccountProvisioning({
+        action: 'reset_password',
+        accountId,
+        password: cleanPass,
+      });
+      if (!res.synced) {
+        return {
+          ok: false,
+          error: res.error || 'Unable to reset account password right now.',
+        };
+      }
+      const updatedAt = res.passwordUpdatedAt || new Date().toISOString();
+      enqueuePersist(async () => {
+        await authCacheRepository.updateAccountPasswordAndOnboarding(accountId, cleanPass, {
+          mustChangePassword: true,
+          passwordUpdatedAt: updatedAt,
+        });
+      });
+      const target =
+        cur.staffList.find((s) => s.id === accountId) ||
+        cur.adminAccounts.find((a) => a.id === accountId);
+      const msg = `Temporary password applied for ${target?.name || accountId}. They must set a personal password on next sign-in.`;
+      setState((prev) => ({
+        ...prev,
+        auditLog: [
+          `Temporary password reset issued for ${target?.name || accountId} by ${prev.staffName}`,
+          ...prev.auditLog,
+        ],
+      }));
+      showToast(msg);
+      return { ok: true, message: msg };
+    },
+    [enqueuePersist, showToast]
   );
 
   const handleCancelPendingPassword = useCallback(() => {
@@ -1799,6 +2624,10 @@ export default function App() {
 
   const handleStartEncounterType = useCallback(
     (type: EncounterType) => {
+      if (!currentPatient) {
+        showToast('Select or register a patient before starting an encounter.');
+        return;
+      }
       const cur = stateRef.current;
       const hasLab = (ENCOUNTER_FLAGS[type] || 'LDR').includes('L');
       const newDraft: Encounter = {
@@ -1825,12 +2654,18 @@ export default function App() {
       setDraftEncounter(newDraft);
       navigate('encounter');
     },
-    [currentPatient.id, navigate, resolveFacilityId]
+    [currentPatient, navigate, resolveFacilityId, showToast]
   );
 
   const handleSendLabOrder = useCallback(
     (tests: string[], updatedDraft: Encounter) => {
       const cur = stateRef.current;
+      const targetPatient =
+        cur.patients.find((p) => p.id === updatedDraft.patientId) || currentPatient;
+      if (!targetPatient) {
+        showToast('Select a patient record before sending a lab order.');
+        return;
+      }
       const facilityId = resolveFacilityId(cur);
       const labUid = `lab-${Date.now()}`;
       const createdAt = nowTimeLabel();
@@ -1852,8 +2687,8 @@ export default function App() {
           labQueue: [
             {
               uid: labUid,
-              patientId: currentPatient.id,
-              patientName: currentPatient.name,
+              patientId: targetPatient.id,
+              patientName: targetPatient.name,
               tests: tests.join(', '),
               items: tests,
               encounterUid: updatedDraft.uid,
@@ -1877,8 +2712,8 @@ export default function App() {
         await queueRepository.createLabOrder({
           id: labUid,
           encounterId: draftToPersist.uid,
-          patientId: currentPatient.id,
-          patientName: currentPatient.name,
+          patientId: targetPatient.id,
+          patientName: targetPatient.name,
           facilityId,
           items: tests,
           displayCreatedAt: createdAt,
@@ -1890,7 +2725,7 @@ export default function App() {
 
       showToast('Lab order sent. The laboratory is alerted.');
     },
-    [currentPatient.id, currentPatient.name, enqueuePersist, resolveFacilityId, showToast]
+    [currentPatient, enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleSaveAndWaitForLab = useCallback(
@@ -1941,12 +2776,18 @@ export default function App() {
         return;
       }
       const cur = stateRef.current;
+      const targetPatient =
+        cur.patients.find((p) => p.id === updatedDraft.patientId) || currentPatient;
+      if (!targetPatient) {
+        showToast('Select a patient record before sending a pharmacy order.');
+        return;
+      }
       const facilityId = resolveFacilityId(cur);
       const phUid = `ph-${Date.now()}`;
       const createdAt = nowTimeLabel();
       const labels = orders.map((o) => o.displayLabel);
       const queuePatientName =
-        target === 'newborn' ? `${currentPatient.name} (Newborn)` : currentPatient.name;
+        target === 'newborn' ? `${targetPatient.name} (Newborn)` : targetPatient.name;
       const draftToPersist: Encounter = {
         ...updatedDraft,
         facilityId: updatedDraft.facilityId || facilityId,
@@ -1965,7 +2806,7 @@ export default function App() {
           pharmQueue: [
             {
               uid: phUid,
-              patientId: currentPatient.id,
+              patientId: targetPatient.id,
               patientName: queuePatientName,
               meds: labels.join('; '),
               items: labels,
@@ -1991,7 +2832,7 @@ export default function App() {
         await queueRepository.createPharmacyOrder({
           id: phUid,
           encounterId: draftToPersist.uid,
-          patientId: currentPatient.id,
+          patientId: targetPatient.id,
           patientName: queuePatientName,
           facilityId,
           targetRecipient: target,
@@ -2009,17 +2850,20 @@ export default function App() {
           : 'Prescription sent to pharmacy. Pharmacy is alerted.'
       );
     },
-    [currentPatient.id, currentPatient.name, enqueuePersist, resolveFacilityId, showToast]
+    [currentPatient, enqueuePersist, resolveFacilityId, showToast]
   );
 
   const handleCompleteEncounter = useCallback(
     (finalDraft: Encounter) => {
       const cur = stateRef.current;
+      const motherPatient =
+        cur.patients.find((p) => p.id === finalDraft.patientId) || currentPatient;
       const facilityId = resolveFacilityId(cur);
       let toastMsg = cur.offline
         ? 'Saved offline on this device. Will sync when online.'
         : 'Encounter saved and synced.';
       const isLiveBirth =
+        Boolean(motherPatient) &&
         finalDraft.type === 'Labour/Delivery' &&
         finalDraft.extra?.['Newborn outcome'] === 'Live birth';
       const newbornIds = isLiveBirth
@@ -2035,21 +2879,21 @@ export default function App() {
 
       setState((prev) => {
         const nextPatients = [...prev.patients];
-        if (isLiveBirth && newbornIds) {
+        if (isLiveBirth && newbornIds && motherPatient) {
           nextPatients.push({
             id: newbornIds.id,
             uuid: newbornIds.uuid,
             shortId: newbornIds.shortId,
             shortIdStatus: newbornIds.shortIdStatus,
-            linkedMotherId: currentPatient.id,
+            linkedMotherId: motherPatient.id,
             facilityId,
-            name: `Baby of ${currentPatient.name}`,
+            name: `Baby of ${motherPatient.name}`,
             sex: finalDraft.extra?.['Newborn sex'] || 'Unknown',
             age: '0 days',
             allergies: '',
             bloodGroup: 'Newborn',
-            ward: currentPatient.ward,
-            address: currentPatient.address,
+            ward: motherPatient.ward,
+            address: motherPatient.address,
             pin: '1234',
           });
         }
@@ -2072,7 +2916,7 @@ export default function App() {
           facilityId,
           actorId: cur.staffId,
           actorName: cur.staffName,
-          motherForNewborn: isLiveBirth ? currentPatient : undefined,
+          motherForNewborn: isLiveBirth ? motherPatient : undefined,
           newbornIds: newbornIds ? { ...newbornIds, pin: '1234' } : undefined,
         });
       });
@@ -2098,6 +2942,14 @@ export default function App() {
       if (!activeTask) return;
       const cur = stateRef.current;
       const isLab = activeTask.kind === 'lab';
+      if (isLab && !cur.activePermissions.laboratory) {
+        showToast('Only Laboratory staff can enter and submit laboratory results.');
+        return;
+      }
+      if (!isLab && !cur.activePermissions.pharmacy) {
+        showToast('Only Pharmacy staff can dispense medicines.');
+        return;
+      }
       const task = isLab
         ? cur.labQueue.find((t) => t.uid === activeTask.uid)
         : cur.pharmQueue.find((t) => t.uid === activeTask.uid);
@@ -2256,8 +3108,82 @@ export default function App() {
     [enqueuePersist, navigate]
   );
 
+  const handleOpenRemoteMatchedPatient = useCallback(
+    async (match: NinConflictMatch) => {
+      if (!match?.id) return;
+      const cur = stateRef.current;
+      const localMatch = cur.patients.find((p) => p.id === match.id);
+      if (localMatch) {
+        setState((prev) => ({
+          ...prev,
+          verifiedPatients: { ...prev.verifiedPatients, [match.id]: true },
+        }));
+        setSelectedPatientId(match.id);
+        setProfileTab('Summary');
+        navigate('profile', false, match.id);
+        showToast(
+          `Opened existing record for ${localMatch.name} (ID ${getDisplayPatientId(
+            localMatch
+          )}).`
+        );
+        return;
+      }
+
+      if (cur.offline || !isSupabaseConfigured) {
+        showToast(
+          `Cross-facility record ${match.shortId} (${match.fullName}) requires an active internet connection to load.`
+        );
+        return;
+      }
+
+      showToast(`Loading longitudinal record for ${match.fullName}…`);
+      const hydrateRes = await hydratePatientLongitudinalFromCloud(match.id);
+      if (!hydrateRes.ok) {
+        showToast(
+          hydrateRes.error || 'Unable to load cross-facility longitudinal record.'
+        );
+        return;
+      }
+
+      const latest = stateRef.current;
+      const hydrated = await loadCareSyncStateFromSqlite(offlineRef.current, {
+        position: latest.position,
+        effectiveRole: latest.effectiveRole,
+        activePermissions: latest.activePermissions,
+        staffName: latest.staffName,
+        staffId: latest.staffId,
+        activeAdminAccountId: latest.activeAdminAccountId,
+        viewingFacilityId: latest.viewingFacilityId,
+        adminViewContext: latest.adminViewContext,
+        activeFacility: latest.activeFacility,
+        assistantGranted: latest.assistantGranted,
+      });
+
+      setState((prev) =>
+        scopeCareSyncStateForSession({
+          ...hydrated.state,
+          offline: prev.offline,
+          pendingCount: prev.pendingCount,
+          syncedCount: prev.syncedCount,
+          lastSyncedLabel: prev.lastSyncedLabel,
+          verifiedPatients: { ...prev.verifiedPatients, [match.id]: true },
+          emergencyOverrides: prev.emergencyOverrides,
+          muteSound: prev.muteSound,
+          ninGateEnabled: hydrated.state.ninGateEnabled,
+        })
+      );
+      setSelectedPatientId(match.id);
+      setProfileTab('Summary');
+      navigate('profile', false, match.id);
+      showToast(
+        `Opened cross-facility record for ${match.fullName} (ID ${match.shortId}).`
+      );
+    },
+    [navigate, showToast]
+  );
+
   const handleUpdatePatientNin = useCallback(
-    (patientId: string, rawNin: string): boolean => {
+    async (patientId: string, rawNin: string): Promise<boolean> => {
       const cur = stateRef.current;
       if (!cur.activePermissions.patients || isAdminRole(cur.position)) {
         showToast('You are not authorized to add or update a patient NIN.');
@@ -2284,6 +3210,22 @@ export default function App() {
           `This NIN is already associated with ${existingOwner.name} (ID ${getDisplayPatientId(
             existingOwner
           )}).`
+        );
+        return false;
+      }
+
+      const crossFacilityConflict = await checkNinBlindHashAcrossFacilities(
+        cleanNin,
+        patientId
+      );
+      if (crossFacilityConflict.conflict) {
+        const matched = crossFacilityConflict.match;
+        showToast(
+          matched
+            ? `NIN already registered to ${matched.fullName} (ID ${matched.shortId}) at ${
+                matched.originFacilityName || 'another facility'
+              }.`
+            : 'This NIN is already associated with another MaKSET patient.'
         );
         return false;
       }
@@ -2333,6 +3275,87 @@ export default function App() {
       return true;
     },
     [enqueuePersist, resolveFacilityId, showToast]
+  );
+
+  const handleToggleNinGate = useCallback(() => {
+    const cur = stateRef.current;
+    const nextGate = !cur.ninGateEnabled;
+    const isSupreme = cur.position === 'supreme_admin';
+
+    setState((prev) => ({
+      ...prev,
+      ninGateEnabled: nextGate,
+      pendingCount: isSupreme && prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
+    }));
+
+    enqueuePersist(async () => {
+      if (isSupreme) {
+        await adminGeoRepository.setGlobalSetting('ninGateEnabled', nextGate, {
+          enqueueSync: cur.offline,
+        });
+        if (!cur.offline && isSupabaseConfigured) {
+          const res = await pushGlobalSystemSettingToCloud('ninGateEnabled', nextGate);
+          if (!res.synced) {
+            await adminGeoRepository.setGlobalSetting('ninGateEnabled', nextGate, {
+              enqueueSync: true,
+            });
+            if (res.error) {
+              showToast(res.error);
+            }
+          } else {
+            await adminGeoRepository.setSetting('syncedCount', cur.syncedCount + 1);
+          }
+        }
+      } else {
+        await adminGeoRepository.setSetting('ninGateEnabled', nextGate);
+      }
+    });
+
+    showToast(
+      nextGate
+        ? 'NIN biometric verification gate enabled'
+        : 'NIN biometric verification gate disabled'
+    );
+  }, [enqueuePersist, showToast]);
+
+  const handleRetrySyncIssue = useCallback(
+    (outboxId: number) => {
+      enqueuePersist(async () => {
+        await outboxRepository.resetConflictToPending(outboxId);
+        const remaining = await outboxRepository.listIssues().catch(() => []);
+        setSyncIssues(remaining);
+      });
+      showToast(
+        offlineRef.current
+          ? 'Re-queued locally. Will sync automatically when online.'
+          : 'Re-queued for automatic cloud sync.'
+      );
+    },
+    [enqueuePersist, showToast]
+  );
+
+  const handleRetryAllSyncIssues = useCallback(() => {
+    enqueuePersist(async () => {
+      await outboxRepository.resetAllIssuesToPending();
+      setSyncIssues([]);
+    });
+    showToast(
+      offlineRef.current
+        ? 'All blocked records re-queued for automatic sync when online.'
+        : 'All blocked records re-queued for automatic cloud sync.'
+    );
+  }, [enqueuePersist, showToast]);
+
+  const handleDismissSyncIssue = useCallback(
+    (outboxId: number) => {
+      enqueuePersist(async () => {
+        await outboxRepository.removeById(outboxId);
+        const remaining = await outboxRepository.listIssues().catch(() => []);
+        setSyncIssues(remaining);
+      });
+      showToast('Sync alert dismissed. Local record remains preserved on this device.');
+    },
+    [enqueuePersist, showToast]
   );
 
   if (currentScreen === 'splash') {
@@ -2400,6 +3423,7 @@ export default function App() {
           pendingPasswordSetup={pendingPasswordSetup}
           onToggleDark={() => setDarkMode((d) => !d)}
           onSignIn={handleSignIn}
+          onRequestPasswordReset={handleRequestPasswordReset}
           onCompletePendingPassword={handleCompletePendingPassword}
           onCancelPendingPassword={handleCancelPendingPassword}
           onOpenOnboarding={
@@ -2436,30 +3460,45 @@ export default function App() {
     register: { title: 'Register Patient', subtitle: 'Capture identity once' },
     verify: { title: 'Verify Patient', subtitle: 'Patient must be present' },
     profile: {
-      title: currentPatient.name,
-      subtitle: `MaKSET ID: ${getDisplayPatientId(currentPatient)}`,
+      title: currentPatient?.name || 'Patient Profile',
+      subtitle: currentPatient
+        ? `MaKSET ID: ${getDisplayPatientId(currentPatient)}`
+        : 'No patient selected',
     },
     hist: {
       title: 'Patient History',
-      subtitle: `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`,
+      subtitle: currentPatient
+        ? `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`
+        : 'No patient selected',
     },
     shr: {
       title: 'Share History',
-      subtitle: `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`,
+      subtitle: currentPatient
+        ? `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`
+        : 'No patient selected',
     },
-    sel: { title: 'New Encounter', subtitle: currentPatient.name },
+    sel: { title: 'New Encounter', subtitle: currentPatient?.name || 'No patient selected' },
     encounter: {
       title: `${draftEncounter?.type || 'Clinical'} Encounter`,
-      subtitle: `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`,
+      subtitle: currentPatient
+        ? `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`
+        : 'No patient selected',
     },
     tasks: {
-      title: 'Tasks',
+      title:
+        state.activePermissions.laboratory && !state.activePermissions.pharmacy
+          ? 'Lab Queue'
+          : state.activePermissions.pharmacy && !state.activePermissions.laboratory
+            ? 'Pharmacy Queue'
+            : 'Tasks',
       subtitle:
-        state.effectiveRole === 'lab'
+        state.effectiveRole === 'lab' ||
+        (state.activePermissions.laboratory && !state.activePermissions.pharmacy)
           ? 'Lab investigations waiting'
-          : state.effectiveRole === 'pharm'
+          : state.effectiveRole === 'pharm' ||
+              (state.activePermissions.pharmacy && !state.activePermissions.laboratory)
             ? 'Prescriptions to dispense'
-            : 'Work inbox',
+            : 'Laboratory & pharmacy queues',
     },
     tdet: {
       title: activeTask?.kind === 'lab' ? 'Enter Results' : 'Dispense Medicines',
@@ -2469,8 +3508,8 @@ export default function App() {
           : state.pharmQueue.find((t) => t.uid === activeTask?.uid)?.patientName) || '',
     },
     notif: { title: 'Notifications', subtitle: 'Lab, pharmacy & referral updates' },
-    ref: { title: 'Refer Patient', subtitle: currentPatient.name },
-    note: { title: 'Referral Note', subtitle: currentPatient.name },
+    ref: { title: 'Refer Patient', subtitle: currentPatient?.name || 'No patient selected' },
+    note: { title: 'Referral Note', subtitle: currentPatient?.name || '' },
     refs: { title: 'Referrals', subtitle: `Sent from ${state.activeFacility}` },
     rfo: { title: 'Referral Outcome', subtitle: 'Send feedback to referring PHC' },
     reports: { title: 'Reports', subtitle: 'Automated monthly facility summary' },
@@ -2478,7 +3517,9 @@ export default function App() {
     surv: { title: 'Surveillance', subtitle: 'IDSR early-warning signals' },
     cs: {
       title: 'Case Notification',
-      subtitle: `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`,
+      subtitle: currentPatient
+        ? `${currentPatient.name} · ID ${getDisplayPatientId(currentPatient)}`
+        : 'No patient selected',
     },
     more: { title: 'Sync & Settings', subtitle: state.activeFacility },
     stf: { title: 'Staff & Access Control', subtitle: state.activeFacility },
@@ -2586,16 +3627,7 @@ export default function App() {
         enqueuePersist(() => adminGeoRepository.setSetting('muteSound', nextMute));
         showToast(nextMute ? 'Alert sound muted' : 'Alert sound enabled');
       }}
-      onToggleNinGate={() => {
-        const nextGate = !stateRef.current.ninGateEnabled;
-        setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
-        enqueuePersist(() => adminGeoRepository.setSetting('ninGateEnabled', nextGate));
-        showToast(
-          nextGate
-            ? 'NIN biometric verification gate enabled'
-            : 'NIN biometric verification gate disabled'
-        );
-      }}
+      onToggleNinGate={handleToggleNinGate}
       onToggleDark={() => setDarkMode((d) => !d)}
       onLogout={handleLogout}
       onToast={showToast}
@@ -2615,37 +3647,50 @@ export default function App() {
           onCreateFacility={handleCreateFacility}
           onUpdateFacility={handleUpdateFacility}
           onChangeFacilityStatus={handleChangeFacilityStatus}
+          onDeleteFacility={handleDeleteFacility}
           onCreateAdminAccount={handleCreateAdminAccount}
+          onUpdateAdminAccount={handleUpdateAdminAccount}
+          onDeleteAdminAccount={handleDeleteAdminAccount}
           onSetAdminStatus={handleSetAdminStatus}
-          onSetStaffStatus={(staffId, status) => {
+          onResendInvite={handleResendAccountInvite}
+          onResetAccountPassword={handleResetAccountPassword}
+          onSetStaffStatus={async (staffId, status) => {
             const cur = stateRef.current;
+            if (!cur.offline && isSupabaseConfigured) {
+              const res = await syncStaffAccountProvisioning({
+                action: 'set_status',
+                accountId: staffId,
+                status,
+              });
+              if (!res.synced && res.error) {
+                showToast(res.error);
+                return;
+              }
+            }
             setState((prev) => ({
               ...prev,
               staffList: prev.staffList.map((s) =>
                 s.id === staffId ? { ...s, status } : s
               ),
+              pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
             enqueuePersist(() =>
-              authCacheRepository.setAccountStatus(staffId, status, {
-                actorId: cur.staffId,
-                actorName: cur.staffName,
-              })
+              authCacheRepository.setAccountStatus(
+                staffId,
+                status,
+                {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                },
+                { enqueueSync: cur.offline }
+              )
             );
             const target = cur.staffList.find((s) => s.id === staffId);
             showToast(`${target?.name || 'Account'}: ${status}`);
           }}
           onBindDeviceFacility={handleAdminSaveFacilityConfig}
           onClearDeviceFacility={handleClearDeviceFacility}
-          onToggleNinGate={() => {
-            const nextGate = !stateRef.current.ninGateEnabled;
-            setState((prev) => ({ ...prev, ninGateEnabled: !prev.ninGateEnabled }));
-            enqueuePersist(() => adminGeoRepository.setSetting('ninGateEnabled', nextGate));
-            showToast(
-              nextGate
-                ? 'NIN biometric verification gate enabled'
-                : 'NIN biometric verification gate disabled'
-            );
-          }}
+          onToggleNinGate={handleToggleNinGate}
           onToggleMute={() => {
             const nextMute = !stateRef.current.muteSound;
             setState((prev) => ({ ...prev, muteSound: !prev.muteSound }));
@@ -2701,19 +3746,36 @@ export default function App() {
             state={state}
             currentScreen={currentScreen}
             onNavigate={(r, reset) => navigate(r, reset)}
-            onSetStaffStatus={(staffId, status) => {
+            onSetStaffStatus={async (staffId, status) => {
               const cur = stateRef.current;
+              if (!cur.offline && isSupabaseConfigured) {
+                const res = await syncStaffAccountProvisioning({
+                  action: 'set_status',
+                  accountId: staffId,
+                  status,
+                });
+                if (!res.synced && res.error) {
+                  showToast(res.error);
+                  return;
+                }
+              }
               setState((prev) => ({
                 ...prev,
                 staffList: prev.staffList.map((s) =>
                   s.id === staffId ? { ...s, status } : s
                 ),
+                pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
               }));
               enqueuePersist(() =>
-                authCacheRepository.setAccountStatus(staffId, status, {
-                  actorId: cur.staffId,
-                  actorName: cur.staffName,
-                })
+                authCacheRepository.setAccountStatus(
+                  staffId,
+                  status,
+                  {
+                    actorId: cur.staffId,
+                    actorName: cur.staffName,
+                  },
+                  { enqueueSync: cur.offline }
+                )
               );
               const target = cur.staffList.find((s) => s.id === staffId);
               showToast(`${target?.name || 'Account'}: ${status}`);
@@ -2822,11 +3884,13 @@ export default function App() {
             setProfileTab('Summary');
             navigate('profile', false, pid);
           }}
+          onCheckNinConflict={(rawNin) => checkNinBlindHashAcrossFacilities(rawNin)}
+          onOpenRemoteMatchedPatient={handleOpenRemoteMatchedPatient}
           onToast={showToast}
         />
       )}
 
-      {currentScreen === 'verify' && (
+      {currentScreen === 'verify' && currentPatient && (
         <PatientVerifyView
           patient={currentPatient}
           offline={state.offline}
@@ -2875,7 +3939,7 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'profile' && (
+      {currentScreen === 'profile' && currentPatient && (
         <PatientProfileView
           state={state}
           patient={currentPatient}
@@ -2885,10 +3949,19 @@ export default function App() {
           onNavigate={(r) => navigate(r)}
           onContinueEncounter={handleOpenReadyEncounter}
           onUpdatePatientNin={handleUpdatePatientNin}
+          onCheckNinConflict={(rawNin, excludePatientId) =>
+            checkNinBlindHashAcrossFacilities(rawNin, excludePatientId)
+          }
+          onOpenRemoteMatchedPatient={handleOpenRemoteMatchedPatient}
+          onOpenLocalPatient={(pid) => {
+            setSelectedPatientId(pid);
+            setProfileTab('Summary');
+            navigate('profile', false, pid);
+          }}
         />
       )}
 
-      {currentScreen === 'hist' && (
+      {currentScreen === 'hist' && currentPatient && (
         <PatientHistoryView
           state={state}
           patient={currentPatient}
@@ -2898,7 +3971,7 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'shr' && (
+      {currentScreen === 'shr' && currentPatient && (
         <ShareHistoryView
           state={state}
           patient={currentPatient}
@@ -2941,7 +4014,7 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'sel' && (
+      {currentScreen === 'sel' && currentPatient && (
         <EncounterSelectView
           state={state}
           patient={currentPatient}
@@ -2950,7 +4023,7 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'encounter' && draftEncounter && (
+      {currentScreen === 'encounter' && draftEncounter && currentPatient && (
         <EncounterFormView
           state={state}
           patient={currentPatient}
@@ -2969,10 +4042,18 @@ export default function App() {
         <TasksView
           state={state}
           onOpenLabTask={(uid) => {
+            if (!stateRef.current.activePermissions.laboratory) {
+              showToast('Only Laboratory staff can open laboratory orders.');
+              return;
+            }
             setActiveTask({ kind: 'lab', uid });
             navigate('tdet');
           }}
           onOpenPharmTask={(uid) => {
+            if (!stateRef.current.activePermissions.pharmacy) {
+              showToast('Only Pharmacy staff can open pharmacy orders.');
+              return;
+            }
             setActiveTask({ kind: 'ph', uid });
             navigate('tdet');
           }}
@@ -3011,7 +4092,7 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'ref' && (
+      {currentScreen === 'ref' && currentPatient && (
         <ReferPatientView
           state={state}
           patient={currentPatient}
@@ -3163,7 +4244,7 @@ export default function App() {
         <SurveillanceView state={state} onNotifyCase={() => navigate('cs')} />
       )}
 
-      {currentScreen === 'cs' && (
+      {currentScreen === 'cs' && currentPatient && (
         <CaseNotificationView
           patient={currentPatient}
           onSubmitCase={({ disease, onsetDate, symptoms, sampleTaken, notes }) => {
@@ -3176,12 +4257,9 @@ export default function App() {
                   f.id === cur.facilityConfig.facilityId ||
                   f.name === cur.activeFacility
               ) || cur.facilities[0];
-            const facilityId =
-              matchedFac?.id || cur.facilityConfig.facilityId || 'fac-bau-kat-001';
-            const lgaId =
-              matchedFac?.lgaId || cur.facilityConfig.lgaId || 'lga-bau-katagum';
-            const stateId =
-              matchedFac?.stateId || cur.facilityConfig.stateId || 'state-bauchi';
+            const facilityId = matchedFac?.id || cur.facilityConfig.facilityId || '';
+            const lgaId = matchedFac?.lgaId || cur.facilityConfig.lgaId || '';
+            const stateId = matchedFac?.stateId || cur.facilityConfig.stateId || '';
             const caseId = `cn-${Date.now()}`;
             const survId = `SURV-${100 + cur.surveillanceNotifications.length + 1}-${String(Date.now()).slice(-4)}`;
             const patientLabel = `${currentPatient.name.split(' ')[0]} · ID ${getDisplayPatientId(currentPatient)}`;
@@ -3280,6 +4358,10 @@ export default function App() {
       {currentScreen === 'more' && (
         <SyncMoreView
           state={state}
+          syncIssues={syncIssues}
+          onRetrySyncIssue={handleRetrySyncIssue}
+          onRetryAllSyncIssues={handleRetryAllSyncIssues}
+          onDismissSyncIssue={handleDismissSyncIssue}
           onNavigate={(r) => navigate(r)}
           onResetDemoData={resetDemoDataHandler}
           onLogout={handleLogout}
@@ -3289,8 +4371,19 @@ export default function App() {
       {currentScreen === 'stf' && (
         <StaffManagementView
           state={state}
-          onSetStaffStatus={(staffId: string, status: StaffStatus) => {
+          onSetStaffStatus={async (staffId: string, status: StaffStatus) => {
             const cur = stateRef.current;
+            if (!cur.offline && isSupabaseConfigured) {
+              const res = await syncStaffAccountProvisioning({
+                action: 'set_status',
+                accountId: staffId,
+                status,
+              });
+              if (!res.synced && res.error) {
+                showToast(res.error);
+                return;
+              }
+            }
             setState((prev) => ({
               ...prev,
               staffList: prev.staffList.map((s) =>
@@ -3299,17 +4392,15 @@ export default function App() {
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
             enqueuePersist(async () => {
-              await authCacheRepository.setAccountStatus(staffId, status, {
-                actorId: cur.staffId,
-                actorName: cur.staffName,
-              });
-              if (!cur.offline) {
-                await syncStaffAccountProvisioning({
-                  action: 'set_status',
-                  accountId: staffId,
-                  status,
-                });
-              }
+              await authCacheRepository.setAccountStatus(
+                staffId,
+                status,
+                {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                },
+                { enqueueSync: cur.offline }
+              );
             });
             const target = cur.staffList.find((s) => s.id === staffId);
             showToast(`${target?.name || 'Staff'}: ${status}`);
@@ -3332,10 +4423,15 @@ export default function App() {
               pendingCount: prev.offline ? prev.pendingCount + 1 : prev.pendingCount,
             }));
             enqueuePersist(async () => {
-              await authCacheRepository.updateStaffPermissions(staffId, permissions, {
-                actorId: cur.staffId,
-                actorName: cur.staffName,
-              });
+              await authCacheRepository.updateStaffPermissions(
+                staffId,
+                permissions,
+                {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                },
+                { enqueueSync: cur.offline }
+              );
               if (!cur.offline && isSupabaseConfigured) {
                 const permRes = await syncStaffAccountProvisioning({
                   action: 'update_permissions',
@@ -3517,10 +4613,171 @@ export default function App() {
             );
             return { ok: true };
           }}
+          onResendInvite={handleResendAccountInvite}
+          onResetStaffPassword={handleResetAccountPassword}
           onToast={showToast}
         />
       )}
 
+      {pendingNinConflicts.length > 0 &&
+        (() => {
+          const conflict = pendingNinConflicts[0];
+          const isBusy = ninConflictBusyId === conflict.localPatientId;
+          return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="nin-conflict-title"
+                className="w-full max-w-lg rounded-2xl border border-[#E6B800] dark:border-amber-700 bg-white dark:bg-[#15221B] p-6 space-y-4 shadow-xl"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <span className="inline-block rounded-lg bg-amber-100 dark:bg-amber-950/60 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                      Cross-Facility NIN Reconciliation ({pendingNinConflicts.length} pending)
+                    </span>
+                    <h3
+                      id="nin-conflict-title"
+                      className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]"
+                    >
+                      Duplicate NIN Detected During Sync
+                    </h3>
+                  </div>
+                </div>
+
+                <p className="text-xs leading-relaxed text-[#43564B] dark:text-[#AFC3B7]">
+                  Offline record{' '}
+                  <span className="font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                    {conflict.localPatientName}
+                  </span>{' '}
+                  (<span className="font-mono-tabular">{conflict.localShortId}</span>) cannot sync
+                  this NIN because it already belongs to an existing MaKSET patient.
+                </p>
+
+                {conflict.remoteMatch && (
+                  <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#F7FAF8] dark:bg-[#192820] p-3.5 text-xs space-y-1">
+                    <div className="font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                      Existing Matched Patient
+                    </div>
+                    <div className="font-semibold text-sm text-[#13221A] dark:text-[#EAF2ED]">
+                      {conflict.remoteMatch.fullName} ·{' '}
+                      <span className="font-mono-tabular">
+                        {conflict.remoteMatch.shortId}
+                      </span>
+                    </div>
+                    <div className="text-[#5D6E64] dark:text-[#98AEA1]">
+                      {conflict.remoteMatch.sex} · {conflict.remoteMatch.ageLabel} · Origin:{' '}
+                      {conflict.remoteMatch.originFacilityName || 'Registered facility'}
+                    </div>
+                    {conflict.remoteMatch.ninMasked && (
+                      <div className="font-mono-tabular text-[#5D6E64] dark:text-[#98AEA1]">
+                        Masked NIN: {conflict.remoteMatch.ninMasked}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2 pt-1">
+                  {conflict.remoteMatch && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        const match = conflict.remoteMatch;
+                        if (!match) return;
+                        setNinConflictBusyId(conflict.localPatientId);
+                        try {
+                          await handleOpenRemoteMatchedPatient(match);
+                          dismissedNinConflictIdsRef.current.add(conflict.outboxId);
+                          setPendingNinConflicts((prev) =>
+                            prev.filter((c) => c.outboxId !== conflict.outboxId)
+                          );
+                        } finally {
+                          setNinConflictBusyId(null);
+                        }
+                      }}
+                      className="min-h-[42px] w-full rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60"
+                    >
+                      Open Existing Record ({conflict.remoteMatch.shortId})
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={async () => {
+                      const cur = stateRef.current;
+                      setNinConflictBusyId(conflict.localPatientId);
+                      try {
+                        await resolveNinConflictClearLocal(
+                          conflict.outboxId,
+                          conflict.localPatientId,
+                          {
+                            actorId: cur.staffId,
+                            actorName: cur.staffName,
+                            facilityId: resolveFacilityId(cur),
+                          }
+                        );
+                        const counts = await outboxRepository.getCounts().catch(() => null);
+                        setState((prev) => ({
+                          ...prev,
+                          patients: prev.patients.map((p) =>
+                            p.id === conflict.localPatientId
+                              ? { ...p, nin: undefined, ninUpdatedAt: undefined }
+                              : p
+                          ),
+                          pendingCount: counts ? counts.pending : prev.pendingCount,
+                          auditLog: [
+                            `${prev.staffName} cleared conflicting NIN for ${conflict.localPatientName} (${conflict.localShortId}) to resume sync`,
+                            ...prev.auditLog,
+                          ],
+                        }));
+                        setPendingNinConflicts((prev) =>
+                          prev.filter((c) => c.outboxId !== conflict.outboxId)
+                        );
+                        if (!offlineRef.current) {
+                          scheduleAutoSync(150, {
+                            toastMessage:
+                              'Conflicting NIN cleared; patient demographic record synced.',
+                          });
+                        } else {
+                          showToast('Conflicting NIN cleared locally.');
+                        }
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error
+                            ? err.message
+                            : 'Unable to clear conflicting NIN.'
+                        );
+                      } finally {
+                        setNinConflictBusyId(null);
+                      }
+                    }}
+                    className="min-h-[42px] w-full rounded-xl border border-[#C62828] px-4 text-xs font-bold text-[#C62828] dark:text-rose-300 hover:bg-[#FDE4E4] dark:hover:bg-[#381B1B] disabled:opacity-60"
+                  >
+                    {isBusy
+                      ? 'Clearing NIN & Resuming Sync…'
+                      : 'Clear Conflicting NIN & Resume Demographic Sync'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      dismissedNinConflictIdsRef.current.add(conflict.outboxId);
+                      setPendingNinConflicts((prev) =>
+                        prev.filter((c) => c.outboxId !== conflict.outboxId)
+                      );
+                    }}
+                    className="min-h-[38px] w-full rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                  >
+                    Dismiss for Now
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
     </AppShell>
   );
 }

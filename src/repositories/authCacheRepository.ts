@@ -406,7 +406,8 @@ export const authCacheRepository = {
   async updateStaffPermissions(
     userId: string,
     permissions: AccessPermissions,
-    actor: { actorId?: string; actorName: string }
+    actor: { actorId?: string; actorName: string },
+    options?: { enqueueSync?: boolean }
   ): Promise<void> {
     const now = new Date().toISOString();
     await sqliteClient.withTransaction(async (tx) => {
@@ -446,18 +447,20 @@ export const authCacheRepository = {
         ]
       );
 
-      await enqueueOutboxMutation(tx, {
-        entityTable: 'user_accounts_cache',
-        entityId: userId,
-        operation: 'upsert',
-        payload: {
-          id: userId,
-          permissions,
-          client_updated_at: now,
-        },
-        baseSyncVersion: Number(cur.sync_version ?? 1),
-        dependencyTier: 1,
-      });
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          operation: 'upsert',
+          payload: {
+            id: userId,
+            permissions,
+            client_updated_at: now,
+          },
+          baseSyncVersion: Number(cur.sync_version ?? 1),
+          dependencyTier: 1,
+        });
+      }
 
       await insertAuditLogTx(
         tx,
@@ -478,7 +481,8 @@ export const authCacheRepository = {
   async setAccountStatus(
     userId: string,
     status: StaffStatus,
-    actor: { actorId?: string; actorName: string }
+    actor: { actorId?: string; actorName: string },
+    options?: { enqueueSync?: boolean }
   ): Promise<void> {
     const now = new Date().toISOString();
     await sqliteClient.withTransaction(async (tx) => {
@@ -499,18 +503,20 @@ export const authCacheRepository = {
         [status, now, nextVersion, userId]
       );
 
-      await enqueueOutboxMutation(tx, {
-        entityTable: 'user_accounts_cache',
-        entityId: userId,
-        operation: 'status_transition',
-        payload: {
-          id: userId,
-          status,
-          client_updated_at: now,
-        },
-        baseSyncVersion: Number(cur.sync_version ?? 1),
-        dependencyTier: 1,
-      });
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          operation: 'status_transition',
+          payload: {
+            id: userId,
+            status,
+            client_updated_at: now,
+          },
+          baseSyncVersion: Number(cur.sync_version ?? 1),
+          dependencyTier: 1,
+        });
+      }
 
       await insertAuditLogTx(
         tx,
@@ -522,6 +528,177 @@ export const authCacheRepository = {
           entityTable: 'user_accounts_cache',
           entityId: userId,
           summary: `${actor.actorName} changed account status for ${String(cur.full_name)} to ${status}`,
+        },
+        true
+      );
+    });
+  },
+
+  async updateAccountDetails(
+    userId: string,
+    updates: {
+      fullName: string;
+      username: string;
+      contactEmail?: string | null;
+      authLoginEmail?: string | null;
+      role: string;
+      status: StaffStatus;
+      assignedStateId?: string | null;
+      assignedLgaId?: string | null;
+      assignedFacilityId?: string | null;
+      facilityName?: string;
+    },
+    actor: { actorId?: string; actorName: string },
+    options?: { enqueueSync?: boolean; newPassword?: string }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    const verifierHash =
+      options?.newPassword && options.newPassword.trim().length >= 6
+        ? await platformKeyProvider.deriveVerifierHash(options.newPassword.trim())
+        : null;
+
+    await sqliteClient.withTransaction(async (tx) => {
+      const existing = await tx.query<Record<string, unknown>>(
+        `SELECT * FROM user_accounts_cache WHERE id = ? LIMIT 1;`,
+        [userId]
+      );
+      if (existing.length === 0) {
+        throw new Error(`Account not found: ${userId}`);
+      }
+      const cur = existing[0];
+      const nextVersion = Number(cur.sync_version ?? 1) + 1;
+
+      await tx.run(
+        `UPDATE user_accounts_cache
+            SET full_name = ?,
+                username = ?,
+                contact_email = ?,
+                auth_login_email = ?,
+                role = ?,
+                status = ?,
+                assigned_state_id = ?,
+                assigned_lga_id = ?,
+                assigned_facility_id = ?,
+                facility_name = ?,
+                offline_verifier_hash = COALESCE(?, offline_verifier_hash),
+                client_updated_at = ?,
+                sync_version = ?
+          WHERE id = ?;`,
+        [
+          updates.fullName,
+          updates.username,
+          updates.contactEmail ?? null,
+          updates.authLoginEmail ?? (updates.contactEmail || null),
+          updates.role,
+          updates.status,
+          updates.assignedStateId ?? null,
+          updates.assignedLgaId ?? null,
+          updates.assignedFacilityId ?? null,
+          updates.facilityName ?? '',
+          verifierHash,
+          now,
+          nextVersion,
+          userId,
+        ]
+      );
+
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          operation: 'upsert',
+          payload: {
+            id: userId,
+            action: 'update_account',
+            fullName: updates.fullName,
+            username: updates.username,
+            contactEmail: updates.contactEmail ?? null,
+            authLoginEmail: updates.authLoginEmail ?? null,
+            role: updates.role,
+            status: updates.status,
+            assignedStateId: updates.assignedStateId ?? null,
+            assignedLgaId: updates.assignedLgaId ?? null,
+            assignedFacilityId: updates.assignedFacilityId ?? null,
+            facilityName: updates.facilityName ?? '',
+            client_updated_at: now,
+          },
+          baseSyncVersion: Number(cur.sync_version ?? 1),
+          dependencyTier: 1,
+        });
+      }
+
+      await insertAuditLogTx(
+        tx,
+        {
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          facilityId: updates.assignedFacilityId || undefined,
+          actionType: 'UPDATE_ADMIN_ACCOUNT',
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          summary: `${actor.actorName} updated account ${updates.fullName} (@${updates.username})`,
+        },
+        true
+      );
+    });
+  },
+
+  async softDeleteAccount(
+    userId: string,
+    actor: { actorId?: string; actorName: string },
+    options?: { enqueueSync?: boolean }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      const existing = await tx.query<Record<string, unknown>>(
+        `SELECT id, full_name, username, assigned_facility_id, sync_version FROM user_accounts_cache WHERE id = ? LIMIT 1;`,
+        [userId]
+      );
+      if (existing.length === 0) return;
+      const cur = existing[0];
+
+      await tx.run(
+        `UPDATE user_accounts_cache
+            SET status = 'Terminated',
+                deleted_at = ?,
+                client_updated_at = ?,
+                sync_version = ?
+          WHERE id = ?;`,
+        [now, now, Number(cur.sync_version ?? 1) + 1, userId]
+      );
+
+      await tx.run(
+        `DELETE FROM local_sync_outbox
+          WHERE entity_table = 'user_accounts_cache' AND entity_id = ?;`,
+        [userId]
+      );
+
+      if (options?.enqueueSync !== false) {
+        await enqueueOutboxMutation(tx, {
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          operation: 'delete',
+          payload: {
+            id: userId,
+            action: 'delete_account',
+            deleted_at: now,
+            client_updated_at: now,
+          },
+          baseSyncVersion: Number(cur.sync_version ?? 1),
+          dependencyTier: 1,
+        });
+      }
+
+      await insertAuditLogTx(
+        tx,
+        {
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          facilityId: cur.assigned_facility_id ? String(cur.assigned_facility_id) : undefined,
+          actionType: 'ARCHIVE_ACCOUNT',
+          entityTable: 'user_accounts_cache',
+          entityId: userId,
+          summary: `${actor.actorName} archived account ${String(cur.full_name)} (@${String(cur.username)})`,
         },
         true
       );

@@ -473,6 +473,24 @@ export const patientRepository = {
         ]
       );
 
+      await enqueueOutboxMutation(tx, {
+        idempotencyKey: id,
+        entityTable: 'patient_verification_events',
+        entityId: id,
+        operation: 'upsert',
+        payload: {
+          id,
+          patient_id: input.patientId,
+          facility_id: input.facilityId || null,
+          staff_id: input.staffId || null,
+          method: input.method,
+          emergency_reason: input.emergencyReason || null,
+          verified_at: now,
+          origin_device_id: deviceId,
+        },
+        dependencyTier: 3,
+      });
+
       await insertAuditLogTx(
         tx,
         {
@@ -485,6 +503,107 @@ export const patientRepository = {
           summary: `${input.staffName} verified patient ${input.patientId} via ${input.method}${
             input.emergencyReason ? ` (${input.emergencyReason})` : ''
           }`,
+        },
+        true
+      );
+    });
+  },
+
+  async findLocalNinConflict(
+    rawNin: string,
+    excludePatientId?: string
+  ): Promise<{
+    id: string;
+    shortId: string;
+    shortIdStatus: Patient['shortIdStatus'];
+    fullName: string;
+    sex: string;
+    ageLabel: string;
+    originFacilityId: string | null;
+    originFacilityName: string;
+    ninMasked: string | null;
+  } | null> {
+    const cleanNin = normalizeNin(rawNin);
+    if (!isValidNin(cleanNin)) return null;
+
+    const ninHash = await platformKeyProvider.deriveVerifierHash(
+      cleanNin,
+      '6d616b7365745f6e696e5f73616c74'
+    );
+
+    const rows = await sqliteClient.query<Record<string, unknown>>(
+      `SELECT p.id, p.short_id, p.short_id_status, p.full_name, p.sex, p.age_label,
+              p.origin_facility_id, f.name AS origin_facility_name, s.nin_masked
+         FROM patient_sensitive_local s
+         JOIN patients p ON p.id = s.patient_id
+         LEFT JOIN facilities f ON f.id = p.origin_facility_id
+        WHERE s.nin_blind_hash = ?
+          AND p.deleted_at IS NULL
+          AND (? IS NULL OR p.id != ?)
+        LIMIT 1;`,
+      [ninHash, excludePatientId || null, excludePatientId || null]
+    );
+
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    return {
+      id: String(row.id),
+      shortId: String(row.short_id),
+      shortIdStatus: (row.short_id_status || 'confirmed') as Patient['shortIdStatus'],
+      fullName: String(row.full_name),
+      sex: String(row.sex),
+      ageLabel: String(row.age_label),
+      originFacilityId: row.origin_facility_id ? String(row.origin_facility_id) : null,
+      originFacilityName: row.origin_facility_name
+        ? String(row.origin_facility_name)
+        : 'Current MaKSET Device',
+      ninMasked: row.nin_masked ? String(row.nin_masked) : null,
+    };
+  },
+
+  async clearPatientNin(
+    patientId: string,
+    actor: { actorId?: string; actorName: string; facilityId?: string }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(`DELETE FROM patient_sensitive_local WHERE patient_id = ?;`, [patientId]);
+      await tx.run(
+        `UPDATE patients
+            SET id_verified = NULL,
+                nin_verification_status = 'unverified',
+                client_updated_at = ?
+          WHERE id = ?;`,
+        [now, patientId]
+      );
+      await tx.run(
+        `DELETE FROM local_sync_outbox
+          WHERE entity_table = 'patient_sensitive_identifiers'
+            AND entity_id = ?;`,
+        [patientId]
+      );
+      await tx.run(
+        `UPDATE local_sync_outbox
+            SET status = 'pending',
+                retry_count = 0,
+                next_retry_at = NULL,
+                last_error = NULL,
+                updated_at = ?
+          WHERE entity_table = 'patients'
+            AND entity_id = ?
+            AND status = 'conflict';`,
+        [now, patientId]
+      );
+      await insertAuditLogTx(
+        tx,
+        {
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          facilityId: actor.facilityId,
+          actionType: 'CLEAR_CONFLICTED_PATIENT_NIN',
+          entityTable: 'patients',
+          entityId: patientId,
+          summary: `${actor.actorName} cleared duplicate NIN from patient ${patientId}`,
         },
         true
       );

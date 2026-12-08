@@ -54,7 +54,7 @@ export const SupremeAdminProfileView: React.FC<SupremeAdminProfileViewProps> = (
   );
 
   const [selectedFacilityId, setSelectedFacilityId] = useState<string>(
-    state.facilities[0]?.id || 'fac-bau-kat-001'
+    state.facilities[0]?.id || ''
   );
 
   const initials = state.staffName

@@ -1,17 +1,25 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   ArrowLeft,
   Building2,
+  Check,
+  Edit3,
   Eye,
+  EyeOff,
+  KeyRound,
+  Mail,
   MapPin,
   RotateCcw,
   Settings,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserCog,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { ROLE_LABELS } from '../../data/initialData';
 import {
@@ -55,6 +63,8 @@ import { NcdcAdminDashboard } from './NcdcAdminDashboard';
 import { StateAdminDashboard } from './StateAdminDashboard';
 import { SupremeAdminProfileView } from './SupremeAdminProfileView';
 
+type AdminMutationOutcome = { ok: true } | { ok: false; error: string } | void;
+
 interface SupremeAdminDashboardProps {
   state: CareSyncState;
   currentScreen: ScreenRoute;
@@ -68,14 +78,53 @@ interface SupremeAdminDashboardProps {
   onCloseFacilityInLgaPreview: () => void;
   onCreateFacility: (
     payload: Omit<Facility, 'id' | 'isSample'>
-  ) =>
-    | Promise<{ ok: true } | { ok: false; error: string } | void>
-    | ({ ok: true } | { ok: false; error: string } | void);
-  onUpdateFacility: (facilityId: string, updates: Partial<Facility>) => void;
-  onChangeFacilityStatus: (facilityId: string, status: FacilityStatus) => void;
-  onCreateAdminAccount: (payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>) => void;
-  onSetAdminStatus: (adminId: string, status: StaffStatus) => void;
-  onSetStaffStatus: (staffId: string, status: StaffStatus) => void;
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onUpdateFacility: (
+    facilityId: string,
+    updates: Partial<Facility>
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onChangeFacilityStatus: (
+    facilityId: string,
+    status: FacilityStatus
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onDeleteFacility?: (
+    facilityId: string
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onCreateAdminAccount: (
+    payload: Omit<AdminAccount, 'id' | 'createdAt' | 'status'>
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onUpdateAdminAccount?: (
+    adminId: string,
+    updates: {
+      name: string;
+      username: string;
+      email: string;
+      role: AdminRole;
+      status: StaffStatus;
+      assignedStateId?: string;
+      assignedLgaId?: string;
+      assignedFacilityId?: string;
+      password?: string;
+    }
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onDeleteAdminAccount?: (
+    adminId: string
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onSetAdminStatus: (
+    adminId: string,
+    status: StaffStatus
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onSetStaffStatus: (
+    staffId: string,
+    status: StaffStatus
+  ) => Promise<AdminMutationOutcome> | AdminMutationOutcome;
+  onResendInvite?: (
+    accountId: string
+  ) => Promise<{ ok: true; message?: string } | { ok: false; error: string }>;
+  onResetAccountPassword?: (
+    accountId: string,
+    newPassword: string
+  ) => Promise<{ ok: true; message?: string } | { ok: false; error: string }>;
   onBindDeviceFacility: (config: Omit<FacilityConfig, 'configured'>) => void;
   onClearDeviceFacility: () => void;
   onToggleNinGate: () => void;
@@ -107,9 +156,14 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
   onCreateFacility,
   onUpdateFacility,
   onChangeFacilityStatus,
+  onDeleteFacility,
   onCreateAdminAccount,
+  onUpdateAdminAccount,
+  onDeleteAdminAccount,
   onSetAdminStatus,
   onSetStaffStatus,
+  onResendInvite,
+  onResetAccountPassword,
   onBindDeviceFacility,
   onClearDeviceFacility,
   onToggleNinGate,
@@ -140,6 +194,34 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
     state.lgas.find((l) => l.stateId === (state.states[0]?.id || 'state-bauchi'))?.id || ''
   );
   const [accFacilityId, setAccFacilityId] = useState(state.facilities[0]?.id || '');
+  const [accCreateBusy, setAccCreateBusy] = useState(false);
+  const [accCreateError, setAccCreateError] = useState<string | null>(null);
+
+  // Admin edit/archive modals
+  const [editingAdmin, setEditingAdmin] = useState<AdminAccount | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editUsername, setEditUsername] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editPassword, setEditPassword] = useState('');
+  const [editRole, setEditRole] = useState<AdminRole>('lga_admin');
+  const [editStatus, setEditStatus] = useState<StaffStatus>('Active');
+  const [editStateId, setEditStateId] = useState(state.states[0]?.id || 'state-bauchi');
+  const [editLgaId, setEditLgaId] = useState('');
+  const [editFacilityId, setEditFacilityId] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const [confirmDeleteAdmin, setConfirmDeleteAdmin] = useState<AdminAccount | null>(null);
+  const [deleteAdminBusy, setDeleteAdminBusy] = useState(false);
+  const [deleteAdminError, setDeleteAdminError] = useState<string | null>(null);
+
+  // Account invite resend / temporary password reset
+  const [resendingAccountId, setResendingAccountId] = useState<string | null>(null);
+  const [resettingAccountId, setResettingAccountId] = useState<string | null>(null);
+  const [resetTempPass, setResetTempPass] = useState('');
+  const [showResetPass, setShowResetPass] = useState(false);
+  const [resetPassBusy, setResetPassBusy] = useState(false);
+  const [resetPassError, setResetPassError] = useState<string | null>(null);
 
   // Facility staff governance filter
   const [staffFacFilter, setStaffFacFilter] = useState<string>(
@@ -344,6 +426,7 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
         onCreateFacility={onCreateFacility}
         onUpdateFacility={onUpdateFacility}
         onChangeFacilityStatus={onChangeFacilityStatus}
+        onDeleteFacility={onDeleteFacility}
         onOpenFacilityDashboard={onOpenFacilityPreview}
         onToast={onToast}
       />
@@ -484,35 +567,152 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
 
   if (currentScreen === 'admin_accounts') {
     const accLgas = state.lgas.filter((l) => l.stateId === accStateId);
+    const editLgas = state.lgas.filter((l) => l.stateId === editStateId);
     const staffFac = getFacilityById(state, staffFacFilter);
     const facStaff = state.staffList.filter(
       (s) => s.facilityId === staffFacFilter || (staffFac && s.fac === staffFac.name)
     );
 
-    const handleCreateAccount = (e: React.FormEvent) => {
+    const openEditAdminModal = (acc: AdminAccount) => {
+      const fallbackStateId = acc.assignedStateId || state.states[0]?.id || 'state-bauchi';
+      const fallbackLgaId =
+        acc.assignedLgaId ||
+        state.lgas.find((l) => l.stateId === fallbackStateId)?.id ||
+        '';
+      setEditingAdmin(acc);
+      setEditName(acc.name);
+      setEditUsername(acc.username);
+      setEditEmail(acc.email);
+      setEditPassword('');
+      setEditRole(acc.role);
+      setEditStatus(acc.status);
+      setEditStateId(fallbackStateId);
+      setEditLgaId(fallbackLgaId);
+      setEditFacilityId(acc.assignedFacilityId || state.facilities[0]?.id || '');
+      setEditError(null);
+      setEditBusy(false);
+    };
+
+    const handleCreateAccount = async (e: React.FormEvent) => {
       e.preventDefault();
-      if (!accName.trim() || !accUsername.trim() || !accPassword.trim()) {
-        onToast('Enter full name, username, and password');
+      if (accCreateBusy) return;
+      setAccCreateError(null);
+
+      const cleanName = accName.trim();
+      const cleanUsername = accUsername.trim().toLowerCase();
+      const cleanEmail = (
+        accEmail.trim() || `${cleanUsername}@makset.gov.ng`
+      ).toLowerCase();
+      const cleanPassword = accPassword.trim();
+
+      if (!cleanName || !cleanUsername || !cleanPassword) {
+        const msg = 'Enter full name, username, and an initial password (at least 6 characters).';
+        setAccCreateError(msg);
+        onToast(msg);
         return;
       }
-      onCreateAdminAccount({
-        name: accName.trim(),
-        username: accUsername.trim().toLowerCase(),
-        email: accEmail.trim() || `${accUsername.trim().toLowerCase()}@makset.gov.ng`,
-        password: accPassword.trim(),
-        role: accRole,
-        assignedStateId:
-          accRole === 'lga_admin' || accRole === 'state_admin' || accRole === 'facility_admin'
-            ? accStateId
-            : undefined,
-        assignedLgaId:
-          accRole === 'lga_admin' || accRole === 'facility_admin' ? accLgaId : undefined,
-        assignedFacilityId: accRole === 'facility_admin' ? accFacilityId : undefined,
-      });
-      setAccName('');
-      setAccUsername('');
-      setAccEmail('');
-      setAccPassword('');
+      if (cleanPassword.length < 6) {
+        const msg = 'Temporary password must be at least 6 characters.';
+        setAccCreateError(msg);
+        onToast(msg);
+        return;
+      }
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+        const msg = 'Enter a valid administrative email address.';
+        setAccCreateError(msg);
+        onToast(msg);
+        return;
+      }
+
+      setAccCreateBusy(true);
+      try {
+        const outcome = await onCreateAdminAccount({
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          password: cleanPassword,
+          role: accRole,
+          assignedStateId:
+            accRole === 'lga_admin' || accRole === 'state_admin' || accRole === 'facility_admin'
+              ? accStateId
+              : undefined,
+          assignedLgaId:
+            accRole === 'lga_admin' || accRole === 'facility_admin' ? accLgaId : undefined,
+          assignedFacilityId: accRole === 'facility_admin' ? accFacilityId : undefined,
+        });
+        if (outcome && !outcome.ok) {
+          setAccCreateError(outcome.error);
+          onToast(outcome.error);
+          return;
+        }
+        setAccName('');
+        setAccUsername('');
+        setAccEmail('');
+        setAccPassword('');
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to create administrative account.';
+        setAccCreateError(msg);
+        onToast(msg);
+      } finally {
+        setAccCreateBusy(false);
+      }
+    };
+
+    const handleSaveEditAdmin = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!editingAdmin || !onUpdateAdminAccount || editBusy) return;
+      setEditError(null);
+
+      const cleanName = editName.trim();
+      const cleanUsername = editUsername.trim().toLowerCase();
+      const cleanEmail = editEmail.trim().toLowerCase();
+      const cleanPassword = editPassword.trim();
+
+      if (!cleanName || !cleanUsername) {
+        setEditError('Full name and username are required.');
+        return;
+      }
+      if (cleanEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+        setEditError('Enter a valid email address.');
+        return;
+      }
+      if (cleanPassword && cleanPassword.length < 6) {
+        setEditError('New password must be at least 6 characters.');
+        return;
+      }
+
+      setEditBusy(true);
+      try {
+        const outcome = await onUpdateAdminAccount(editingAdmin.id, {
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail || `${cleanUsername}@makset.gov.ng`,
+          role: editRole,
+          status: editStatus,
+          assignedStateId:
+            editRole === 'lga_admin' || editRole === 'state_admin' || editRole === 'facility_admin'
+              ? editStateId
+              : undefined,
+          assignedLgaId:
+            editRole === 'lga_admin' || editRole === 'facility_admin' ? editLgaId : undefined,
+          assignedFacilityId: editRole === 'facility_admin' ? editFacilityId : undefined,
+          password: cleanPassword || undefined,
+        });
+        if (outcome && !outcome.ok) {
+          setEditError(outcome.error);
+          onToast(outcome.error);
+          return;
+        }
+        setEditingAdmin(null);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to update administrative account.';
+        setEditError(msg);
+        onToast(msg);
+      } finally {
+        setEditBusy(false);
+      }
     };
 
     return (
@@ -524,8 +724,8 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
                 Administrative Accounts ({state.adminAccounts.length})
               </h2>
               <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                Manage Supreme, Federal Ministry, NCDC, State, LGA, and Facility administrative
-                scopes in local state.
+                Create, edit, suspend, or archive Supreme, Federal Ministry, NCDC, State, LGA, and
+                Facility administrative accounts synced with Supabase Auth.
               </p>
             </div>
           </div>
@@ -544,57 +744,217 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
                       ? scopeSt?.name || 'Assigned State'
                       : 'National Scope';
 
+              const isResettingAcc = resettingAccountId === acc.id;
+
               return (
-                <div
-                  key={acc.id}
-                  className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div>
-                    <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                      {acc.name}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-2 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                      <span className="font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                        {ROLE_LABELS[acc.role]}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-tabular">@{acc.username}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{scopeLabel}</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`text-xs font-bold ${
-                        acc.status === 'Active'
-                          ? 'text-[#0B5D34] dark:text-[#39C27A]'
-                          : 'text-[#C62828] dark:text-rose-400'
-                      }`}
-                    >
-                      {acc.status}
-                    </span>
-                    {acc.id !== state.staffId && (
-                      <>
-                        {acc.status === 'Active' ? (
-                          <button
-                            type="button"
-                            onClick={() => onSetAdminStatus(acc.id, 'Suspended')}
-                            className="min-h-[36px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#C62828]"
-                          >
-                            Suspend
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => onSetAdminStatus(acc.id, 'Active')}
-                            className="min-h-[36px] rounded-xl border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
-                          >
-                            Activate
-                          </button>
+                <div key={acc.id} className="py-3 space-y-2.5">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                        {acc.name}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                        <span className="font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                          {ROLE_LABELS[acc.role]}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">@{acc.username}</span>
+                        {acc.email && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{acc.email}</span>
+                          </>
                         )}
-                      </>
-                    )}
+                        <span aria-hidden="true">·</span>
+                        <span>{scopeLabel}</span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <span
+                        className={`text-xs font-bold ${
+                          acc.status === 'Active'
+                            ? 'text-[#0B5D34] dark:text-[#39C27A]'
+                            : 'text-[#C62828] dark:text-rose-400'
+                        }`}
+                      >
+                        {acc.status}
+                      </span>
+                      {onUpdateAdminAccount && (
+                        <button
+                          type="button"
+                          onClick={() => openEditAdminModal(acc)}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34]"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Edit
+                        </button>
+                      )}
+                      {acc.status === 'Active' && onResendInvite && acc.email && (
+                        <button
+                          type="button"
+                          disabled={resendingAccountId === acc.id}
+                          onClick={async () => {
+                            if (resendingAccountId) return;
+                            setResendingAccountId(acc.id);
+                            try {
+                              const res = await onResendInvite(acc.id);
+                              if (!res.ok) {
+                                onToast(res.error);
+                              }
+                            } finally {
+                              setResendingAccountId(null);
+                            }
+                          }}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34] disabled:opacity-60"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          {resendingAccountId === acc.id ? 'Sending…' : 'Resend Invite'}
+                        </button>
+                      )}
+                      {acc.id !== state.staffId && (
+                        <>
+                          {acc.status === 'Active' && onResetAccountPassword && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetPassError(null);
+                                setResetTempPass('');
+                                setShowResetPass(false);
+                                setResettingAccountId(isResettingAcc ? null : acc.id);
+                              }}
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34]"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                              {isResettingAcc ? 'Close' : 'Reset Password'}
+                            </button>
+                          )}
+                          {acc.status === 'Active' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void onSetAdminStatus(acc.id, 'Suspended');
+                              }}
+                              className="min-h-[36px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#C62828]"
+                            >
+                              Suspend
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void onSetAdminStatus(acc.id, 'Active');
+                              }}
+                              className="min-h-[36px] rounded-xl border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
+                            >
+                              Activate
+                            </button>
+                          )}
+                          {onDeleteAdminAccount && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteAdminError(null);
+                                setConfirmDeleteAdmin(acc);
+                              }}
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-rose-200 dark:border-rose-900/60 px-3 text-xs font-semibold text-[#C62828] dark:text-rose-300 hover:bg-[#FDE4E4] dark:hover:bg-[#381B1B]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Archive
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
+
+                  {isResettingAcc && onResetAccountPassword && (
+                    <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#F7FAF8] dark:bg-[#192820] p-3 space-y-2">
+                      <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                        Set Temporary Password for {acc.name}
+                      </div>
+                      <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                        Share this temporary password privately. The account holder will be prompted
+                        to choose a personal password on next sign-in.
+                      </p>
+                      {resetPassError && (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-2 rounded-lg border border-rose-300 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-2 text-xs font-medium text-[#C62828] dark:text-rose-300"
+                        >
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{resetPassError}</span>
+                        </div>
+                      )}
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="relative flex-1">
+                          <input
+                            type={showResetPass ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={resetTempPass}
+                            onChange={(e) => {
+                              setResetTempPass(e.target.value);
+                              if (resetPassError) setResetPassError(null);
+                            }}
+                            placeholder="Temporary password (minimum 6 characters)"
+                            className="w-full min-h-[38px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3 pr-10 text-xs outline-none focus:border-[#0B5D34]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowResetPass((v) => !v)}
+                            aria-label={showResetPass ? 'Hide password' : 'Show password'}
+                            className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#5D6E64] dark:text-[#98AEA1]"
+                          >
+                            {showResetPass ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={resetPassBusy}
+                          onClick={async () => {
+                            if (resetPassBusy) return;
+                            const cleanTemp = resetTempPass.trim();
+                            if (cleanTemp.length < 6) {
+                              setResetPassError(
+                                'Temporary password must be at least 6 characters.'
+                              );
+                              return;
+                            }
+                            setResetPassBusy(true);
+                            setResetPassError(null);
+                            try {
+                              const res = await onResetAccountPassword(acc.id, cleanTemp);
+                              if (!res.ok) {
+                                setResetPassError(res.error);
+                              } else {
+                                setResetTempPass('');
+                                setResettingAccountId(null);
+                              }
+                            } finally {
+                              setResetPassBusy(false);
+                            }
+                          }}
+                          className="min-h-[38px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {resetPassBusy ? 'Updating…' : 'Apply Temporary Password'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResettingAccountId(null);
+                            setResetTempPass('');
+                            setResetPassError(null);
+                          }}
+                          className="min-h-[38px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -607,8 +967,18 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
         >
           <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
             <UserPlus className="h-4 w-4" />
-            Provision Administrative Account (Frontend Demonstration)
+            Provision Administrative Account
           </h3>
+
+          {accCreateError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+            >
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{accCreateError}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div>
@@ -746,9 +1116,10 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
 
           <button
             type="submit"
-            className="min-h-[44px] rounded-xl bg-[#0B5D34] px-5 text-sm font-bold text-white hover:bg-[#094D2B]"
+            disabled={accCreateBusy}
+            className="min-h-[44px] rounded-xl bg-[#0B5D34] px-5 text-sm font-bold text-white hover:bg-[#094D2B] disabled:opacity-60"
           >
-            Create Administrative Account
+            {accCreateBusy ? 'Provisioning Account…' : 'Create Administrative Account'}
           </button>
         </form>
 
@@ -782,50 +1153,463 @@ export const SupremeAdminDashboard: React.FC<SupremeAdminDashboardProps> = ({
                 No clinical staff records attached to {staffFac?.name || 'this facility'} yet.
               </div>
             ) : (
-              facStaff.map((s) => (
-                <div key={s.id} className="flex items-center justify-between gap-3 py-3 text-xs">
-                  <div>
-                    <div className="font-bold text-sm text-[#13221A] dark:text-[#EAF2ED]">
-                      {s.name}
+              facStaff.map((s) => {
+                const isResettingStaff = resettingAccountId === s.id;
+                return (
+                  <div key={s.id} className="py-3 space-y-2.5 text-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="font-bold text-sm text-[#13221A] dark:text-[#EAF2ED]">
+                          {s.name}
+                        </div>
+                        <div className="text-[#5D6E64] dark:text-[#98AEA1]">
+                          {ROLE_LABELS[s.role]} · <span className="font-mono-tabular">{s.id}</span> ·{' '}
+                          <span className="font-mono-tabular">@{s.username}</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`font-bold ${
+                            s.status === 'Active'
+                              ? 'text-[#0B5D34] dark:text-[#39C27A]'
+                              : 'text-[#C62828] dark:text-rose-400'
+                          }`}
+                        >
+                          {s.status}
+                        </span>
+                        {s.status === 'Active' && onResendInvite && s.email && (
+                          <button
+                            type="button"
+                            disabled={resendingAccountId === s.id}
+                            onClick={async () => {
+                              if (resendingAccountId) return;
+                              setResendingAccountId(s.id);
+                              try {
+                                const res = await onResendInvite(s.id);
+                                if (!res.ok) {
+                                  onToast(res.error);
+                                }
+                              } finally {
+                                setResendingAccountId(null);
+                              }
+                            }}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34] disabled:opacity-60"
+                          >
+                            <Mail className="h-3.5 w-3.5" />
+                            {resendingAccountId === s.id ? 'Sending…' : 'Resend Invite'}
+                          </button>
+                        )}
+                        {s.status === 'Active' && onResetAccountPassword && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResetPassError(null);
+                              setResetTempPass('');
+                              setShowResetPass(false);
+                              setResettingAccountId(isResettingStaff ? null : s.id);
+                            }}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold hover:border-[#0B5D34]"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            {isResettingStaff ? 'Close' : 'Reset Password'}
+                          </button>
+                        )}
+                        {s.status === 'Active' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onSetStaffStatus(s.id, 'Blocked');
+                            }}
+                            className="min-h-[34px] rounded-lg bg-[#C62828] px-3 text-xs font-bold text-white"
+                          >
+                            Block
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onSetStaffStatus(s.id, 'Active');
+                            }}
+                            className="min-h-[34px] rounded-lg border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
+                          >
+                            Restore
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-[#5D6E64] dark:text-[#98AEA1]">
-                      {ROLE_LABELS[s.role]} · <span className="font-mono-tabular">{s.id}</span> ·{' '}
-                      <span className="font-mono-tabular">@{s.username}</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`font-bold ${
-                        s.status === 'Active'
-                          ? 'text-[#0B5D34] dark:text-[#39C27A]'
-                          : 'text-[#C62828] dark:text-rose-400'
-                      }`}
-                    >
-                      {s.status}
-                    </span>
-                    {s.status === 'Active' ? (
-                      <button
-                        type="button"
-                        onClick={() => onSetStaffStatus(s.id, 'Blocked')}
-                        className="min-h-[34px] rounded-lg bg-[#C62828] px-3 text-xs font-bold text-white"
-                      >
-                        Block
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onSetStaffStatus(s.id, 'Active')}
-                        className="min-h-[34px] rounded-lg border border-[#0B5D34] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]"
-                      >
-                        Restore
-                      </button>
+
+                    {isResettingStaff && onResetAccountPassword && (
+                      <div className="rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#F7FAF8] dark:bg-[#192820] p-3 space-y-2">
+                        <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                          Set Temporary Password for {s.name}
+                        </div>
+                        <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                          Share this temporary password privately. The staff member will be prompted
+                          to choose a personal password on next sign-in.
+                        </p>
+                        {resetPassError && (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-lg border border-rose-300 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-2 text-xs font-medium text-[#C62828] dark:text-rose-300"
+                          >
+                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>{resetPassError}</span>
+                          </div>
+                        )}
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showResetPass ? 'text' : 'password'}
+                              autoComplete="new-password"
+                              value={resetTempPass}
+                              onChange={(e) => {
+                                setResetTempPass(e.target.value);
+                                if (resetPassError) setResetPassError(null);
+                              }}
+                              placeholder="Temporary password (minimum 6 characters)"
+                              className="w-full min-h-[38px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3 pr-10 text-xs outline-none focus:border-[#0B5D34]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowResetPass((v) => !v)}
+                              aria-label={showResetPass ? 'Hide password' : 'Show password'}
+                              className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#5D6E64] dark:text-[#98AEA1]"
+                            >
+                              {showResetPass ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={resetPassBusy}
+                            onClick={async () => {
+                              if (resetPassBusy) return;
+                              const cleanTemp = resetTempPass.trim();
+                              if (cleanTemp.length < 6) {
+                                setResetPassError(
+                                  'Temporary password must be at least 6 characters.'
+                                );
+                                return;
+                              }
+                              setResetPassBusy(true);
+                              setResetPassError(null);
+                              try {
+                                const res = await onResetAccountPassword(s.id, cleanTemp);
+                                if (!res.ok) {
+                                  setResetPassError(res.error);
+                                } else {
+                                  setResetTempPass('');
+                                  setResettingAccountId(null);
+                                }
+                              } finally {
+                                setResetPassBusy(false);
+                              }
+                            }}
+                            className="min-h-[38px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {resetPassBusy ? 'Updating…' : 'Apply Temporary Password'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResettingAccountId(null);
+                              setResetTempPass('');
+                              setResetPassError(null);
+                            }}
+                            className="min-h-[38px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
+
+        {editingAdmin && onUpdateAdminAccount && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
+            <form
+              onSubmit={handleSaveEditAdmin}
+              className="w-full max-w-2xl rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 space-y-4 my-auto"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-lg font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                    Edit Administrative Account
+                  </h3>
+                  <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                    Updates apply locally and sync to Supabase Auth &amp; governance registry.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAdmin(null);
+                    setEditError(null);
+                  }}
+                  aria-label="Close edit account modal"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[#D9E3DD] dark:border-[#26382E]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {editError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{editError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    value={editUsername}
+                    onChange={(e) => setEditUsername(e.target.value)}
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Email Address
+                  </label>
+                  <input
+                    type="email"
+                    value={editEmail}
+                    onChange={(e) => setEditEmail(e.target.value)}
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Reset Password (optional)
+                  </label>
+                  <input
+                    type="password"
+                    value={editPassword}
+                    onChange={(e) => setEditPassword(e.target.value)}
+                    placeholder="Leave blank to keep existing"
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Administrative Role
+                  </label>
+                  <select
+                    value={editRole}
+                    disabled={editingAdmin.id === state.staffId}
+                    onChange={(e) => setEditRole(e.target.value as AdminRole)}
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm disabled:opacity-60"
+                  >
+                    <option value="lga_admin">LGA Administrator (lga_admin)</option>
+                    <option value="state_admin">State Administrator (state_admin)</option>
+                    <option value="fmoh_admin">Federal Ministry of Health (fmoh_admin)</option>
+                    <option value="ncdc_admin">NCDC Surveillance (ncdc_admin)</option>
+                    <option value="facility_admin">Facility Admin (facility_admin)</option>
+                    <option value="supreme_admin">Supreme Admin (supreme_admin)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Account Status
+                  </label>
+                  <select
+                    value={editStatus}
+                    disabled={editingAdmin.id === state.staffId}
+                    onChange={(e) => setEditStatus(e.target.value as StaffStatus)}
+                    className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm disabled:opacity-60"
+                  >
+                    <option value="Active">Active</option>
+                    <option value="Suspended">Suspended</option>
+                    <option value="Blocked">Blocked</option>
+                  </select>
+                </div>
+
+                {(editRole === 'state_admin' ||
+                  editRole === 'lga_admin' ||
+                  editRole === 'facility_admin') && (
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                      Assigned State
+                    </label>
+                    <select
+                      value={editStateId}
+                      onChange={(e) => {
+                        setEditStateId(e.target.value);
+                        const first = state.lgas.find((l) => l.stateId === e.target.value);
+                        setEditLgaId(first?.id || '');
+                      }}
+                      className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                    >
+                      {state.states.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {(editRole === 'lga_admin' || editRole === 'facility_admin') && (
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                      Assigned LGA
+                    </label>
+                    <select
+                      value={editLgaId}
+                      onChange={(e) => setEditLgaId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                    >
+                      {editLgas.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {editRole === 'facility_admin' && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                      Assigned Facility
+                    </label>
+                    <select
+                      value={editFacilityId}
+                      onChange={(e) => setEditFacilityId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                    >
+                      {state.facilities.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name} ({f.lga})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAdmin(null);
+                    setEditError(null);
+                  }}
+                  className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editBusy}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#0B5D34] px-5 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60"
+                >
+                  <Check className="h-4 w-4" />
+                  {editBusy ? 'Saving Changes…' : 'Save Account Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {confirmDeleteAdmin && onDeleteAdminAccount && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <div className="w-full max-w-md rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 space-y-4">
+              <div className="space-y-1.5">
+                <h3 className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                  Archive Administrative Account?
+                </h3>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  Are you sure you want to archive{' '}
+                  <span className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
+                    {confirmDeleteAdmin.name}
+                  </span>{' '}
+                  (@{confirmDeleteAdmin.username})? Their sign-in access will be revoked across
+                  Supabase Auth and local offline cache.
+                </p>
+              </div>
+
+              {deleteAdminError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-300 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] p-3 text-xs font-medium text-[#C62828] dark:text-rose-200"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{deleteAdminError}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={deleteAdminBusy}
+                  onClick={() => {
+                    setConfirmDeleteAdmin(null);
+                    setDeleteAdminError(null);
+                  }}
+                  className="min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteAdminBusy}
+                  onClick={async () => {
+                    if (deleteAdminBusy) return;
+                    setDeleteAdminBusy(true);
+                    setDeleteAdminError(null);
+                    try {
+                      const outcome = await onDeleteAdminAccount(confirmDeleteAdmin.id);
+                      if (outcome && !outcome.ok) {
+                        setDeleteAdminError(outcome.error);
+                        onToast(outcome.error);
+                        return;
+                      }
+                      setConfirmDeleteAdmin(null);
+                    } catch (err) {
+                      const msg =
+                        err instanceof Error ? err.message : 'Unable to archive account.';
+                      setDeleteAdminError(msg);
+                      onToast(msg);
+                    } finally {
+                      setDeleteAdminBusy(false);
+                    }
+                  }}
+                  className="min-h-[40px] rounded-xl bg-[#C62828] px-4 text-xs font-bold text-white hover:bg-[#A61E1E] disabled:opacity-60"
+                >
+                  {deleteAdminBusy ? 'Archiving…' : 'Archive Account'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

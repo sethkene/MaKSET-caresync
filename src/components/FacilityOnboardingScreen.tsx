@@ -2,23 +2,18 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Building2,
   CheckCircle2,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
-  HelpCircle,
   KeyRound,
   Moon,
   ShieldCheck,
   Smartphone,
   Sun,
   UserCheck,
-  X,
 } from 'lucide-react';
-import { ROLE_LABELS } from '../data/initialData';
-import { isSupabaseConfigured } from '../lib/supabase';
 import type {
   InviteSessionContext,
   OnboardingFacilityLookupResult,
@@ -87,7 +82,6 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(initialNotice || null);
-  const [sampleModalOpen, setSampleModalOpen] = useState(false);
 
   const isInviteFlow = Boolean(inviteContext);
 
@@ -216,9 +210,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
           <p className="text-base leading-relaxed text-emerald-50/90">
             {isInviteFlow
               ? 'Verify your registered email address and full name to confirm your assigned healthcare facility, validate your credentials, and set your personal MaKSET password.'
-              : isSupabaseConfigured
-                ? 'Verify your registered email address and full name to configure this device once for your assigned healthcare facility.'
-                : 'Configure this device once for demonstration testing. Any entered email address and full name will bind the device to Chinade PHC.'}
+              : 'Verify your registered email address and full name to configure this device once for your assigned healthcare facility.'}
           </p>
           <div className="grid grid-cols-2 gap-4 pt-2 border-t border-white/15">
             {isInviteFlow && verifiedLookup ? (
@@ -242,28 +234,18 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
               <>
                 <div>
                   <div className="font-display text-xl font-bold">
-                    {isInviteFlow
-                      ? 'Locked Invite'
-                      : isSupabaseConfigured
-                        ? 'Staff Verification'
-                        : 'Demo Mode'}
+                    {isInviteFlow ? 'Locked Invite' : 'Staff Verification'}
                   </div>
                   <div className="text-xs text-emerald-100/80">
                     {isInviteFlow
                       ? 'Restricted to pre-provisioned account'
-                      : isSupabaseConfigured
-                        ? 'Matches active staff & facility'
-                        : 'Flexible tester onboarding'}
+                      : 'Matches active staff & facility'}
                   </div>
                 </div>
                 <div>
-                  <div className="font-display text-xl font-bold">
-                    {isInviteFlow || isSupabaseConfigured ? 'One-Time Setup' : 'Chinade PHC'}
-                  </div>
+                  <div className="font-display text-xl font-bold">One-Time Setup</div>
                   <div className="text-xs text-emerald-100/80">
-                    {isInviteFlow || isSupabaseConfigured
-                      ? 'Facility saves automatically to device'
-                      : 'Katagum LGA · Bauchi State'}
+                    Facility saves automatically to device
                   </div>
                 </div>
               </>
@@ -276,9 +258,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
           <span>
             {isInviteFlow
               ? 'Invitation bound strictly to your pre-provisioned MaKSET account'
-              : isSupabaseConfigured
-                ? 'Strictly bound to your active MaKSET facility assignment'
-                : 'Temporary demonstration onboarding — production will verify OC staff records'}
+              : 'Strictly bound to your active MaKSET facility assignment'}
           </span>
         </div>
       </div>
@@ -331,15 +311,10 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     identify your assigned facility.
                   </>
                 )
-              ) : isSupabaseConfigured ? (
+              ) : (
                 <>
                   Enter your registered email address and full name to configure this device for
                   your assigned healthcare facility.
-                </>
-              ) : (
-                <>
-                  Frontend demonstration onboarding: enter any email address and full name to
-                  assign this device to <strong>Chinade PHC</strong>.
                 </>
               )}
             </p>
@@ -370,20 +345,6 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     {mobileBrowser === 'ios' ? 'App Store Download' : 'Google Play Download'}
                   </span>
                 </a>
-              </div>
-            </div>
-          )}
-
-          {!isInviteFlow && !isSupabaseConfigured && (
-            <div className="mb-5 flex items-center gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-3.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]">
-                <Building2 className="h-5 w-5" />
-              </div>
-              <div className="min-w-0 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                  Demo Facility Assignment: Chinade PHC
-                </div>
-                <div>Saved locally so onboarding runs once before clinical sign-in.</div>
               </div>
             </div>
           )}
@@ -490,9 +451,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
                     ? 'Verifying…'
                     : isInviteFlow
                       ? 'Verify Registration & Facility'
-                      : isSupabaseConfigured
-                        ? 'Verify & Configure Facility'
-                        : 'Continue to Chinade PHC Login'}
+                      : 'Verify & Configure Facility'}
                 </span>
                 <ArrowRight className="h-4 w-4" />
               </button>
@@ -644,72 +603,8 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
 
         <div className="flex flex-col items-center gap-1.5 text-center text-xs text-[#6B7C72] dark:text-[#84998D]">
           <span>MaKSET · One-Time Facility Device Verification</span>
-          {!isInviteFlow && (
-            <button
-              type="button"
-              onClick={() => setSampleModalOpen(true)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A] hover:underline"
-            >
-              <HelpCircle className="h-3.5 w-3.5" />
-              Registered demonstration staff details
-            </button>
-          )}
         </div>
       </div>
-
-      {sampleModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 shadow-2xl space-y-4 max-h-[80vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                  Registered Staff Records
-                </h3>
-                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                  Select a registered record below to test staff verification. Facility assignment is
-                  derived from the staff record automatically.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSampleModalOpen(false)}
-                aria-label="Close staff directory"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-lg hover:bg-[#F2F6F3] dark:hover:bg-[#1C2D23]"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="divide-y divide-[#EEF3F0] dark:divide-[#223229] rounded-xl border border-[#D9E3DD] dark:border-[#24352B] text-xs">
-              {staffList.slice(0, 7).map((stf) => (
-                <button
-                  key={stf.id}
-                  type="button"
-                  onClick={() => {
-                    setEmail(stf.email);
-                    setFullName(stf.name);
-                    setErrorMsg(null);
-                    setSampleModalOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-[#F7FAF8] dark:hover:bg-[#192820]"
-                >
-                  <div>
-                    <div className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
-                      {stf.name}
-                    </div>
-                    <div className="text-[#5D6E64] dark:text-[#98AEA1]">
-                      {ROLE_LABELS[stf.role]} · {stf.fac}
-                    </div>
-                  </div>
-                  <span className="font-mono-tabular text-[#0B5D34] dark:text-[#39C27A]">
-                    {stf.email}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

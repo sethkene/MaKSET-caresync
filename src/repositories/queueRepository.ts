@@ -20,6 +20,7 @@ export async function createNotificationTx(
     referralId?: string;
     message: string;
     displayTime: string;
+    enqueueSync?: boolean;
   }
 ): Promise<NotificationItem> {
   const uid = generatePatientUuid();
@@ -43,6 +44,20 @@ export async function createNotificationTx(
       createdAt,
     ]
   );
+
+  if (input.enqueueSync !== false && input.facilityId) {
+    await enqueueOutboxMutation(tx, {
+      idempotencyKey: uid,
+      entityTable: 'notifications',
+      entityId: uid,
+      operation: 'upsert',
+      payload: {
+        id: uid,
+        facility_id: input.facilityId,
+      },
+      dependencyTier: 5,
+    });
+  }
 
   return {
     uid,
@@ -593,7 +608,31 @@ export const queueRepository = {
     }));
   },
 
-  async markNotificationRead(id: string): Promise<void> {
-    await sqliteClient.run(`UPDATE notifications SET is_read = 1 WHERE id = ?;`, [id]);
+  async markNotificationRead(
+    id: string,
+    options?: { enqueueSync?: boolean }
+  ): Promise<void> {
+    await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(`UPDATE notifications SET is_read = 1 WHERE id = ?;`, [id]);
+
+      if (options?.enqueueSync !== false) {
+        const rows = await tx.query<{ facility_id: string | null }>(
+          `SELECT facility_id FROM notifications WHERE id = ? LIMIT 1;`,
+          [id]
+        );
+        if (rows.length > 0 && rows[0].facility_id) {
+          await enqueueOutboxMutation(tx, {
+            entityTable: 'notifications',
+            entityId: id,
+            operation: 'status_transition',
+            payload: {
+              id,
+              is_read: true,
+            },
+            dependencyTier: 5,
+          });
+        }
+      }
+    });
   },
 };

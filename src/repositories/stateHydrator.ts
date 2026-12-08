@@ -1,6 +1,5 @@
 import {
   createInitialState,
-  DEFAULT_FACILITY_CONFIG,
   UNCONFIGURED_FACILITY_CONFIG,
 } from '../data/initialData';
 import {
@@ -214,7 +213,7 @@ export async function loadCareSyncStateFromSqlite(
       activePermissions: sessionOverlay?.activePermissions ?? base.activePermissions,
       staffName: sessionOverlay?.staffName ?? base.staffName,
       staffId: sessionOverlay?.staffId ?? base.staffId,
-      activeFacility: resolvedActiveFacility || DEFAULT_FACILITY_CONFIG.name,
+      activeFacility: resolvedActiveFacility,
       assistantGranted: sessionOverlay?.assistantGranted ?? base.assistantGranted,
       patients,
       encounters,

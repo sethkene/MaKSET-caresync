@@ -275,11 +275,16 @@ export const AppShell: React.FC<AppShellProps> = ({
     },
     {
       id: 'Tasks',
-      label: 'Tasks',
+      label:
+        perms.laboratory && !perms.pharmacy
+          ? 'Lab Queue'
+          : perms.pharmacy && !perms.laboratory
+            ? 'Pharmacy'
+            : 'Tasks',
       route: 'tasks',
       icon: ClipboardList,
       badge: taskBadgeCount,
-      visible: hasTasksAccess || perms.clinicalEncounters,
+      visible: hasTasksAccess,
     },
     {
       id: 'Reports',
