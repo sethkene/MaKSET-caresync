@@ -1746,6 +1746,70 @@ export async function signOutMaKsetSession(): Promise<void> {
   }
 }
 
+export async function getFreshSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
+  if (!isSupabaseConfigured || !supabase) {
+    return null;
+  }
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    const expiresAtMs =
+      typeof session?.expires_at === 'number' ? session.expires_at * 1000 : 0;
+    const isStaleOrExpiring =
+      forceRefresh ||
+      !session?.access_token ||
+      !expiresAtMs ||
+      expiresAtMs <= Date.now() + 60_000;
+
+    if (!isStaleOrExpiring && session?.access_token) {
+      return session.access_token;
+    }
+
+    if (session?.refresh_token || forceRefresh) {
+      const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+      if (!refreshErr && refreshed.session?.access_token) {
+        return refreshed.session.access_token;
+      }
+    }
+
+    return session?.access_token || null;
+  } catch {
+    return null;
+  }
+}
+
+function isEdgeFetchTransportError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { name?: string; message?: string };
+  const name = (errObj.name || '').toLowerCase();
+  const msg = (errObj.message || '').toLowerCase();
+  return (
+    name === 'functionsfetcherror' ||
+    msg.includes('failed to send a request to the edge function') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed')
+  );
+}
+
+function describeEdgeFetchFailure(error: unknown, functionName: string): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'Your device appears to be offline. Reconnect to the internet and try again.';
+  }
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'this app';
+  const ctx = (error as { context?: unknown } | null)?.context;
+  const underlying =
+    ctx instanceof Error && ctx.message && ctx.message !== 'Failed to fetch'
+      ? ` (${ctx.message})`
+      : '';
+  return `Could not reach the cloud service (${functionName}) from ${origin}${underlying}. Check your internet connection and confirm the latest ${functionName} Edge Function is deployed in Supabase.`;
+}
+
 export async function syncStaffAccountProvisioning(payload: {
   action:
     | 'provision'
@@ -1803,21 +1867,51 @@ export async function syncStaffAccountProvisioning(payload: {
     return { synced: false };
   }
   try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (!session?.access_token) {
+    let accessToken = await getFreshSupabaseAccessToken(false);
+    if (!accessToken) {
       return {
         synced: false,
         error: 'No active Supabase session. Sign out and sign back in online to continue.',
       };
     }
 
-    const { data, error } = await supabase.functions.invoke('provision-staff-auth', {
-      body: payload,
-    });
+    const invokeOnce = (token: string) =>
+      supabase!.functions.invoke('provision-staff-auth', {
+        body: payload,
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+    let { data, error } = await invokeOnce(accessToken);
+
+    // Retry once on transient mobile network wake-up or stale session 401
+    if (error) {
+      const ctxStatus = (error as { context?: { status?: number } }).context?.status;
+      const shouldRetryTransport =
+        isEdgeFetchTransportError(error) &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false);
+      const shouldRetryAuth = ctxStatus === 401;
+
+      if (shouldRetryTransport || shouldRetryAuth) {
+        if (shouldRetryTransport) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+        }
+        const refreshedToken = await getFreshSupabaseAccessToken(shouldRetryAuth);
+        if (refreshedToken) {
+          accessToken = refreshedToken;
+          const retryResult = await invokeOnce(accessToken);
+          data = retryResult.data;
+          error = retryResult.error;
+        }
+      }
+    }
 
     if (error) {
+      if (isEdgeFetchTransportError(error)) {
+        return {
+          synced: false,
+          error: describeEdgeFetchFailure(error, 'provision-staff-auth'),
+        };
+      }
       let detail = error.message || 'Provisioning call failed';
       const ctx = (error as { context?: { json?: () => Promise<unknown> } }).context;
       if (ctx && typeof ctx.json === 'function') {

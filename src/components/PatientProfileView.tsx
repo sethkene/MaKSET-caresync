@@ -217,7 +217,7 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
   useEffect(() => {
     setShowFullNin(false);
     setEditingNin(false);
-    setNinInput(patient.nin || '');
+    setNinInput(patient.nin && isValidNin(patient.nin) ? patient.nin : '');
     setNinConflict(null);
   }, [patient.id, patient.nin]);
 
@@ -259,8 +259,10 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
     };
   }, [cleanNinInput, editingNin, onCheckNinConflict, patient.id, patient.nin]);
 
+  const hasUnmaskedLocalNin = Boolean(patient.nin && isValidNin(patient.nin));
+
   const handleOpenNinEditor = () => {
-    setNinInput(patient.nin || '');
+    setNinInput(hasUnmaskedLocalNin && patient.nin ? patient.nin : '');
     setNinConflict(null);
     setEditingNin(true);
   };
@@ -304,13 +306,13 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
                   NIN:{' '}
                   <span className="font-mono-tabular font-semibold text-[#13221A] dark:text-[#EAF2ED]">
                     {patient.nin
-                      ? showFullNin && canEditNin
+                      ? showFullNin && canEditNin && hasUnmaskedLocalNin
                         ? patient.nin
                         : maskNin(patient.nin)
                       : 'Not provided'}
                   </span>
                 </span>
-                {patient.nin && canEditNin && (
+                {hasUnmaskedLocalNin && canEditNin && (
                   <button
                     type="button"
                     onClick={() => setShowFullNin((prev) => !prev)}
@@ -430,7 +432,7 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
                   disabled={savingNin}
                   onClick={() => {
                     setEditingNin(false);
-                    setNinInput(patient.nin || '');
+                    setNinInput(hasUnmaskedLocalNin && patient.nin ? patient.nin : '');
                     setNinConflict(null);
                   }}
                   className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-3.5 text-xs font-semibold hover:bg-white dark:hover:bg-[#15221B] disabled:opacity-50"

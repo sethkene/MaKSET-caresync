@@ -71,6 +71,17 @@ interface ProvisionPayload {
   };
 }
 
+function isTrustedHostedOrigin(parsed: URL): boolean {
+  if (parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.usercontent.goog') ||
+    host.endsWith('.googleusercontent.com')
+  );
+}
+
 function resolveAllowedOrigin(req: Request): string | null {
   const origin = req.headers.get('Origin')?.trim() || '';
   if (!origin) return null;
@@ -88,10 +99,9 @@ function resolveAllowedOrigin(req: Request): string | null {
     if (
       origin === 'capacitor://localhost' ||
       origin === 'ionic://localhost' ||
-      (parsed.protocol === 'https:' && parsed.hostname === 'localhost') ||
       (parsed.protocol === 'http:' &&
         (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) ||
-      (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app'))
+      isTrustedHostedOrigin(parsed)
     ) {
       return origin;
     }
@@ -104,8 +114,10 @@ function resolveAllowedOrigin(req: Request): string | null {
 function buildCorsHeaders(req: Request): Record<string, string> {
   const allowedOrigin = resolveAllowedOrigin(req);
   const headers: Record<string, string> = {
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Headers':
+      'authorization, x-client-info, apikey, content-type, x-retry-count, traceparent, tracestate, baggage, x-region',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
   if (allowedOrigin) {
@@ -163,11 +175,10 @@ function resolveSafeInviteRedirect(req: Request, requested?: string): string | u
       const parsed = new URL(candidate);
       const reqOrigin = resolveAllowedOrigin(req);
       if (
-        parsed.protocol === 'https:' &&
-        (parsed.hostname.endsWith('.run.app') ||
-          parsed.hostname === 'localhost' ||
-          (envDefault && candidate === envDefault) ||
-          (reqOrigin && parsed.origin === reqOrigin))
+        isTrustedHostedOrigin(parsed) ||
+        (parsed.protocol === 'https:' &&
+          ((envDefault && candidate === envDefault) ||
+            (reqOrigin && parsed.origin === reqOrigin)))
       ) {
         return parsed.toString();
       }
@@ -190,6 +201,8 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') {
     return jsonResponse(req, { error: 'Method not allowed' }, 405);
   }
+
+  try {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
@@ -1490,4 +1503,18 @@ Deno.serve(async (req: Request) => {
   }
 
   return jsonResponse(req, { error: 'Unsupported action' }, 400);
+  } catch (err) {
+    console.error(
+      'provision-staff-auth unhandled error:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+    return jsonResponse(
+      req,
+      {
+        error:
+          'Unable to complete the staff account request right now. Please try again in a moment.',
+      },
+      500
+    );
+  }
 });

@@ -10,7 +10,10 @@ import {
 import { getInviteRedirectUrl } from '../utils/mobile';
 import { generatePatientUuid, isValidNin, normalizeNin } from '../utils/patientIdentity';
 import { authCacheRepository, type InvitationStatus } from '../repositories/authCacheRepository';
-import { syncStaffAccountProvisioning } from './supabaseAuthService';
+import {
+  getFreshSupabaseAccessToken,
+  syncStaffAccountProvisioning,
+} from './supabaseAuthService';
 import type {
   AccessPermissions,
   AdminRole,
@@ -1413,51 +1416,13 @@ async function pushOutboxEntry(
         }
       }
 
-      // Sync protected NIN metadata captured at registration if present locally
-      const sensRows = await sqliteClient.query<Record<string, unknown>>(
-        `SELECT nin_masked, nin_blind_hash FROM patient_sensitive_local WHERE patient_id = ? LIMIT 1;`,
-        [entry.entityId]
-      );
-      if (
-        sensRows.length > 0 &&
-        (sensRows[0].nin_masked || sensRows[0].nin_blind_hash)
-      ) {
-        const { error: ninErr } = await supabase.rpc(
-          'upsert_patient_sensitive_nin',
-          {
-            p_patient_id: String(row.id),
-            p_nin_masked: sensRows[0].nin_masked
-              ? String(sensRows[0].nin_masked)
-              : null,
-            p_nin_ciphertext: null,
-            p_nin_blind_hash: sensRows[0].nin_blind_hash
-              ? String(sensRows[0].nin_blind_hash)
-              : null,
-          }
-        );
-        if (ninErr) throw ninErr;
-      }
+      // Sync protected NIN metadata captured at registration via server-side NIN vault
+      await syncPatientSensitiveNin(String(row.id));
       return;
     }
 
     case 'patient_sensitive_identifiers': {
-      const sensRows = await sqliteClient.query<Record<string, unknown>>(
-        `SELECT nin_masked, nin_blind_hash FROM patient_sensitive_local WHERE patient_id = ? LIMIT 1;`,
-        [entry.entityId]
-      );
-      if (sensRows.length === 0) return;
-      const sens = sensRows[0];
-      if (!sens.nin_masked && !sens.nin_blind_hash) return;
-
-      const { error } = await supabase.rpc('upsert_patient_sensitive_nin', {
-        p_patient_id: entry.entityId,
-        p_nin_masked: sens.nin_masked ? String(sens.nin_masked) : null,
-        p_nin_ciphertext: null,
-        p_nin_blind_hash: sens.nin_blind_hash
-          ? String(sens.nin_blind_hash)
-          : null,
-      });
-      if (error) throw error;
+      await syncPatientSensitiveNin(entry.entityId);
       return;
     }
 
@@ -1617,13 +1582,38 @@ async function pushOutboxEntry(
 
       const targetFacilityId =
         profile.assigned_facility_id || String(order.facility_id);
-      const completedById =
-        order.status === 'Completed'
-          ? await resolveCloudUserId(order.completed_by_id, profile.id)
-          : null;
+      const isFulfillment = entry.operation === 'status_transition';
 
-      const { error: orderErr } = await supabase.from('lab_orders').upsert(
-        {
+      if (isFulfillment) {
+        const completedById =
+          order.status === 'Completed'
+            ? await resolveCloudUserId(order.completed_by_id, profile.id)
+            : null;
+
+        const { error: orderErr } = await supabase
+          .from('lab_orders')
+          .update({
+            status: String(order.status),
+            completed_at: order.completed_at ? String(order.completed_at) : null,
+            completed_by_id: completedById,
+            client_updated_at: String(order.client_updated_at),
+          })
+          .eq('id', String(order.id));
+        if (orderErr) throw orderErr;
+
+        for (const it of itemRows) {
+          const { error: itemErr } = await supabase
+            .from('lab_order_items')
+            .update({
+              result_status: it.result_status ? String(it.result_status) : null,
+              result_value: it.result_value ? String(it.result_value) : null,
+              recorded_at: it.recorded_at ? String(it.recorded_at) : null,
+            })
+            .eq('id', String(it.id));
+          if (itemErr) throw itemErr;
+        }
+      } else {
+        const { error: orderErr } = await supabase.from('lab_orders').insert({
           id: String(order.id),
           legacy_uid: order.legacy_uid ? String(order.legacy_uid) : null,
           encounter_id: order.encounter_id ? String(order.encounter_id) : null,
@@ -1631,33 +1621,31 @@ async function pushOutboxEntry(
           patient_name: String(order.patient_name),
           facility_id: targetFacilityId,
           tests_summary: String(order.tests_summary),
-          status: String(order.status),
+          status: 'Pending',
           ordered_at: String(order.ordered_at),
           display_created_at: String(order.display_created_at),
-          completed_at: order.completed_at ? String(order.completed_at) : null,
-          completed_by_id: completedById,
+          completed_at: null,
+          completed_by_id: null,
           client_updated_at: String(order.client_updated_at),
           idempotency_key: order.idempotency_key
             ? String(order.idempotency_key)
             : entry.idempotencyKey,
-        },
-        { onConflict: 'id' }
-      );
-      if (orderErr) throw orderErr;
+        });
+        if (orderErr && orderErr.code !== '23505') throw orderErr;
 
-      if (itemRows.length > 0) {
-        const itemsPayload = itemRows.map((it) => ({
-          id: String(it.id),
-          lab_order_id: String(it.lab_order_id),
-          test_name: String(it.test_name),
-          result_status: it.result_status ? String(it.result_status) : null,
-          result_value: it.result_value ? String(it.result_value) : null,
-          recorded_at: it.recorded_at ? String(it.recorded_at) : null,
-        }));
-        const { error: itemsErr } = await supabase
-          .from('lab_order_items')
-          .upsert(itemsPayload, { onConflict: 'id' });
-        if (itemsErr) throw itemsErr;
+        for (const it of itemRows) {
+          const { error: itemErr } = await supabase
+            .from('lab_order_items')
+            .insert({
+              id: String(it.id),
+              lab_order_id: String(it.lab_order_id),
+              test_name: String(it.test_name),
+              result_status: null,
+              result_value: null,
+              recorded_at: null,
+            });
+          if (itemErr && itemErr.code !== '23505') throw itemErr;
+        }
       }
 
       if (entry.operation === 'status_transition' && order.encounter_id) {
@@ -1709,15 +1697,40 @@ async function pushOutboxEntry(
 
       const targetFacilityId =
         profile.assigned_facility_id || String(order.facility_id);
-      const dispensedById =
-        order.status === 'Completed'
-          ? await resolveCloudUserId(order.dispensed_by_id, profile.id)
-          : null;
+      const isFulfillment = entry.operation === 'status_transition';
 
-      const { error: orderErr } = await supabase
-        .from('pharmacy_orders')
-        .upsert(
-          {
+      if (isFulfillment) {
+        const dispensedById =
+          order.status === 'Completed'
+            ? await resolveCloudUserId(order.dispensed_by_id, profile.id)
+            : null;
+
+        const { error: orderErr } = await supabase
+          .from('pharmacy_orders')
+          .update({
+            status: String(order.status),
+            dispensed_at: order.dispensed_at ? String(order.dispensed_at) : null,
+            dispensed_by_id: dispensedById,
+            client_updated_at: String(order.client_updated_at),
+          })
+          .eq('id', String(order.id));
+        if (orderErr) throw orderErr;
+
+        for (const it of itemRows) {
+          const { error: itemErr } = await supabase
+            .from('encounter_medication_orders')
+            .update({
+              dispensing_status: it.dispensing_status
+                ? String(it.dispensing_status)
+                : null,
+            })
+            .eq('id', String(it.id));
+          if (itemErr) throw itemErr;
+        }
+      } else {
+        const { error: orderErr } = await supabase
+          .from('pharmacy_orders')
+          .insert({
             id: String(order.id),
             legacy_uid: order.legacy_uid ? String(order.legacy_uid) : null,
             encounter_id: order.encounter_id
@@ -1728,46 +1741,40 @@ async function pushOutboxEntry(
             facility_id: targetFacilityId,
             target_recipient: String(order.target_recipient || 'patient'),
             meds_summary: String(order.meds_summary),
-            status: String(order.status),
+            status: 'Pending',
             ordered_at: String(order.ordered_at),
             display_created_at: String(order.display_created_at),
-            dispensed_at: order.dispensed_at
-              ? String(order.dispensed_at)
-              : null,
-            dispensed_by_id: dispensedById,
+            dispensed_at: null,
+            dispensed_by_id: null,
             client_updated_at: String(order.client_updated_at),
             idempotency_key: order.idempotency_key
               ? String(order.idempotency_key)
               : entry.idempotencyKey,
-          },
-          { onConflict: 'id' }
-        );
-      if (orderErr) throw orderErr;
+          });
+        if (orderErr && orderErr.code !== '23505') throw orderErr;
 
-      if (itemRows.length > 0) {
-        const itemsPayload = itemRows.map((it) => ({
-          id: String(it.id),
-          pharmacy_order_id: String(it.pharmacy_order_id),
-          encounter_id: it.encounter_id ? String(it.encounter_id) : null,
-          source: String(it.source),
-          recipient: String(it.recipient || 'patient'),
-          drug_name: String(it.drug_name),
-          strength: it.strength ? String(it.strength) : null,
-          dose: it.dose ? String(it.dose) : null,
-          route: it.route ? String(it.route) : null,
-          frequency: it.frequency ? String(it.frequency) : null,
-          duration: it.duration ? String(it.duration) : null,
-          quantity: it.quantity ? String(it.quantity) : null,
-          instructions: it.instructions ? String(it.instructions) : null,
-          display_label: String(it.display_label),
-          dispensing_status: it.dispensing_status
-            ? String(it.dispensing_status)
-            : null,
-        }));
-        const { error: itemsErr } = await supabase
-          .from('encounter_medication_orders')
-          .upsert(itemsPayload, { onConflict: 'id' });
-        if (itemsErr) throw itemsErr;
+        for (const it of itemRows) {
+          const { error: itemErr } = await supabase
+            .from('encounter_medication_orders')
+            .insert({
+              id: String(it.id),
+              pharmacy_order_id: String(it.pharmacy_order_id),
+              encounter_id: it.encounter_id ? String(it.encounter_id) : null,
+              source: String(it.source),
+              recipient: String(it.recipient || 'patient'),
+              drug_name: String(it.drug_name),
+              strength: it.strength ? String(it.strength) : null,
+              dose: it.dose ? String(it.dose) : null,
+              route: it.route ? String(it.route) : null,
+              frequency: it.frequency ? String(it.frequency) : null,
+              duration: it.duration ? String(it.duration) : null,
+              quantity: it.quantity ? String(it.quantity) : null,
+              instructions: it.instructions ? String(it.instructions) : null,
+              display_label: String(it.display_label),
+              dispensing_status: null,
+            });
+          if (itemErr && itemErr.code !== '23505') throw itemErr;
+        }
       }
 
       if (entry.operation === 'status_transition' && order.encounter_id) {
@@ -3368,58 +3375,176 @@ async function pullIncrementalChangesForProfile(
   return { pulledCount: totalPulled, incomingReferrals };
 }
 
-async function lookupRemoteNinByBlindHash(
-  ninBlindHash: string,
-  excludePatientId?: string
-): Promise<{ conflict: boolean; match: NinConflictMatch | null }> {
-  if (!supabase || !ninBlindHash) {
-    return { conflict: false, match: null };
-  }
+interface ProtectNinEdgeResult {
+  ok: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+  conflict?: boolean;
+  match?: NinConflictMatch | null;
+  ninMasked?: string;
+  vaulted?: boolean;
+  unavailable?: boolean;
+}
 
-  const { data: richData, error: richErr } = await supabase.rpc(
-    'find_patient_by_nin_blind_hash',
-    {
-      p_patient_id: excludePatientId || null,
-      p_nin_blind_hash: ninBlindHash,
-    }
-  );
-
-  if (!richErr && richData && typeof richData === 'object') {
-    const parsed = richData as {
-      conflict?: boolean;
-      match?: NinConflictMatch | null;
-    };
+async function invokeProtectPatientNin(
+  body:
+    | { action: 'lookup'; nin: string; excludePatientId?: string }
+    | { action: 'protect_and_save'; patientId: string; nin: string }
+): Promise<ProtectNinEdgeResult> {
+  if (!supabase) {
     return {
-      conflict: Boolean(parsed.conflict),
-      match: parsed.match || null,
+      ok: false,
+      status: 0,
+      unavailable: true,
+      error: 'Supabase not configured.',
     };
   }
 
-  const errCode = (richErr as { code?: string } | null)?.code || '';
-  const errMsg = (richErr?.message || '').toLowerCase();
-  const isMissingRpc =
-    errCode === 'PGRST202' ||
-    errCode === '42883' ||
-    errMsg.includes('does not exist') ||
-    errMsg.includes('could not find the function');
-
-  if (richErr && !isMissingRpc) {
-    throw richErr;
+  let accessToken = await getFreshSupabaseAccessToken(false);
+  if (!accessToken) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Active Supabase session required for protected NIN lookup.',
+    };
   }
 
-  const { data: boolConflict, error: fallbackErr } = await supabase.rpc(
-    'check_nin_blind_hash_conflict',
-    {
-      p_patient_id: excludePatientId || null,
-      p_nin_blind_hash: ninBlindHash,
+  const invokeOnce = (token: string) =>
+    supabase!.functions.invoke('protect-patient-nin', {
+      body,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+  let { data, error } = await invokeOnce(accessToken);
+
+  if (error) {
+    const ctxStatus = (error as { context?: { status?: number } }).context?.status;
+    const errMsg = (error.message || '').toLowerCase();
+    const isTransportErr =
+      error.name === 'FunctionsFetchError' ||
+      errMsg.includes('failed to send a request to the edge function') ||
+      errMsg.includes('failed to fetch');
+    if (
+      (isTransportErr && (typeof navigator === 'undefined' || navigator.onLine !== false)) ||
+      ctxStatus === 401
+    ) {
+      if (isTransportErr) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+      const refreshed = await getFreshSupabaseAccessToken(ctxStatus === 401);
+      if (refreshed) {
+        accessToken = refreshed;
+        const retryRes = await invokeOnce(accessToken);
+        data = retryRes.data;
+        error = retryRes.error;
+      }
     }
-  );
-  if (fallbackErr) throw fallbackErr;
+  }
+
+  if (!error && data && typeof data === 'object') {
+    const parsed = data as Record<string, unknown>;
+    return {
+      ok: Boolean(parsed.ok),
+      status: 200,
+      code: parsed.code ? String(parsed.code) : undefined,
+      error: parsed.error ? String(parsed.error) : undefined,
+      conflict: Boolean(parsed.conflict),
+      match: (parsed.match as NinConflictMatch | null | undefined) ?? null,
+      ninMasked: parsed.ninMasked ? String(parsed.ninMasked) : undefined,
+      vaulted: Boolean(parsed.vaulted),
+    };
+  }
+
+  let status = 0;
+  let parsedBody: Record<string, unknown> | null = null;
+  const ctx = (
+    error as {
+      context?: { status?: number; json?: () => Promise<unknown> };
+    } | null
+  )?.context;
+  if (ctx) {
+    if (typeof ctx.status === 'number') status = ctx.status;
+    if (typeof ctx.json === 'function') {
+      try {
+        parsedBody = (await ctx.json()) as Record<string, unknown>;
+      } catch {
+        // Ignore non-JSON error body
+      }
+    }
+  }
+
+  const code = parsedBody?.code ? String(parsedBody.code) : undefined;
+  const msg =
+    (parsedBody?.error ? String(parsedBody.error) : null) ||
+    error?.message ||
+    'Unable to reach server NIN protection service.';
+
+  const isUnavailable =
+    status === 0 ||
+    status === 404 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    code === 'NIN_VAULT_NOT_CONFIGURED' ||
+    msg.toLowerCase().includes('failed to send a request to the edge function');
 
   return {
-    conflict: Boolean(boolConflict),
-    match: null,
+    ok: false,
+    status,
+    code,
+    error: msg,
+    conflict: status === 409 || code === '23505' || Boolean(parsedBody?.conflict),
+    match: (parsedBody?.match as NinConflictMatch | null | undefined) ?? null,
+    unavailable: isUnavailable,
   };
+}
+
+async function syncPatientSensitiveNin(patientId: string): Promise<void> {
+  if (!supabase) return;
+  const sensRows = await sqliteClient.query<Record<string, unknown>>(
+    `SELECT nin_masked, nin_local_encrypted, nin_blind_hash
+       FROM patient_sensitive_local
+      WHERE patient_id = ? LIMIT 1;`,
+    [patientId]
+  );
+  if (sensRows.length === 0) return;
+  const sens = sensRows[0];
+  const rawLocalNin = sens.nin_local_encrypted
+    ? normalizeNin(String(sens.nin_local_encrypted))
+    : '';
+
+  if (isValidNin(rawLocalNin)) {
+    const edgeRes = await invokeProtectPatientNin({
+      action: 'protect_and_save',
+      patientId,
+      nin: rawLocalNin,
+    });
+
+    if (edgeRes.ok && edgeRes.vaulted) {
+      await patientRepository.markLocalNinVaulted(patientId, edgeRes.ninMasked);
+      return;
+    }
+
+    if (edgeRes.conflict || edgeRes.code === '23505' || edgeRes.status === 409) {
+      const conflictErr = new Error(
+        edgeRes.error || 'This NIN is already associated with another MaKSET patient.'
+      ) as Error & { code?: string; status?: number };
+      conflictErr.code = '23505';
+      conflictErr.status = 409;
+      throw conflictErr;
+    }
+
+    const retryErr = new Error(
+      edgeRes.error ||
+        'Server NIN protection service is temporarily unavailable; will retry automatically.'
+    ) as Error & { code?: string; status?: number };
+    retryErr.status = edgeRes.unavailable ? 503 : edgeRes.status || 503;
+    if (edgeRes.code && !edgeRes.unavailable) {
+      retryErr.code = edgeRes.code;
+    }
+    throw retryErr;
+  }
 }
 
 export async function checkNinBlindHashAcrossFacilities(
@@ -3468,20 +3593,22 @@ export async function checkNinBlindHashAcrossFacilities(
       return { conflict: false, match: null, checkedCloud: false };
     }
 
-    const ninBlindHash = await platformKeyProvider.deriveVerifierHash(
-      cleanNin,
-      '6d616b7365745f6e696e5f73616c74'
-    );
-    const remoteRes = await lookupRemoteNinByBlindHash(
-      ninBlindHash,
-      excludePatientId
-    );
-    return {
-      conflict: remoteRes.conflict,
-      source: remoteRes.conflict ? 'cloud' : undefined,
-      match: remoteRes.match,
-      checkedCloud: true,
-    };
+    const edgeRes = await invokeProtectPatientNin({
+      action: 'lookup',
+      nin: cleanNin,
+      excludePatientId,
+    });
+
+    if (edgeRes.ok) {
+      return {
+        conflict: Boolean(edgeRes.conflict),
+        source: edgeRes.conflict ? 'cloud' : undefined,
+        match: edgeRes.match || null,
+        checkedCloud: true,
+      };
+    }
+
+    return { conflict: false, match: null, checkedCloud: false };
   } catch {
     return { conflict: false, match: null, checkedCloud: false };
   }
@@ -3788,7 +3915,7 @@ export async function listConflictedNinEntries(): Promise<PendingNinConflict[]> 
     }
 
     const patientRows = await sqliteClient.query<Record<string, unknown>>(
-      `SELECT p.id, p.full_name, p.short_id, s.nin_blind_hash
+      `SELECT p.id, p.full_name, p.short_id, s.nin_local_encrypted
          FROM patients p
          LEFT JOIN patient_sensitive_local s ON s.patient_id = p.id
         WHERE p.id = ? LIMIT 1;`,
@@ -3798,16 +3925,24 @@ export async function listConflictedNinEntries(): Promise<PendingNinConflict[]> 
     if (!local) continue;
 
     let remoteMatch: NinConflictMatch | null = null;
-    const ninBlindHash = local.nin_blind_hash ? String(local.nin_blind_hash) : '';
+    const rawLocalNin = local.nin_local_encrypted
+      ? normalizeNin(String(local.nin_local_encrypted))
+      : '';
     if (
-      ninBlindHash &&
+      isValidNin(rawLocalNin) &&
       isSupabaseConfigured &&
       supabase &&
       (typeof navigator === 'undefined' || navigator.onLine)
     ) {
       try {
-        const res = await lookupRemoteNinByBlindHash(ninBlindHash, entry.entityId);
-        remoteMatch = res.match;
+        const res = await invokeProtectPatientNin({
+          action: 'lookup',
+          nin: rawLocalNin,
+          excludePatientId: entry.entityId,
+        });
+        if (res.ok && res.match) {
+          remoteMatch = res.match;
+        }
       } catch {
         // Non-fatal: still surface the conflict prompt
       }
@@ -3965,12 +4100,89 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
   // Phase 1: Drain SQLite local_sync_outbox -> Supabase
   await outboxRepository.recoverInterruptedInFlight();
 
+  const canProfilePushOutboxEntry = (entry: OutboxEntry): boolean => {
+    const role = profile.role;
+    const isClinical = ['oc', 'nurse', 'lab', 'pharm', 'asst'].includes(role);
+    const isClinician =
+      isClinical &&
+      ['oc', 'nurse', 'asst'].includes(role) &&
+      profile.perm_clinical_encounters;
+
+    switch (entry.entityTable) {
+      case 'patients':
+      case 'patient_sensitive_identifiers':
+        return isClinical && profile.perm_patients;
+      case 'encounters':
+      case 'encounter_amendments':
+      case 'encounter_immunizations':
+        return isClinician;
+      case 'lab_orders':
+        return entry.operation === 'status_transition'
+          ? isClinical && role === 'lab' && profile.perm_laboratory
+          : isClinician;
+      case 'pharmacy_orders':
+        return entry.operation === 'status_transition'
+          ? isClinical && role === 'pharm' && profile.perm_pharmacy
+          : isClinician;
+      case 'referrals':
+        return isClinical && profile.perm_referrals;
+      case 'surveillance_notifications':
+        return (
+          ['supreme_admin', 'ncdc_admin', 'fmoh_admin', 'state_admin', 'lga_admin'].includes(
+            role
+          ) ||
+          (isClinical &&
+            (profile.perm_reports_dashboards || profile.perm_clinical_encounters))
+        );
+      case 'notifications':
+        return isClinical;
+      case 'patient_verification_events':
+      case 'share_logs':
+        return isClinical && (profile.perm_patients || profile.perm_clinical_encounters);
+      case 'user_accounts':
+        return (
+          role === 'supreme_admin' ||
+          role === 'facility_admin' ||
+          (isClinical && (role === 'oc' || profile.perm_manage_staff))
+        );
+      case 'facilities':
+      case 'states':
+      case 'lgas':
+      case 'system_settings':
+        return role === 'supreme_admin';
+      default:
+        return true;
+    }
+  };
+
   for (let batchIdx = 0; batchIdx < 20; batchIdx += 1) {
-    const batch = await outboxRepository.listPendingBatch(25);
+    const batch = await outboxRepository.listPendingBatch(200);
     if (batch.length === 0) break;
+
+    const pendingUpsertKeys = new Set(
+      batch
+        .filter((e) => e.operation !== 'status_transition')
+        .map((e) => `${e.entityTable}:${e.entityId}`)
+    );
 
     let madeProgress = false;
     for (const entry of batch) {
+      // Shared-device offline safety: leave entries belonging to another role
+      // cleanly pending until that role signs in online (never trigger 42501 conflicts).
+      if (!canProfilePushOutboxEntry(entry)) {
+        continue;
+      }
+
+      // On a shared clinic device, defer lab/pharmacy fulfillment updates until
+      // the clinician's initial order INSERT has been pushed first.
+      if (
+        entry.operation === 'status_transition' &&
+        (entry.entityTable === 'lab_orders' || entry.entityTable === 'pharmacy_orders') &&
+        pendingUpsertKeys.has(`${entry.entityTable}:${entry.entityId}`)
+      ) {
+        continue;
+      }
+
       await outboxRepository.markInFlight(entry.id);
       try {
         await pushOutboxEntry(
@@ -3981,6 +4193,7 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
         );
         await tryRegisterIdempotency(entry);
         await outboxRepository.markSyncedAndRemove(entry.id);
+        pendingUpsertKeys.delete(`${entry.entityTable}:${entry.entityId}`);
         pushedCount += 1;
         madeProgress = true;
       } catch (err) {
@@ -4236,6 +4449,27 @@ export function subscribeCloudRealtimeChanges(options: {
         {
           event: '*',
           schema: 'public',
+          table: 'notifications',
+          filter: `facility_id=eq.${facId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const row = (payload.new || {}) as Record<string, unknown>;
+          options.onEvent({
+            table: 'notifications',
+            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
+            row,
+          });
+        }
+      );
+
+    // Lab Queue realtime: Lab staff + clinicians (read-only count), never Pharmacy staff
+    if (options.role !== 'pharm') {
+      channel.on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
           table: 'lab_orders',
           filter: `facility_id=eq.${facId}`,
         },
@@ -4248,8 +4482,12 @@ export function subscribeCloudRealtimeChanges(options: {
             row,
           });
         }
-      )
-      .on(
+      );
+    }
+
+    // Pharmacy Queue realtime: Pharmacy staff ONLY
+    if (options.role === 'pharm') {
+      channel.on(
         'postgres_changes',
         {
           event: '*',
@@ -4266,25 +4504,8 @@ export function subscribeCloudRealtimeChanges(options: {
             row,
           });
         }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notifications',
-          filter: `facility_id=eq.${facId}`,
-        },
-        (payload) => {
-          if (payload.eventType === 'DELETE') return;
-          const row = (payload.new || {}) as Record<string, unknown>;
-          options.onEvent({
-            table: 'notifications',
-            eventType: payload.eventType as RealtimeChangeNotice['eventType'],
-            row,
-          });
-        }
       );
+    }
   }
 
   channel.subscribe();

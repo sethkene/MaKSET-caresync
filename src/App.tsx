@@ -127,6 +127,7 @@ import {
   hydrateCareSyncState,
   verifyStaffOnboarding,
 } from './utils/sessionFlow';
+import { getTaskCenterAccess } from './utils/taskAccess';
 import {
   type AuthenticatedSessionPayload,
   authenticateStaffOrAdmin,
@@ -700,13 +701,13 @@ export default function App() {
         } else if (notice.table === 'lab_orders' && notice.eventType === 'INSERT') {
           const orderId = String(notice.row.id || '');
           const alreadyLocal = Boolean(orderId) && cur.labQueue.some((l) => l.uid === orderId);
-          if (!alreadyLocal && cur.activePermissions.laboratory) {
+          if (!alreadyLocal && getTaskCenterAccess(cur).showLabAlarm) {
             playAlertChime(cur.muteSound);
           }
         } else if (notice.table === 'pharmacy_orders' && notice.eventType === 'INSERT') {
           const orderId = String(notice.row.id || '');
           const alreadyLocal = Boolean(orderId) && cur.pharmQueue.some((p) => p.uid === orderId);
-          if (!alreadyLocal && cur.activePermissions.pharmacy) {
+          if (!alreadyLocal && getTaskCenterAccess(cur).showPharmAlarm) {
             playAlertChime(cur.muteSound);
           }
         }
@@ -737,14 +738,19 @@ export default function App() {
     return readyCount + otherUnread;
   }, [state.encounters, state.labQueue, state.notifications]);
 
+  const taskAccess = useMemo(
+    () => getTaskCenterAccess(state),
+    [state.position, state.effectiveRole, state.activePermissions]
+  );
+
   const taskBadgeCount = useMemo(() => {
-    const perms = state.activePermissions;
-    const showLab = perms.laboratory && state.effectiveRole !== 'pharm';
-    const showPharm = perms.pharmacy && state.effectiveRole !== 'lab';
-    return (showLab ? state.labQueue.length : 0) + (showPharm ? state.pharmQueue.length : 0);
+    return (
+      (taskAccess.showLabAlarm ? state.labQueue.length : 0) +
+      (taskAccess.showPharmAlarm ? state.pharmQueue.length : 0)
+    );
   }, [
-    state.activePermissions,
-    state.effectiveRole,
+    taskAccess.showLabAlarm,
+    taskAccess.showPharmAlarm,
     state.labQueue.length,
     state.pharmQueue.length,
   ]);
@@ -807,12 +813,16 @@ export default function App() {
             showToast('Clinical encounter access not enabled. Contact your Officer in Charge.');
             return;
           }
+          if (route === 'tasks' && !getTaskCenterAccess(state).canOpenTaskScreen) {
+            showToast('Task queue is restricted to authorized clinical, laboratory, and pharmacy staff.');
+            return;
+          }
           if (
-            ['tasks', 'tdet'].includes(route) &&
-            !perms.laboratory &&
-            !perms.pharmacy
+            route === 'tdet' &&
+            !getTaskCenterAccess(state).canFulfillLab &&
+            !getTaskCenterAccess(state).canFulfillPharm
           ) {
-            showToast('Task center is restricted to Laboratory and Pharmacy staff.');
+            showToast('Only Laboratory or Pharmacy staff can open and complete orders.');
             return;
           }
           if (['ref', 'note', 'refs', 'rfo'].includes(route) && !perms.referrals) {
@@ -2942,11 +2952,12 @@ export default function App() {
       if (!activeTask) return;
       const cur = stateRef.current;
       const isLab = activeTask.kind === 'lab';
-      if (isLab && !cur.activePermissions.laboratory) {
+      const curTaskAccess = getTaskCenterAccess(cur);
+      if (isLab && !curTaskAccess.canFulfillLab) {
         showToast('Only Laboratory staff can enter and submit laboratory results.');
         return;
       }
-      if (!isLab && !cur.activePermissions.pharmacy) {
+      if (!isLab && !curTaskAccess.canFulfillPharm) {
         showToast('Only Pharmacy staff can dispense medicines.');
         return;
       }
@@ -3485,20 +3496,16 @@ export default function App() {
         : 'No patient selected',
     },
     tasks: {
-      title:
-        state.activePermissions.laboratory && !state.activePermissions.pharmacy
+      title: taskAccess.canFulfillPharm
+        ? 'Pharmacy Queue'
+        : taskAccess.canFulfillLab
           ? 'Lab Queue'
-          : state.activePermissions.pharmacy && !state.activePermissions.laboratory
-            ? 'Pharmacy Queue'
-            : 'Tasks',
-      subtitle:
-        state.effectiveRole === 'lab' ||
-        (state.activePermissions.laboratory && !state.activePermissions.pharmacy)
+          : 'Laboratory Queue',
+      subtitle: taskAccess.canFulfillPharm
+        ? 'Prescriptions to dispense'
+        : taskAccess.canFulfillLab
           ? 'Lab investigations waiting'
-          : state.effectiveRole === 'pharm' ||
-              (state.activePermissions.pharmacy && !state.activePermissions.laboratory)
-            ? 'Prescriptions to dispense'
-            : 'Laboratory & pharmacy queues',
+          : 'View only · Laboratory staff enter results',
     },
     tdet: {
       title: activeTask?.kind === 'lab' ? 'Enter Results' : 'Dispense Medicines',
@@ -4042,16 +4049,16 @@ export default function App() {
         <TasksView
           state={state}
           onOpenLabTask={(uid) => {
-            if (!stateRef.current.activePermissions.laboratory) {
-              showToast('Only Laboratory staff can open laboratory orders.');
+            if (!getTaskCenterAccess(stateRef.current).canFulfillLab) {
+              showToast('Only Laboratory staff can open orders and enter test values.');
               return;
             }
             setActiveTask({ kind: 'lab', uid });
             navigate('tdet');
           }}
           onOpenPharmTask={(uid) => {
-            if (!stateRef.current.activePermissions.pharmacy) {
-              showToast('Only Pharmacy staff can open pharmacy orders.');
+            if (!getTaskCenterAccess(stateRef.current).canFulfillPharm) {
+              showToast('Only Pharmacy staff can open and dispense pharmacy orders.');
               return;
             }
             setActiveTask({ kind: 'ph', uid });
@@ -4060,7 +4067,10 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'tdet' && activeTask && (
+      {currentScreen === 'tdet' &&
+        activeTask &&
+        ((activeTask.kind === 'lab' && taskAccess.canFulfillLab) ||
+          (activeTask.kind === 'ph' && taskAccess.canFulfillPharm)) && (
         <TaskDetailView
           kind={activeTask.kind}
           patientName={

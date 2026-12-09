@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import {
   ArrowLeftRight,
   Clock,
+  Eye,
   FlaskConical,
   Pill,
 } from 'lucide-react';
 import { CareSyncState, MedicationOrder } from '../types/caresync';
+import { getTaskCenterAccess } from '../utils/taskAccess';
 
 interface TasksViewProps {
   state: CareSyncState;
@@ -18,9 +20,11 @@ export const TasksView: React.FC<TasksViewProps> = ({
   onOpenLabTask,
   onOpenPharmTask,
 }) => {
-  const perms = state.activePermissions;
-  const showLab = perms.laboratory && state.effectiveRole !== 'pharm';
-  const showPharm = perms.pharmacy && state.effectiveRole !== 'lab';
+  const access = getTaskCenterAccess(state);
+  const showLab = access.canViewLabQueue;
+  const showPharm = access.canViewPharmQueue;
+  const canEditLab = access.canFulfillLab;
+  const canEditPharm = access.canFulfillPharm;
 
   if (!showLab && !showPharm) {
     return (
@@ -38,12 +42,25 @@ export const TasksView: React.FC<TasksViewProps> = ({
     >
       {showLab && (
         <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 font-display text-base font-bold text-[#0B5D34] dark:text-[#39C27A]">
               <FlaskConical className="h-4 w-4" />
               Laboratory Queue ({state.labQueue.length})
             </h2>
+            {!canEditLab && (
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-[#5D6E64] dark:text-[#98AEA1]">
+                <Eye className="h-3.5 w-3.5" />
+                View only
+              </span>
+            )}
           </div>
+
+          {!canEditLab && (
+            <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+              Only Laboratory staff can open orders and enter test values. You can monitor waiting
+              investigations here.
+            </p>
+          )}
 
           {state.labQueue.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[#CBD7CF] dark:border-[#2C4235] p-6 text-center text-sm text-[#5D6E64] dark:text-[#98AEA1]">
@@ -51,32 +68,51 @@ export const TasksView: React.FC<TasksViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {state.labQueue.map((item) => (
-                <button
-                  key={item.uid}
-                  type="button"
-                  onClick={() => onOpenLabTask(item.uid)}
-                  className="flex w-full min-h-[68px] items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/15 p-3.5 text-left hover:border-[#0B5D34] transition"
-                >
-                  <div className="min-w-0">
-                    <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                      {item.patientName}
+              {state.labQueue.map((item) =>
+                canEditLab ? (
+                  <button
+                    key={item.uid}
+                    type="button"
+                    onClick={() => onOpenLabTask(item.uid)}
+                    className="flex w-full min-h-[68px] items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/15 p-3.5 text-left hover:border-[#0B5D34] transition"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                        {item.patientName}
+                      </div>
+                      <div className="mt-0.5 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                        {item.tests} · <span className="font-mono-tabular">{item.createdAt}</span>
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                      {item.tests} · <span className="font-mono-tabular">{item.createdAt}</span>
+                    <span className="text-xs font-bold text-[#C62828] dark:text-rose-400 whitespace-nowrap shrink-0">
+                      Enter results ›
+                    </span>
+                  </button>
+                ) : (
+                  <div
+                    key={item.uid}
+                    className="flex w-full min-h-[64px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] p-3.5 text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                        {item.patientName}
+                      </div>
+                      <div className="mt-0.5 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                        {item.tests} · <span className="font-mono-tabular">{item.createdAt}</span>
+                      </div>
                     </div>
+                    <span className="text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1] whitespace-nowrap shrink-0">
+                      In Lab Queue
+                    </span>
                   </div>
-                  <span className="text-xs font-bold text-[#C62828] dark:text-rose-400 whitespace-nowrap shrink-0">
-                    New ›
-                  </span>
-                </button>
-              ))}
+                )
+              )}
             </div>
           )}
         </div>
       )}
 
-      {showPharm && (
+      {showPharm && canEditPharm && (
         <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-2 font-display text-base font-bold text-[#0B5D34] dark:text-[#39C27A]">
@@ -116,7 +152,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       </div>
                     </div>
                     <span className="text-xs font-bold text-[#C62828] dark:text-rose-400 whitespace-nowrap shrink-0">
-                      New ›
+                      Dispense ›
                     </span>
                   </button>
                 );

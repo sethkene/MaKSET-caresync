@@ -37,6 +37,7 @@ import {
   getLgaById,
   getStateById,
 } from '../utils/adminSelectors';
+import { getTaskCenterAccess } from '../utils/taskAccess';
 
 interface AppShellProps {
   state: CareSyncState;
@@ -116,7 +117,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   ).length;
 
   const perms = state.activePermissions;
-  const hasTasksAccess = perms.laboratory || perms.pharmacy;
+  const taskAccess = getTaskCenterAccess(state);
 
   type NavItem = {
     id: string;
@@ -276,15 +277,14 @@ export const AppShell: React.FC<AppShellProps> = ({
     {
       id: 'Tasks',
       label:
-        perms.laboratory && !perms.pharmacy
-          ? 'Lab Queue'
-          : perms.pharmacy && !perms.laboratory
-            ? 'Pharmacy'
-            : 'Tasks',
+        taskAccess.canFulfillPharm && !taskAccess.canViewLabQueue
+          ? 'Pharmacy'
+          : 'Lab Queue',
       route: 'tasks',
       icon: ClipboardList,
-      badge: taskBadgeCount,
-      visible: hasTasksAccess,
+      badge:
+        taskAccess.showLabAlarm || taskAccess.showPharmAlarm ? taskBadgeCount : 0,
+      visible: taskAccess.canOpenTaskScreen,
     },
     {
       id: 'Reports',

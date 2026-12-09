@@ -71,8 +71,18 @@ export function isAdminRole(pos: StaffPosition): boolean {
 }
 
 export function defaultPermissionsForRole(role: StaffPosition): AccessPermissions {
+  if (role === 'oc') {
+    return {
+      patients: true,
+      clinicalEncounters: true,
+      laboratory: false,
+      pharmacy: false,
+      referrals: true,
+      reportsDashboards: true,
+      manageStaff: true,
+    };
+  }
   if (
-    role === 'oc' ||
     role === 'creator' ||
     role === 'supreme_admin' ||
     role === 'facility_admin'

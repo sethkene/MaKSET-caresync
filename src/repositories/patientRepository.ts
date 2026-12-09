@@ -402,6 +402,18 @@ export const patientRepository = {
     });
   },
 
+  async markLocalNinVaulted(patientId: string, ninMasked?: string | null): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.run(
+      `UPDATE patient_sensitive_local
+          SET nin_local_encrypted = NULL,
+              nin_masked = COALESCE(?, nin_masked),
+              updated_at = ?
+        WHERE patient_id = ?;`,
+      [ninMasked || null, now, patientId]
+    );
+  },
+
   async reconcileShortIdFromServer(
     patientId: string,
     confirmedShortId: string

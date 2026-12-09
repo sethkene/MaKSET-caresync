@@ -16,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { CareSyncState, ScreenRoute } from '../types/caresync';
+import { getTaskCenterAccess } from '../utils/taskAccess';
 
 interface HomeViewProps {
   state: CareSyncState;
@@ -33,6 +34,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onToast,
 }) => {
   const perms = state.activePermissions;
+  const taskAccess = getTaskCenterAccess(state);
 
   // System / Facility Admin Dashboard Home
   if (state.position === 'creator') {
@@ -135,8 +137,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       );
     }
 
-    const showLab = perms.laboratory;
-    const showPharm = perms.pharmacy;
+    const showLab = taskAccess.canFulfillLab;
+    const showPharm = taskAccess.canFulfillPharm;
     const queueCount =
       (showLab ? state.labQueue.length : 0) + (showPharm ? state.pharmQueue.length : 0);
 
@@ -232,7 +234,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       name: 'Laboratory',
       icon: FlaskConical,
       desc: `${state.labQueue.length} in queue`,
-      allowed: perms.laboratory || perms.clinicalEncounters,
+      allowed: taskAccess.canViewLabQueue,
     },
     {
       name: 'Referrals',
@@ -311,17 +313,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (svc.name === 'Laboratory') {
-                      if (perms.laboratory) {
-                        onNavigate('tasks', true);
-                      } else {
-                        onToast(
-                          `${state.labQueue.length} ${
-                            state.labQueue.length === 1
-                              ? 'investigation'
-                              : 'investigations'
-                          } currently in the laboratory queue.`
-                        );
-                      }
+                      onNavigate('tasks', true);
                     } else if (svc.name === 'Referrals') {
                       onNavigate('refs');
                     } else {
@@ -365,45 +357,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         )}
 
-        {perms.clinicalEncounters && !perms.laboratory && !perms.pharmacy && (
-          <button
-            type="button"
-            onClick={() => onNavigate('notif')}
-            className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] px-4 py-3 text-left text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] transition"
-          >
-            <span className="flex items-center gap-3">
-              <FlaskConical className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
-              <span>
-                {state.labQueue.length} lab{' '}
-                {state.labQueue.length === 1 ? 'investigation' : 'investigations'} in queue ·{' '}
-                {openLabWaits} open consultations
+        {taskAccess.canViewLabQueue &&
+          !taskAccess.canFulfillLab &&
+          !taskAccess.canFulfillPharm && (
+            <button
+              type="button"
+              onClick={() => onNavigate('tasks', true)}
+              className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] px-4 py-3 text-left text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] transition"
+            >
+              <span className="flex items-center gap-3">
+                <FlaskConical className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
+                <span>
+                  {state.labQueue.length} lab{' '}
+                  {state.labQueue.length === 1 ? 'investigation' : 'investigations'} in queue ·{' '}
+                  {openLabWaits} open consultations
+                </span>
               </span>
-            </span>
-            <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
-              Results
-            </span>
-          </button>
-        )}
+              <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
+                View Queue
+              </span>
+            </button>
+          )}
 
-        {(perms.laboratory || perms.pharmacy) && (
+        {(taskAccess.canFulfillLab || taskAccess.canFulfillPharm) && (
           <button
             type="button"
-            onClick={() =>
-              onNavigate(
-                perms.clinicalEncounters && openLabWaits > 0 ? 'notif' : 'tasks',
-                !(perms.clinicalEncounters && openLabWaits > 0)
-              )
-            }
+            onClick={() => onNavigate('tasks', true)}
             className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] px-4 py-3 text-left text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] transition"
           >
             <span className="flex items-center gap-3">
               <ClipboardList className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
               <span>
-                {perms.laboratory && perms.pharmacy
-                  ? `${state.labQueue.length} lab & ${state.pharmQueue.length} pharmacy tasks · ${openLabWaits} open consultations`
-                  : perms.laboratory
-                    ? `${state.labQueue.length} lab ${state.labQueue.length === 1 ? 'investigation' : 'investigations'} waiting`
-                    : `${state.pharmQueue.length} pharmacy ${state.pharmQueue.length === 1 ? 'order' : 'orders'} waiting`}
+                {taskAccess.canFulfillLab
+                  ? `${state.labQueue.length} lab ${state.labQueue.length === 1 ? 'investigation' : 'investigations'} waiting`
+                  : `${state.pharmQueue.length} pharmacy ${state.pharmQueue.length === 1 ? 'order' : 'orders'} waiting`}
               </span>
             </span>
             <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
