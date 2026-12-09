@@ -182,7 +182,8 @@ function classifyError(err: unknown): {
 }
 
 function getCursorKey(profile: CloudUserProfile): string {
-  return `cloud_sync:${profile.assigned_facility_id || profile.id}`;
+  const scopeId = profile.assigned_facility_id || profile.id;
+  return `cloud_sync_v2:${scopeId}:${profile.role}`;
 }
 
 export async function getOutboxSummaryCounts(): Promise<{
@@ -2630,6 +2631,77 @@ async function pullIncrementalChangesForProfile(
     const refSnaps = (refSnapsRes.data || []) as Record<string, unknown>[];
     const survHistory = (survHistRes.data || []) as Record<string, unknown>[];
 
+    // Defense-in-depth for Lab & Pharmacy staff: if pulled queue orders reference
+    // patients or encounters not included in this RPC batch (e.g., before Migration 008
+    // is applied or if a patient was registered earlier), fetch those exact linked rows
+    // directly under existing RLS policies (`patients_select_longitudinal` / `encounters_select_longitudinal`).
+    const pulledPatientIds = new Set(patients.map((p) => String(p.id)));
+    const pulledEncounterIds = new Set(encounters.map((e) => String(e.id)));
+    const queuePatientIds = new Set<string>();
+    const queueEncounterIds = new Set<string>();
+    for (const l of labOrders) {
+      if (l.patient_id) queuePatientIds.add(String(l.patient_id));
+      if (l.encounter_id) queueEncounterIds.add(String(l.encounter_id));
+    }
+    for (const ph of pharmacyOrders) {
+      if (ph.patient_id) queuePatientIds.add(String(ph.patient_id));
+      if (ph.encounter_id) queueEncounterIds.add(String(ph.encounter_id));
+    }
+
+    if (queuePatientIds.size > 0 || queueEncounterIds.size > 0) {
+      const [localPatients, localEncounters] = await Promise.all([
+        queuePatientIds.size > 0
+          ? sqliteClient.query<{ id: string }>(`SELECT id FROM patients;`)
+          : Promise.resolve([] as { id: string }[]),
+        queueEncounterIds.size > 0
+          ? sqliteClient.query<{ id: string }>(`SELECT id FROM encounters;`)
+          : Promise.resolve([] as { id: string }[]),
+      ]);
+      const localPatientSet = new Set(localPatients.map((r) => String(r.id)));
+      const localEncounterSet = new Set(localEncounters.map((r) => String(r.id)));
+
+      const missingPatientIds = Array.from(queuePatientIds).filter(
+        (id) => !pulledPatientIds.has(id) && !localPatientSet.has(id)
+      );
+      const missingEncounterIds = Array.from(queueEncounterIds).filter(
+        (id) => !pulledEncounterIds.has(id) && !localEncounterSet.has(id)
+      );
+
+      if (missingPatientIds.length > 0 || missingEncounterIds.length > 0) {
+        const [extraPatientsRes, extraEncountersRes] = await Promise.all([
+          missingPatientIds.length > 0
+            ? supabase
+                .from('patients')
+                .select('*')
+                .in('id', missingPatientIds)
+                .is('deleted_at', null)
+            : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+          missingEncounterIds.length > 0
+            ? supabase
+                .from('encounters')
+                .select('*')
+                .in('id', missingEncounterIds)
+                .is('deleted_at', null)
+            : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+        ]);
+
+        for (const ep of (extraPatientsRes.data || []) as Record<string, unknown>[]) {
+          const eid = String(ep.id);
+          if (!pulledPatientIds.has(eid)) {
+            patients.push(ep);
+            pulledPatientIds.add(eid);
+          }
+        }
+        for (const ee of (extraEncountersRes.data || []) as Record<string, unknown>[]) {
+          const eid = String(ee.id);
+          if (!pulledEncounterIds.has(eid)) {
+            encounters.push(ee);
+            pulledEncounterIds.add(eid);
+          }
+        }
+      }
+    }
+
     const nowIso = new Date().toISOString();
 
     await sqliteClient.withTransaction(async (tx) => {
@@ -2975,6 +3047,12 @@ async function pullIncrementalChangesForProfile(
         );
       }
 
+      const knownLabOrderIds = new Set(
+        (await tx.query<{ id: string }>(`SELECT id FROM lab_orders;`)).map((r) =>
+          String(r.id)
+        )
+      );
+
       for (const l of labOrders) {
         const lid = String(l.id);
         const pid = String(l.patient_id);
@@ -2993,6 +3071,7 @@ async function pullIncrementalChangesForProfile(
             completed_by_id, client_updated_at, server_updated_at, sync_version, idempotency_key
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            encounter_id = COALESCE(excluded.encounter_id, lab_orders.encounter_id),
             status = excluded.status,
             completed_at = excluded.completed_at,
             completed_by_id = excluded.completed_by_id,
@@ -3018,11 +3097,12 @@ async function pullIncrementalChangesForProfile(
             l.idempotency_key ? String(l.idempotency_key) : null,
           ]
         );
+        knownLabOrderIds.add(lid);
       }
 
       for (const it of labItems) {
         const lid = String(it.lab_order_id);
-        if (isDirty('lab_orders', lid)) continue;
+        if (isDirty('lab_orders', lid) || !knownLabOrderIds.has(lid)) continue;
         await tx.run(
           `INSERT INTO lab_order_items (
             id, lab_order_id, test_name, result_status, result_value, recorded_at
@@ -3041,6 +3121,12 @@ async function pullIncrementalChangesForProfile(
           ]
         );
       }
+
+      const knownPharmOrderIds = new Set(
+        (await tx.query<{ id: string }>(`SELECT id FROM pharmacy_orders;`)).map((r) =>
+          String(r.id)
+        )
+      );
 
       for (const ph of pharmacyOrders) {
         const phId = String(ph.id);
@@ -3061,6 +3147,7 @@ async function pullIncrementalChangesForProfile(
             sync_version, idempotency_key
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            encounter_id = COALESCE(excluded.encounter_id, pharmacy_orders.encounter_id),
             status = excluded.status,
             dispensed_at = excluded.dispensed_at,
             dispensed_by_id = excluded.dispensed_by_id,
@@ -3087,11 +3174,12 @@ async function pullIncrementalChangesForProfile(
             ph.idempotency_key ? String(ph.idempotency_key) : null,
           ]
         );
+        knownPharmOrderIds.add(phId);
       }
 
       for (const m of pharmItems) {
         const phId = String(m.pharmacy_order_id);
-        if (isDirty('pharmacy_orders', phId)) continue;
+        if (isDirty('pharmacy_orders', phId) || !knownPharmOrderIds.has(phId)) continue;
         const eid =
           m.encounter_id && knownEncIds.has(String(m.encounter_id))
             ? String(m.encounter_id)
