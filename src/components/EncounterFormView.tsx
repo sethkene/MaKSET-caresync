@@ -1,12 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
   FlaskConical,
+  Loader2,
   Mic,
+  Square,
   Syringe,
 } from 'lucide-react';
+import {
+  formatDictationTime,
+  useVoiceDictation,
+} from '../hooks/useVoiceDictation';
 import {
   ALL_VACCINES,
   ENCOUNTER_FLAGS,
@@ -58,6 +64,28 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
   const [stagedNewbornMeds, setStagedNewbornMeds] = useState<MedicationOrder[]>([]);
   const [bypassModal, setBypassModal] = useState<'rx' | 'save' | null>(null);
   const [bypassReasonInput, setBypassReasonInput] = useState('');
+
+  const draftRef = useRef(draft);
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  const dictation = useVoiceDictation({
+    context:
+      draft.type === 'ANC'
+        ? 'Antenatal care gestation and clinical findings'
+        : `${draft.type} patient complaint and clinical findings`,
+    onTranscript: (spokenText) => {
+      const latest = draftRef.current;
+      const existing = latest.complaint.trim();
+      const nextComplaint = existing ? `${existing} ${spokenText}` : spokenText;
+      onUpdateDraft({
+        ...latest,
+        complaint: nextComplaint,
+      });
+    },
+    onNotice: onToast,
+  });
 
   const flags = ENCOUNTER_FLAGS[draft.type] || 'LDR';
   const hasLabSection = flags.includes('L');
@@ -1303,24 +1331,61 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
             placeholder="Enter complaint and clinical findings"
             className="w-full rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] p-3 text-sm outline-none focus:border-[#0B5D34]"
           />
-          <button
-            type="button"
-            onClick={() => {
-              const sampleNote =
-                draft.type === 'ANC'
-                  ? 'ANC routine check; fetal movements normal, no oedema.'
-                  : 'Fever and headache for 3 days.';
-              onUpdateDraft({
-                ...draft,
-                complaint: draft.complaint ? `${draft.complaint} ${sampleNote}` : sampleNote,
-              });
-              onToast('Voice dictation sample inserted. Review before saving.');
-            }}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-3.5 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC]"
-          >
-            <Mic className="h-4 w-4" />
-            Dictate findings
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={dictation.isTranscribing}
+              onClick={dictation.toggleDictation}
+              className={`inline-flex min-h-[40px] items-center gap-2 rounded-xl border px-3.5 text-xs font-semibold transition disabled:opacity-60 ${
+                dictation.isListening
+                  ? 'border-[#C62828] bg-[#C62828] text-white hover:bg-[#A61E1E]'
+                  : 'border-[#0B5D34] dark:border-[#39C27A] text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326]'
+              }`}
+            >
+              {dictation.isTranscribing ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Transcribing dictation…
+                </>
+              ) : dictation.isListening ? (
+                <>
+                  <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  {dictation.engine === 'recorder'
+                    ? `Stop & transcribe (${formatDictationTime(dictation.elapsedSeconds)})`
+                    : `Stop dictating (${formatDictationTime(dictation.elapsedSeconds)})`}
+                </>
+              ) : (
+                <>
+                  <Mic className="h-4 w-4" />
+                  Dictate findings
+                </>
+              )}
+            </button>
+
+            {dictation.isListening && (
+              <span className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                {dictation.engine === 'recorder'
+                  ? 'Recording audio — tap Stop when finished'
+                  : 'Listening — speak clearly into your microphone'}
+              </span>
+            )}
+          </div>
+
+          {dictation.interimText && (
+            <div className="rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#F4FAF6] dark:bg-[#16271E] px-3 py-2 text-xs italic text-[#2F4F3E] dark:text-[#B5D2C1]">
+              {dictation.interimText}…
+            </div>
+          )}
+
+          {dictation.error && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] px-3 py-2 text-xs font-medium text-[#C62828] dark:text-rose-200"
+            >
+              {dictation.error}
+            </div>
+          )}
         </div>
       )}
 

@@ -3866,6 +3866,9 @@ export default function App() {
         <RegisterPatientView
           existingPatients={state.patients}
           ninGateEnabled={state.ninGateEnabled}
+          states={state.states}
+          lgas={state.lgas}
+          defaultFacilityConfig={state.facilityConfig}
           onSavePatient={(patientData) => {
             const cur = stateRef.current;
             const ids = createNewPatientIdentifiers(cur.patients);

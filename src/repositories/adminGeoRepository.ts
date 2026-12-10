@@ -110,52 +110,52 @@ export const adminGeoRepository = {
   ): Promise<void> {
     const now = new Date().toISOString();
     await sqliteClient.withTransaction(async (tx) => {
+      const existingStateRows = await tx.query<{ id: string; code: string; name: string }>(
+        `SELECT id, code, name FROM states;`
+      );
+      const stateIdSet = new Set(existingStateRows.map((r) => String(r.id)));
+      const stateCodeSet = new Set(existingStateRows.map((r) => String(r.code).toUpperCase()));
+      const stateNameSet = new Set(existingStateRows.map((r) => String(r.name).toLowerCase()));
+
       for (const s of states) {
-        const existingById = await tx.query<{ id: string }>(
-          `SELECT id FROM states WHERE id = ? LIMIT 1;`,
-          [s.id]
-        );
-        if (existingById.length === 0) {
-          const existingByCode = await tx.query<{ id: string }>(
-            `SELECT id FROM states WHERE code = ? OR LOWER(name) = LOWER(?) LIMIT 1;`,
-            [s.code, s.name]
-          );
-          if (existingByCode.length === 0) {
-            await tx.run(
-              `INSERT OR IGNORE INTO states (id, name, code, zone, created_at)
-               VALUES (?, ?, ?, ?, ?);`,
-              [s.id, s.name, s.code, s.zone, now]
-            );
-          }
+        if (stateIdSet.has(s.id)) continue;
+        if (stateCodeSet.has(s.code.toUpperCase()) || stateNameSet.has(s.name.toLowerCase())) {
+          continue;
         }
+        await tx.run(
+          `INSERT OR IGNORE INTO states (id, name, code, zone, created_at)
+           VALUES (?, ?, ?, ?, ?);`,
+          [s.id, s.name, s.code, s.zone, now]
+        );
+        stateIdSet.add(s.id);
+        stateCodeSet.add(s.code.toUpperCase());
+        stateNameSet.add(s.name.toLowerCase());
       }
 
-      for (const l of lgas) {
-        const stateRows = await tx.query<{ id: string }>(
-          `SELECT id FROM states WHERE id = ? LIMIT 1;`,
-          [l.stateId]
-        );
-        if (stateRows.length === 0) continue;
+      const existingLgaRows = await tx.query<{ id: string; code: string }>(
+        `SELECT id, code FROM lgas;`
+      );
+      const lgaIdSet = new Set(existingLgaRows.map((r) => String(r.id)));
+      const lgaCodeSet = new Set(existingLgaRows.map((r) => String(r.code).toUpperCase()));
 
-        const existingById = await tx.query<{ id: string }>(
-          `SELECT id FROM lgas WHERE id = ? LIMIT 1;`,
-          [l.id]
-        );
-        if (existingById.length === 0) {
-          const codeRows = await tx.query<{ id: string }>(
-            `SELECT id FROM lgas WHERE code = ? LIMIT 1;`,
-            [l.code]
-          );
-          const safeCode =
-            codeRows.length === 0
-              ? l.code
-              : `${l.code}-${l.id.slice(-4).toUpperCase()}`;
-          await tx.run(
-            `INSERT OR IGNORE INTO lgas (id, state_id, name, code, created_at)
-             VALUES (?, ?, ?, ?, ?);`,
-            [l.id, l.stateId, l.name, safeCode, now]
-          );
+      for (const l of lgas) {
+        if (!stateIdSet.has(l.stateId) || lgaIdSet.has(l.id)) continue;
+        let safeCode = l.code;
+        if (lgaCodeSet.has(safeCode.toUpperCase())) {
+          safeCode = `${l.code}-${l.id.slice(-4).toUpperCase()}`;
+          let suffix = 2;
+          while (lgaCodeSet.has(safeCode.toUpperCase())) {
+            safeCode = `${l.code}-${suffix}`;
+            suffix += 1;
+          }
         }
+        await tx.run(
+          `INSERT OR IGNORE INTO lgas (id, state_id, name, code, created_at)
+           VALUES (?, ?, ?, ?, ?);`,
+          [l.id, l.stateId, l.name, safeCode, now]
+        );
+        lgaIdSet.add(l.id);
+        lgaCodeSet.add(safeCode.toUpperCase());
       }
 
       for (const f of facilities) {

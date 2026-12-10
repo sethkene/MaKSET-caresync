@@ -2,6 +2,7 @@ import {
   createInitialState,
   UNCONFIGURED_FACILITY_CONFIG,
 } from '../data/initialData';
+import { NIGERIA_LGAS, NIGERIA_STATES } from '../data/nigeriaGeoData';
 import {
   LEGACY_STATE_BACKUP_KEY,
   LEGACY_STATE_STORAGE_KEY,
@@ -104,6 +105,18 @@ export async function loadCareSyncStateFromSqlite(
     auditRepository.listShareLogs(100),
     auditRepository.listRecent(150),
   ]);
+
+  if (states.length < NIGERIA_STATES.length || lgas.length < NIGERIA_LGAS.length) {
+    try {
+      await adminGeoRepository.seedGeographyIfEmpty(NIGERIA_STATES, NIGERIA_LGAS, []);
+      [states, lgas] = await Promise.all([
+        adminGeoRepository.listStates(),
+        adminGeoRepository.listLgas(),
+      ]);
+    } catch {
+      // Fall back gracefully if local database cannot accept writes
+    }
+  }
 
   if (!storedConfig || !storedConfig.configured) {
     const webMirror = readWebDeviceBindingMirror();

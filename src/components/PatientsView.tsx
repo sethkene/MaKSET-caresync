@@ -10,14 +10,27 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import {
+  getWardsForLga,
+  NIGERIA_LGAS,
+  NIGERIA_STATES,
+} from '../data/nigeriaGeoData';
 import type { NinConflictMatch } from '../services/cloudSyncService';
-import { CareSyncState, Patient } from '../types/caresync';
+import {
+  CareSyncState,
+  FacilityConfig,
+  LgaRecord,
+  Patient,
+  StateRecord,
+} from '../types/caresync';
 import {
   getDisplayPatientId,
   isValidNin,
   maskNin,
   normalizeNin,
 } from '../utils/patientIdentity';
+
+const CUSTOM_WARD_OPTION = '__custom__';
 
 function getInitials(name: string): string {
   return name
@@ -206,6 +219,9 @@ export const PatientSearchView: React.FC<PatientSearchViewProps> = ({
 interface RegisterPatientViewProps {
   existingPatients: Patient[];
   ninGateEnabled: boolean;
+  states?: StateRecord[];
+  lgas?: LgaRecord[];
+  defaultFacilityConfig?: FacilityConfig;
   onSavePatient: (patient: Omit<Patient, 'id'>) => void;
   onSelectExisting: (patientId: string) => void;
   onCheckNinConflict?: (rawNin: string) => Promise<{
@@ -221,21 +237,92 @@ interface RegisterPatientViewProps {
 export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
   existingPatients,
   ninGateEnabled,
+  states,
+  lgas,
+  defaultFacilityConfig,
   onSavePatient,
   onSelectExisting,
   onCheckNinConflict,
   onOpenRemoteMatchedPatient,
   onToast,
 }) => {
-  const [firstName, setFirstName] = useState('Hauwa');
-  const [surname, setSurname] = useState('Garba');
+  const availableStates = useMemo(
+    () => (states && states.length > 0 ? states : NIGERIA_STATES),
+    [states]
+  );
+  const availableLgas = useMemo(
+    () => (lgas && lgas.length > 0 ? lgas : NIGERIA_LGAS),
+    [lgas]
+  );
+
+  const initialGeo = useMemo(() => {
+    const matchedState =
+      (defaultFacilityConfig?.stateId &&
+        availableStates.find((s) => s.id === defaultFacilityConfig.stateId)) ||
+      (defaultFacilityConfig?.stateName &&
+        availableStates.find(
+          (s) => s.name.toLowerCase() === defaultFacilityConfig.stateName.trim().toLowerCase()
+        )) ||
+      availableStates[0];
+    const stateId = matchedState?.id || 'state-bauchi';
+    const stateLgas = availableLgas.filter((l) => l.stateId === stateId);
+    const matchedLga =
+      (defaultFacilityConfig?.lgaId &&
+        stateLgas.find((l) => l.id === defaultFacilityConfig.lgaId)) ||
+      (defaultFacilityConfig?.lga &&
+        stateLgas.find(
+          (l) => l.name.toLowerCase() === defaultFacilityConfig.lga.trim().toLowerCase()
+        )) ||
+      stateLgas[0];
+    const lgaId = matchedLga?.id || '';
+    const lgaWards = getWardsForLga(lgaId);
+    const facWardClean = (defaultFacilityConfig?.ward || '').trim();
+    const matchedWard = facWardClean
+      ? lgaWards.find((w) => w.toLowerCase() === facWardClean.toLowerCase())
+      : undefined;
+    const wardOption = matchedWard || lgaWards[0] || CUSTOM_WARD_OPTION;
+    return { stateId, lgaId, wardOption };
+  }, [availableLgas, availableStates, defaultFacilityConfig]);
+
+  const [firstName, setFirstName] = useState('');
+  const [surname, setSurname] = useState('');
   const [sex, setSex] = useState<'Female' | 'Male'>('Female');
-  const [dob, setDob] = useState('1998-03-14');
-  const [phone, setPhone] = useState('0803 555 0142');
-  const [ward, setWard] = useState('Bauchi / Katagum / Azare');
-  const [address, setAddress] = useState('Behind the central market');
+  const [dob, setDob] = useState('');
+  const [phone, setPhone] = useState('');
+  const [selectedStateId, setSelectedStateId] = useState(initialGeo.stateId);
+  const [selectedLgaId, setSelectedLgaId] = useState(initialGeo.lgaId);
+  const [selectedWardOption, setSelectedWardOption] = useState(initialGeo.wardOption);
+  const [customWard, setCustomWard] = useState('');
+  const [address, setAddress] = useState('');
   const [allergies, setAllergies] = useState('');
   const [bloodGroup, setBloodGroup] = useState('O+');
+
+  const stateLgas = useMemo(
+    () => availableLgas.filter((l) => l.stateId === selectedStateId),
+    [availableLgas, selectedStateId]
+  );
+
+  const lgaWards = useMemo(
+    () => getWardsForLga(selectedLgaId),
+    [selectedLgaId]
+  );
+
+  const handleStateChange = (nextStateId: string) => {
+    setSelectedStateId(nextStateId);
+    const nextLgas = availableLgas.filter((l) => l.stateId === nextStateId);
+    const nextLgaId = nextLgas[0]?.id || '';
+    setSelectedLgaId(nextLgaId);
+    const nextWards = getWardsForLga(nextLgaId);
+    setSelectedWardOption(nextWards[0] || CUSTOM_WARD_OPTION);
+    setCustomWard('');
+  };
+
+  const handleLgaChange = (nextLgaId: string) => {
+    setSelectedLgaId(nextLgaId);
+    const nextWards = getWardsForLga(nextLgaId);
+    setSelectedWardOption(nextWards[0] || CUSTOM_WARD_OPTION);
+    setCustomWard('');
+  };
 
   // Optional NIN capture (11 digits; verification & biometrics remain pending future admin activation)
   const [nin, setNin] = useState('');
@@ -351,13 +438,34 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
       }
     }
 
+    const chosenState = availableStates.find((s) => s.id === selectedStateId);
+    const chosenLga = availableLgas.find((l) => l.id === selectedLgaId);
+    const resolvedWard =
+      selectedWardOption === CUSTOM_WARD_OPTION
+        ? customWard.trim()
+        : selectedWardOption.trim();
+
+    if (!chosenState || !chosenLga) {
+      onToast('Select the patient’s State and Local Government Area');
+      return;
+    }
+    if (!resolvedWard) {
+      onToast('Select a ward or enter a new ward name');
+      return;
+    }
+
+    const shortState = chosenState.name.replace(/\s+State$/i, '').trim();
+    const formattedLocation = [shortState, chosenLga.name, resolvedWard]
+      .filter(Boolean)
+      .join(' / ');
+
     onSavePatient({
       name: fullName,
       sex,
       dob,
       age: computeAge(dob),
       phone: phone.trim(),
-      ward,
+      ward: formattedLocation,
       address: address.trim(),
       allergies: allergies.trim(),
       bloodGroup,
@@ -378,6 +486,7 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
               type="text"
               value={firstName}
               onChange={(e) => setFirstName(e.target.value)}
+              placeholder="e.g. Hauwa"
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
             />
           </div>
@@ -389,6 +498,7 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
               type="text"
               value={surname}
               onChange={(e) => setSurname(e.target.value)}
+              placeholder="e.g. Garba"
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
             />
           </div>
@@ -439,6 +549,7 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
+              placeholder="e.g. 0803 555 0142"
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34] font-mono-tabular"
             />
           </div>
@@ -460,21 +571,92 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+              State
+            </label>
+            <select
+              value={selectedStateId}
+              onChange={(e) => handleStateChange(e.target.value)}
+              className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+            >
+              {availableStates.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+              Local Government Area
+            </label>
+            <select
+              value={selectedLgaId}
+              onChange={(e) => handleLgaChange(e.target.value)}
+              className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+            >
+              {stateLgas.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+              Ward
+            </label>
+            <select
+              value={selectedWardOption}
+              onChange={(e) => {
+                setSelectedWardOption(e.target.value);
+                if (e.target.value !== CUSTOM_WARD_OPTION) {
+                  setCustomWard('');
+                }
+              }}
+              className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+            >
+              {lgaWards.map((w) => (
+                <option key={w} value={w}>
+                  {w}
+                </option>
+              ))}
+              <option value={CUSTOM_WARD_OPTION}>+ Other / Enter new ward…</option>
+            </select>
+          </div>
+        </div>
+
+        {selectedWardOption === CUSTOM_WARD_OPTION && (
+          <div>
+            <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+              Enter New / Unlisted Ward Name
+            </label>
+            <input
+              type="text"
+              value={customWard}
+              onChange={(e) => setCustomWard(e.target.value)}
+              placeholder="Type ward name (for newly created or unlisted wards)"
+              className="w-full min-h-[44px] rounded-xl border border-[#0B5D34]/60 dark:border-[#39C27A]/50 bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+            />
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-              State / LGA / Ward
+              Residential address
             </label>
-            <select
-              value={ward}
-              onChange={(e) => setWard(e.target.value)}
+            <input
+              type="text"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Street, compound, or landmark"
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
-            >
-              <option value="Bauchi / Katagum / Azare">Bauchi / Katagum / Azare</option>
-              <option value="Bauchi / Katagum / Chinade">Bauchi / Katagum / Chinade</option>
-              <option value="Bauchi / Katagum / Madara">Bauchi / Katagum / Madara</option>
-              <option value="Bauchi / Misau / Misau">Bauchi / Misau / Misau</option>
-            </select>
+            />
           </div>
 
           <div>
@@ -489,18 +671,6 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
             />
           </div>
-        </div>
-
-        <div>
-          <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-            Residential address
-          </label>
-          <input
-            type="text"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
-          />
         </div>
 
         <div className="border-t border-[#E3ECE6] dark:border-[#24352B] pt-4">

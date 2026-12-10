@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { getWardsForLga } from '../../data/nigeriaGeoData';
 import {
   CareSyncState,
   Facility,
@@ -20,6 +21,8 @@ import {
   getFacilityMetrics,
   getFacilityTypeDisplay,
 } from '../../utils/adminSelectors';
+
+const CUSTOM_WARD_OPTION = '__custom__';
 
 type CreateFacilityOutcome =
   | { ok: true }
@@ -77,7 +80,12 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
   const [facLgaId, setFacLgaId] = useState(
     state.lgas.find((l) => l.stateId === (state.states[0]?.id || 'state-bauchi'))?.id || ''
   );
-  const [facWard, setFacWard] = useState('');
+  const [facWardSelect, setFacWardSelect] = useState(() => {
+    const initialLga =
+      state.lgas.find((l) => l.stateId === (state.states[0]?.id || 'state-bauchi'))?.id || '';
+    return getWardsForLga(initialLga)[0] || CUSTOM_WARD_OPTION;
+  });
+  const [facCustomWard, setFacCustomWard] = useState('');
   const [facAddress, setFacAddress] = useState('');
   const [facCode, setFacCode] = useState('');
   const [facStatus, setFacStatus] = useState<FacilityStatus>('Active');
@@ -93,6 +101,8 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     () => state.lgas.filter((l) => l.stateId === facStateId),
     [facStateId, state.lgas]
   );
+
+  const formWards = useMemo(() => getWardsForLga(facLgaId), [facLgaId]);
 
   const filteredFacilities = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -115,12 +125,14 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     setIsSubmitting(false);
     const defaultStateId = state.states[0]?.id || 'state-bauchi';
     const firstLga = state.lgas.find((l) => l.stateId === defaultStateId)?.id || '';
+    const firstWards = getWardsForLga(firstLga);
     setFacName('');
     setFacType('PHC');
     setCustomTypeLabel('');
     setFacStateId(defaultStateId);
     setFacLgaId(firstLga);
-    setFacWard('');
+    setFacWardSelect(firstWards[0] || CUSTOM_WARD_OPTION);
+    setFacCustomWard('');
     setFacAddress('');
     setFacCode('');
     setFacStatus('Active');
@@ -133,12 +145,26 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
     setEditingId(fac.id);
     setFormError(null);
     setIsSubmitting(false);
+    const lgaWards = getWardsForLga(fac.lgaId);
+    const cleanFacWard = (fac.ward || '').trim();
+    const matchedOfficialWard = cleanFacWard
+      ? lgaWards.find((w) => w.toLowerCase() === cleanFacWard.toLowerCase())
+      : undefined;
     setFacName(fac.name);
     setFacType(fac.type);
     setCustomTypeLabel(fac.customTypeLabel || '');
     setFacStateId(fac.stateId);
     setFacLgaId(fac.lgaId);
-    setFacWard(fac.ward);
+    if (matchedOfficialWard) {
+      setFacWardSelect(matchedOfficialWard);
+      setFacCustomWard('');
+    } else if (!cleanFacWard && lgaWards.length > 0) {
+      setFacWardSelect(lgaWards[0]);
+      setFacCustomWard('');
+    } else {
+      setFacWardSelect(CUSTOM_WARD_OPTION);
+      setFacCustomWard(cleanFacWard);
+    }
     setFacAddress(fac.address);
     setFacCode(fac.code);
     setFacStatus(fac.status);
@@ -150,7 +176,18 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
   const handleStateChangeInForm = (nextStateId: string) => {
     setFacStateId(nextStateId);
     const available = state.lgas.filter((l) => l.stateId === nextStateId);
-    setFacLgaId(available[0]?.id || '');
+    const nextLgaId = available[0]?.id || '';
+    setFacLgaId(nextLgaId);
+    const nextWards = getWardsForLga(nextLgaId);
+    setFacWardSelect(nextWards[0] || CUSTOM_WARD_OPTION);
+    setFacCustomWard('');
+  };
+
+  const handleLgaChangeInForm = (nextLgaId: string) => {
+    setFacLgaId(nextLgaId);
+    const nextWards = getWardsForLga(nextLgaId);
+    setFacWardSelect(nextWards[0] || CUSTOM_WARD_OPTION);
+    setFacCustomWard('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -198,6 +235,17 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       generatedCode = candidate;
     }
 
+    const resolvedWard =
+      facWardSelect === CUSTOM_WARD_OPTION
+        ? facCustomWard.trim()
+        : facWardSelect.trim();
+    if (facWardSelect === CUSTOM_WARD_OPTION && !resolvedWard) {
+      const msg = 'Enter the ward name or select an official ward from the list.';
+      setFormError(msg);
+      onToast(msg);
+      return;
+    }
+
     const payload: Omit<Facility, 'id' | 'isSample'> = {
       name: facName.trim(),
       type: facType,
@@ -206,7 +254,7 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
       stateName: chosenState.name,
       lgaId: chosenLga.id,
       lga: chosenLga.name,
-      ward: facWard.trim() || 'Central Ward',
+      ward: resolvedWard || 'Central Ward',
       address: facAddress.trim() || `${chosenLga.name}, ${chosenState.name}`,
       code: generatedCode,
       status: facStatus,
@@ -654,7 +702,7 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                   </label>
                   <select
                     value={facLgaId}
-                    onChange={(e) => setFacLgaId(e.target.value)}
+                    onChange={(e) => handleLgaChangeInForm(e.target.value)}
                     className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
                   >
                     {formLgas.map((l) => (
@@ -671,13 +719,23 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                   <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
                     Ward
                   </label>
-                  <input
-                    type="text"
-                    value={facWard}
-                    onChange={(e) => setFacWard(e.target.value)}
-                    placeholder="e.g. Central Ward"
+                  <select
+                    value={facWardSelect}
+                    onChange={(e) => {
+                      setFacWardSelect(e.target.value);
+                      if (e.target.value !== CUSTOM_WARD_OPTION) {
+                        setFacCustomWard('');
+                      }
+                    }}
                     className="w-full min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
-                  />
+                  >
+                    {formWards.map((w) => (
+                      <option key={w} value={w}>
+                        {w}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_WARD_OPTION}>+ Other / Enter new ward…</option>
+                  </select>
                 </div>
 
                 <div>
@@ -693,6 +751,21 @@ export const FacilityManagementView: React.FC<FacilityManagementViewProps> = ({
                   />
                 </div>
               </div>
+
+              {facWardSelect === CUSTOM_WARD_OPTION && (
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                    Enter New / Unlisted Ward Name
+                  </label>
+                  <input
+                    type="text"
+                    value={facCustomWard}
+                    onChange={(e) => setFacCustomWard(e.target.value)}
+                    placeholder="Type ward name (for newly created or unlisted wards)"
+                    className="w-full min-h-[42px] rounded-xl border border-[#0B5D34]/60 dark:border-[#39C27A]/50 bg-[#FAFDFB] dark:bg-[#192820] px-3 text-sm"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
