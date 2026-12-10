@@ -402,11 +402,19 @@ export function scopeCareSyncStateForSession(state: CareSyncState): CareSyncStat
   }
 
   // Clinical facility roles ('oc', 'nurse', 'lab', 'pharm', 'asst'):
-  // Keep active facilities list intact for cross-facility referral routing,
-  // but strictly isolate metrics, IDSR surveillance alerts, encounters, queues, and staff to the assigned facility.
+  // Keep active facilities list intact for cross-facility referral routing and
+  // preserve longitudinal patient encounters across participating facilities for
+  // clinicians with chart access (patients / clinicalEncounters / referrals),
+  // while strictly isolating metrics, IDSR surveillance alerts, and staff lists
+  // to the assigned facility.
   const activeFacId = state.facilityConfig.facilityId || '';
   const activeFacName = state.facilityConfig.name || state.activeFacility;
   const facIds = new Set(activeFacId ? [activeFacId] : []);
+  const canViewLongitudinalHistory = Boolean(
+    state.activePermissions.patients ||
+      state.activePermissions.clinicalEncounters ||
+      state.activePermissions.referrals
+  );
 
   return {
     ...state,
@@ -417,9 +425,11 @@ export function scopeCareSyncStateForSession(state: CareSyncState): CareSyncStat
     caseNotifications: state.caseNotifications.filter((cn) =>
       activeFacId ? cn.facilityId === activeFacId : false
     ),
-    encounters: state.encounters.filter((e) =>
-      activeFacId ? e.facilityId === activeFacId : false
-    ),
+    encounters: canViewLongitudinalHistory
+      ? state.encounters
+      : state.encounters.filter((e) =>
+          activeFacId ? e.facilityId === activeFacId : false
+        ),
     staffList: state.staffList.filter((s) =>
       activeFacId && s.facilityId
         ? s.facilityId === activeFacId

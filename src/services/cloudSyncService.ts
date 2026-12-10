@@ -2632,24 +2632,37 @@ async function pullIncrementalChangesForProfile(
     const survHistory = (survHistRes.data || []) as Record<string, unknown>[];
 
     // Defense-in-depth for Lab & Pharmacy staff: if pulled queue orders reference
-    // patients or encounters not included in this RPC batch (e.g., before Migration 008
-    // is applied or if a patient was registered earlier), fetch those exact linked rows
-    // directly under existing RLS policies (`patients_select_longitudinal` / `encounters_select_longitudinal`).
+    // facilities, patients, or encounters not included in this RPC batch, fetch those
+    // exact linked rows under existing RLS policies before writing to SQLite.
+    const pulledFacilityIds = new Set(facilities.map((f) => String(f.id)));
     const pulledPatientIds = new Set(patients.map((p) => String(p.id)));
     const pulledEncounterIds = new Set(encounters.map((e) => String(e.id)));
+    const queueFacilityIds = new Set<string>();
     const queuePatientIds = new Set<string>();
     const queueEncounterIds = new Set<string>();
     for (const l of labOrders) {
+      if (l.facility_id) queueFacilityIds.add(String(l.facility_id));
       if (l.patient_id) queuePatientIds.add(String(l.patient_id));
       if (l.encounter_id) queueEncounterIds.add(String(l.encounter_id));
     }
     for (const ph of pharmacyOrders) {
+      if (ph.facility_id) queueFacilityIds.add(String(ph.facility_id));
       if (ph.patient_id) queuePatientIds.add(String(ph.patient_id));
       if (ph.encounter_id) queueEncounterIds.add(String(ph.encounter_id));
     }
+    for (const e of encounters) {
+      if (e.facility_id) queueFacilityIds.add(String(e.facility_id));
+    }
 
-    if (queuePatientIds.size > 0 || queueEncounterIds.size > 0) {
-      const [localPatients, localEncounters] = await Promise.all([
+    if (
+      queueFacilityIds.size > 0 ||
+      queuePatientIds.size > 0 ||
+      queueEncounterIds.size > 0
+    ) {
+      const [localFacilities, localPatients, localEncounters] = await Promise.all([
+        queueFacilityIds.size > 0
+          ? sqliteClient.query<{ id: string }>(`SELECT id FROM facilities;`)
+          : Promise.resolve([] as { id: string }[]),
         queuePatientIds.size > 0
           ? sqliteClient.query<{ id: string }>(`SELECT id FROM patients;`)
           : Promise.resolve([] as { id: string }[]),
@@ -2657,9 +2670,13 @@ async function pullIncrementalChangesForProfile(
           ? sqliteClient.query<{ id: string }>(`SELECT id FROM encounters;`)
           : Promise.resolve([] as { id: string }[]),
       ]);
+      const localFacilitySet = new Set(localFacilities.map((r) => String(r.id)));
       const localPatientSet = new Set(localPatients.map((r) => String(r.id)));
       const localEncounterSet = new Set(localEncounters.map((r) => String(r.id)));
 
+      const missingFacilityIds = Array.from(queueFacilityIds).filter(
+        (id) => !pulledFacilityIds.has(id) && !localFacilitySet.has(id)
+      );
       const missingPatientIds = Array.from(queuePatientIds).filter(
         (id) => !pulledPatientIds.has(id) && !localPatientSet.has(id)
       );
@@ -2667,24 +2684,47 @@ async function pullIncrementalChangesForProfile(
         (id) => !pulledEncounterIds.has(id) && !localEncounterSet.has(id)
       );
 
-      if (missingPatientIds.length > 0 || missingEncounterIds.length > 0) {
-        const [extraPatientsRes, extraEncountersRes] = await Promise.all([
-          missingPatientIds.length > 0
-            ? supabase
-                .from('patients')
-                .select('*')
-                .in('id', missingPatientIds)
-                .is('deleted_at', null)
-            : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
-          missingEncounterIds.length > 0
-            ? supabase
-                .from('encounters')
-                .select('*')
-                .in('id', missingEncounterIds)
-                .is('deleted_at', null)
-            : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
-        ]);
+      if (
+        missingFacilityIds.length > 0 ||
+        missingPatientIds.length > 0 ||
+        missingEncounterIds.length > 0
+      ) {
+        const [extraFacilitiesRes, extraPatientsRes, extraEncountersRes] =
+          await Promise.all([
+            missingFacilityIds.length > 0
+              ? supabase
+                  .from('facilities')
+                  .select('*')
+                  .in('id', missingFacilityIds)
+              : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+            missingPatientIds.length > 0
+              ? supabase
+                  .from('patients')
+                  .select('*')
+                  .in('id', missingPatientIds)
+                  .is('deleted_at', null)
+              : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+            missingEncounterIds.length > 0
+              ? supabase
+                  .from('encounters')
+                  .select('*')
+                  .in('id', missingEncounterIds)
+                  .is('deleted_at', null)
+              : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+          ]);
 
+        const newlyFetchedFacilities: Record<string, unknown>[] = [];
+        for (const ef of (extraFacilitiesRes.data || []) as Record<string, unknown>[]) {
+          const eid = String(ef.id);
+          if (!pulledFacilityIds.has(eid)) {
+            facilities.push(ef);
+            newlyFetchedFacilities.push(ef);
+            pulledFacilityIds.add(eid);
+          }
+        }
+        if (newlyFetchedFacilities.length > 0) {
+          await ensureLocalStatesAndLgas(newlyFetchedFacilities, []);
+        }
         for (const ep of (extraPatientsRes.data || []) as Record<string, unknown>[]) {
           const eid = String(ep.id);
           if (!pulledPatientIds.has(eid)) {

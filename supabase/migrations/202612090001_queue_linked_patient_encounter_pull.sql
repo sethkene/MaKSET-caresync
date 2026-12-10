@@ -83,14 +83,16 @@ BEGIN
   ) f;
 
   -- 2. Facility-scoped Laboratory Queue: Lab staff + clinicians (read-only), NEVER Pharmacy staff
+  --    Include active Pending orders even if server_updated_at <= v_cursor so devices with
+  --    an already-advanced cursor (e.g., installed PWA) always receive waiting lab orders.
   IF v_can_fulfill_lab OR v_can_order_tasks THEN
     SELECT coalesce(jsonb_agg(to_jsonb(l) ORDER BY l.server_updated_at ASC), '[]'::jsonb)
     INTO v_lab_orders
     FROM (
       SELECT *
       FROM public.lab_orders
-      WHERE server_updated_at > v_cursor
-        AND facility_id = v_fac_id
+      WHERE facility_id = v_fac_id
+        AND (server_updated_at > v_cursor OR status = 'Pending')
       ORDER BY server_updated_at ASC
       LIMIT v_limit
     ) l;
@@ -103,8 +105,8 @@ BEGIN
     FROM (
       SELECT *
       FROM public.pharmacy_orders
-      WHERE server_updated_at > v_cursor
-        AND facility_id = v_fac_id
+      WHERE facility_id = v_fac_id
+        AND (server_updated_at > v_cursor OR status = 'Pending')
       ORDER BY server_updated_at ASC
       LIMIT v_limit
     ) ph;
@@ -161,6 +163,7 @@ BEGIN
     -- Queue-scoped Lab / Pharmacy staff: include ONLY the patients and facility encounters
     -- tied to their returned queue orders (no NIN metadata, no cross-queue leakage),
     -- regardless of when the patient was originally registered.
+    -- Note: public.patients.id is uuid, so jsonb patient_id text MUST be cast to uuid.
     SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.server_updated_at ASC), '[]'::jsonb)
     INTO v_patients
     FROM (
@@ -174,17 +177,17 @@ BEGIN
           (
             v_can_fulfill_lab
             AND pt.id IN (
-              SELECT DISTINCT (x->>'patient_id')
+              SELECT DISTINCT (x->>'patient_id')::uuid
               FROM jsonb_array_elements(v_lab_orders) x
-              WHERE x->>'patient_id' IS NOT NULL
+              WHERE (x->>'patient_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
             )
           )
           OR (
             v_can_fulfill_pharm
             AND pt.id IN (
-              SELECT DISTINCT (x->>'patient_id')
+              SELECT DISTINCT (x->>'patient_id')::uuid
               FROM jsonb_array_elements(v_pharmacy_orders) x
-              WHERE x->>'patient_id' IS NOT NULL
+              WHERE (x->>'patient_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
             )
           )
         )

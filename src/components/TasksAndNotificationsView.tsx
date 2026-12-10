@@ -347,12 +347,18 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onOpenReadyEncounter,
   onOpenNotification,
 }) => {
-  const pendingLabUids = new Set(state.labQueue.map((l) => l.encounterUid).filter(Boolean));
-  const readyEncounters = state.encounters.filter(
-    (e) => e.status === 'open' && !pendingLabUids.has(e.uid)
+  const activeFacId = state.facilityConfig.facilityId || '';
+  const facilityOpenEncounters = state.encounters.filter(
+    (e) =>
+      e.status === 'open' &&
+      (!activeFacId || !e.facilityId || e.facilityId === activeFacId)
   );
-  const waitingEncounters = state.encounters.filter(
-    (e) => e.status === 'open' && pendingLabUids.has(e.uid)
+  const pendingLabUids = new Set(state.labQueue.map((l) => l.encounterUid).filter(Boolean));
+  const readyEncounters = facilityOpenEncounters.filter(
+    (e) => !pendingLabUids.has(e.uid)
+  );
+  const waitingEncounters = facilityOpenEncounters.filter(
+    (e) => pendingLabUids.has(e.uid)
   );
   const otherNotifications = state.notifications.filter(
     (n) => !(n.kind === 'lab' && readyEncounters.some((e) => e.uid === n.encounterUid))

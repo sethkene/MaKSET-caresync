@@ -51,20 +51,24 @@ function getInitials(name: string): string {
 export const EncounterCard: React.FC<{
   encounter: Encounter;
   pendingLabCount: number;
+  facilityName?: string;
+  isExternalFacility?: boolean;
   onContinue?: () => void;
-}> = ({ encounter, pendingLabCount, onContinue }) => {
+}> = ({ encounter, pendingLabCount, facilityName, isExternalFacility, onContinue }) => {
   const statusLabel =
     encounter.status === 'open'
-      ? pendingLabCount > 0
-        ? 'Awaiting lab'
-        : 'Results ready'
+      ? isExternalFacility
+        ? 'In progress at origin facility'
+        : pendingLabCount > 0
+          ? 'Awaiting lab'
+          : 'Results ready'
       : encounter.synced
         ? 'Synced'
         : 'Pending sync';
 
   const statusTone =
     encounter.status === 'open'
-      ? pendingLabCount > 0
+      ? isExternalFacility || pendingLabCount > 0
         ? 'text-[#8A5A00] dark:text-amber-300'
         : 'text-[#0B5D34] dark:text-[#39C27A]'
       : encounter.synced
@@ -74,7 +78,7 @@ export const EncounterCard: React.FC<{
   return (
     <div
       className={`rounded-2xl border p-4 bg-white dark:bg-[#15221B] ${
-        encounter.status === 'open'
+        encounter.status === 'open' && !isExternalFacility
           ? 'border-[#0B5D34] dark:border-[#39C27A]'
           : 'border-[#D9E3DD] dark:border-[#24352B]'
       }`}
@@ -84,6 +88,12 @@ export const EncounterCard: React.FC<{
           <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
             {encounter.type} · <span className="font-mono-tabular font-medium">{encounter.time}</span>
           </div>
+          {facilityName && (
+            <div className="mt-0.5 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A]">
+              {facilityName}
+              {isExternalFacility ? ' (Other MaKSET facility)' : ''}
+            </div>
+          )}
         </div>
         <span className={`text-xs font-bold whitespace-nowrap shrink-0 ${statusTone}`}>
           {statusLabel}
@@ -588,16 +598,33 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
               No previous encounters yet.
             </div>
           ) : (
-            patientEncounters.map((enc) => (
-              <EncounterCard
-                key={enc.uid}
-                encounter={enc}
-                pendingLabCount={state.labQueue.filter((l) => l.encounterUid === enc.uid).length}
-                onContinue={
-                  enc.status === 'open' ? () => onContinueEncounter(enc.uid) : undefined
-                }
-              />
-            ))
+            patientEncounters.map((enc) => {
+              const activeFacId = state.facilityConfig.facilityId || '';
+              const encFacName = enc.facilityId
+                ? state.facilities.find((f) => f.id === enc.facilityId)?.name
+                : undefined;
+              const isExternal = Boolean(
+                activeFacId && enc.facilityId && enc.facilityId !== activeFacId
+              );
+              return (
+                <EncounterCard
+                  key={enc.uid}
+                  encounter={enc}
+                  facilityName={encFacName}
+                  isExternalFacility={isExternal}
+                  pendingLabCount={
+                    isExternal
+                      ? 0
+                      : state.labQueue.filter((l) => l.encounterUid === enc.uid).length
+                  }
+                  onContinue={
+                    enc.status === 'open' && !isExternal
+                      ? () => onContinueEncounter(enc.uid)
+                      : undefined
+                  }
+                />
+              );
+            })
           )}
         </div>
       )}
@@ -645,6 +672,11 @@ export const PatientHistoryView: React.FC<PatientHistoryViewProps> = ({
     .reverse();
   const latest = encounters[0];
 
+  const activeFacId = state.facilityConfig.facilityId || '';
+  const resolveFacilityName = (fid?: string) =>
+    fid ? state.facilities.find((f) => f.id === fid)?.name : undefined;
+  const latestFacilityName = resolveFacilityName(latest?.facilityId);
+
   return (
     <div className="space-y-5 max-w-4xl">
       {patient.allergies && (
@@ -662,6 +694,7 @@ export const PatientHistoryView: React.FC<PatientHistoryViewProps> = ({
           <div className="mt-2 space-y-1 text-sm">
             <div className="font-bold">
               {latest.type} · {latest.time}
+              {latestFacilityName ? ` · ${latestFacilityName}` : ''}
             </div>
             {latest.diagnosis && (
               <div className="text-xs text-[#394A40] dark:text-[#C8DAD0]">
@@ -685,14 +718,29 @@ export const PatientHistoryView: React.FC<PatientHistoryViewProps> = ({
       </div>
 
       <div className="space-y-3">
-        {encounters.map((enc) => (
-          <EncounterCard
-            key={enc.uid}
-            encounter={enc}
-            pendingLabCount={state.labQueue.filter((l) => l.encounterUid === enc.uid).length}
-            onContinue={enc.status === 'open' ? () => onContinueEncounter(enc.uid) : undefined}
-          />
-        ))}
+        {encounters.map((enc) => {
+          const isExternal = Boolean(
+            activeFacId && enc.facilityId && enc.facilityId !== activeFacId
+          );
+          return (
+            <EncounterCard
+              key={enc.uid}
+              encounter={enc}
+              facilityName={resolveFacilityName(enc.facilityId)}
+              isExternalFacility={isExternal}
+              pendingLabCount={
+                isExternal
+                  ? 0
+                  : state.labQueue.filter((l) => l.encounterUid === enc.uid).length
+              }
+              onContinue={
+                enc.status === 'open' && !isExternal
+                  ? () => onContinueEncounter(enc.uid)
+                  : undefined
+              }
+            />
+          );
+        })}
       </div>
 
       <div className="flex flex-wrap gap-3">

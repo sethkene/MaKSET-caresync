@@ -726,17 +726,26 @@ export default function App() {
   ]);
 
   const unreadNotifications = useMemo(() => {
+    const activeFacId = state.facilityConfig.facilityId || '';
     const pendingLabUids = new Set(
       state.labQueue.map((l) => l.encounterUid).filter(Boolean)
     );
     const readyCount = state.encounters.filter(
-      (e) => e.status === 'open' && !pendingLabUids.has(e.uid)
+      (e) =>
+        e.status === 'open' &&
+        (!activeFacId || !e.facilityId || e.facilityId === activeFacId) &&
+        !pendingLabUids.has(e.uid)
     ).length;
     const otherUnread = state.notifications.filter(
       (n) => !n.read && !(n.kind === 'lab' && readyCount > 0 && n.encounterUid)
     ).length;
     return readyCount + otherUnread;
-  }, [state.encounters, state.labQueue, state.notifications]);
+  }, [
+    state.encounters,
+    state.facilityConfig.facilityId,
+    state.labQueue,
+    state.notifications,
+  ]);
 
   const taskAccess = useMemo(
     () => getTaskCenterAccess(state),
@@ -3073,6 +3082,13 @@ export default function App() {
       const cur = stateRef.current;
       const enc = cur.encounters.find((e) => e.uid === encounterUid);
       if (!enc) return;
+      const activeFacId = resolveFacilityId(cur);
+      if (activeFacId && enc.facilityId && enc.facilityId !== activeFacId) {
+        showToast(
+          'Open encounters from another facility are read-only here. Start a new encounter for care at this facility.'
+        );
+        return;
+      }
       const matchingNotifs = cur.notifications.filter((n) => n.encounterUid === encounterUid);
       setState((prev) => ({
         ...prev,
@@ -3091,7 +3107,7 @@ export default function App() {
       setDraftEncounter({ ...enc, stage: 2 });
       navigate('encounter', false, enc.patientId);
     },
-    [enqueuePersist, navigate]
+    [enqueuePersist, navigate, resolveFacilityId, showToast]
   );
 
   const handleOpenNotification = useCallback(
@@ -3809,6 +3825,38 @@ export default function App() {
             setSelectedPatientId(pid);
             setProfileTab('Summary');
             navigate('profile', false, pid);
+            const cur = stateRef.current;
+            if (!cur.offline && isSupabaseConfigured && !isAdminRole(cur.position)) {
+              void hydratePatientLongitudinalFromCloud(pid).then(async (res) => {
+                if (!res.ok) return;
+                const latest = stateRef.current;
+                const hydrated = await loadCareSyncStateFromSqlite(offlineRef.current, {
+                  position: latest.position,
+                  effectiveRole: latest.effectiveRole,
+                  activePermissions: latest.activePermissions,
+                  staffName: latest.staffName,
+                  staffId: latest.staffId,
+                  activeAdminAccountId: latest.activeAdminAccountId,
+                  viewingFacilityId: latest.viewingFacilityId,
+                  adminViewContext: latest.adminViewContext,
+                  activeFacility: latest.activeFacility,
+                  assistantGranted: latest.assistantGranted,
+                });
+                setState((prev) =>
+                  scopeCareSyncStateForSession({
+                    ...hydrated.state,
+                    offline: prev.offline,
+                    pendingCount: prev.pendingCount,
+                    syncedCount: prev.syncedCount,
+                    lastSyncedLabel: prev.lastSyncedLabel,
+                    verifiedPatients: prev.verifiedPatients,
+                    emergencyOverrides: prev.emergencyOverrides,
+                    muteSound: prev.muteSound,
+                    ninGateEnabled: hydrated.state.ninGateEnabled,
+                  })
+                );
+              });
+            }
           }}
           onRegisterNew={() => navigate('register')}
         />
