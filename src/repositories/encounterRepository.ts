@@ -113,9 +113,11 @@ export const encounterRepository = {
         shortIdStatus?: 'local-provisional' | 'confirmed';
         pin?: string;
       };
+      birthImmunizationEncounter?: Encounter;
     }
   ): Promise<{ encounter: Encounter; createdNewborn?: Patient }> {
     const now = new Date().toISOString();
+    const todayDate = now.slice(0, 10);
     const deviceId = await platformKeyProvider.getOrCreateDeviceFingerprint();
     const workflowStatus = encounter.status === 'open' ? 'open' : 'completed';
 
@@ -172,7 +174,7 @@ export const encounterRepository = {
           JSON.stringify(encounter.labs || []),
           JSON.stringify(encounter.results || []),
           encounter.diagnosis || '',
-          encounter.diagnosisMethod || 'Confirmed by laboratory',
+          encounter.diagnosisMethod || 'Clinical diagnosis',
           JSON.stringify(encounter.rx || []),
           JSON.stringify(encounter.newbornRx || []),
           encounter.rxStatus || '',
@@ -192,7 +194,7 @@ export const encounterRepository = {
 
       // Sync normalized immunization rows if applicable
       if (encounter.type === 'Immunization' && encounter.extra) {
-        const todayDate = now.slice(0, 10);
+        const visitDate = encounter.extra['__visitDateIso'] || todayDate;
         for (const vaccine of ALL_VACCINES) {
           const val = encounter.extra[vaccine];
           if (val === 'Received' || val === 'Not received') {
@@ -211,7 +213,7 @@ export const encounterRepository = {
                 vaccine,
                 findVaccineAgeStage(vaccine),
                 val,
-                todayDate,
+                visitDate,
               ]
             );
           }
@@ -238,6 +240,7 @@ export const encounterRepository = {
             linkedMotherId: mother.id,
             name: `Baby of ${mother.name}`,
             sex: encounter.extra?.['Newborn sex'] || 'Unknown',
+            dob: todayDate,
             age: '0 days',
             allergies: '',
             bloodGroup: 'Newborn',
@@ -248,6 +251,110 @@ export const encounterRepository = {
           },
           true
         );
+
+        // If birth vaccines (BCG, OPV0, Hep B0) were given during delivery, persist initial Immunization encounter
+        if (options.birthImmunizationEncounter && createdNewborn) {
+          const birthImm = {
+            ...options.birthImmunizationEncounter,
+            patientId: createdNewborn.id,
+            facilityId: options.facilityId,
+          };
+          const visitDate = birthImm.extra?.['__visitDateIso'] || todayDate;
+
+          await tx.run(
+            `INSERT INTO encounters (
+              id, patient_id, facility_id, encounter_type, occurred_at, display_time,
+              recorded_by_id, recorded_by_name, complaint, labs_json, results_json,
+              diagnosis, diagnosis_method, rx_json, newborn_rx_json, rx_status_summary,
+              outcome, notes, workflow_status, stage, bypass_reason, clinical_details_json,
+              synced, client_updated_at, sync_version, origin_device_id, idempotency_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING;`,
+            [
+              birthImm.uid,
+              birthImm.patientId,
+              options.facilityId,
+              'Immunization',
+              now,
+              birthImm.time,
+              options.actorId || null,
+              birthImm.recordedBy || options.actorName,
+              birthImm.complaint || '',
+              '[]',
+              '[]',
+              '',
+              'Clinical diagnosis',
+              '[]',
+              '[]',
+              '',
+              birthImm.outcome || 'Completed',
+              birthImm.notes || '',
+              'completed',
+              2,
+              null,
+              JSON.stringify(birthImm.extra || {}),
+              0,
+              now,
+              1,
+              deviceId,
+              birthImm.uid,
+            ]
+          );
+
+          if (birthImm.extra) {
+            for (const vaccine of ALL_VACCINES) {
+              const val = birthImm.extra[vaccine];
+              if (val === 'Received' || val === 'Not received') {
+                await tx.run(
+                  `INSERT INTO encounter_immunizations (
+                    id, encounter_id, patient_id, facility_id, vaccine_name, age_stage, status, administered_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(encounter_id, vaccine_name) DO UPDATE SET
+                    status = excluded.status,
+                    administered_at = excluded.administered_at;`,
+                  [
+                    generatePatientUuid(),
+                    birthImm.uid,
+                    birthImm.patientId,
+                    options.facilityId,
+                    vaccine,
+                    findVaccineAgeStage(vaccine),
+                    val,
+                    visitDate,
+                  ]
+                );
+              }
+            }
+          }
+
+          await enqueueOutboxMutation(tx, {
+            entityTable: 'encounters',
+            entityId: birthImm.uid,
+            operation: 'upsert',
+            payload: {
+              id: birthImm.uid,
+              patient_id: birthImm.patientId,
+              facility_id: options.facilityId,
+              encounter_type: 'Immunization',
+              occurred_at: now,
+              recorded_by_id: options.actorId || null,
+              recorded_by_name: birthImm.recordedBy || options.actorName,
+              complaint: birthImm.complaint,
+              diagnosis: '',
+              diagnosis_method: 'Clinical diagnosis',
+              rx_status_summary: '',
+              outcome: birthImm.outcome || 'Completed',
+              notes: birthImm.notes || '',
+              workflow_status: 'completed',
+              stage: 2,
+              bypass_reason: null,
+              clinical_details: birthImm.extra || {},
+              client_updated_at: now,
+            },
+            baseSyncVersion: 0,
+            dependencyTier: 3,
+          });
+        }
       }
 
       await enqueueOutboxMutation(tx, {

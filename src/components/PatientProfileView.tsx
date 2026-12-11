@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Baby,
   Calendar,
+  CheckCircle2,
   Eye,
   EyeOff,
   FileText,
@@ -12,6 +13,7 @@ import {
   HeartHandshake,
   History,
   Loader2,
+  Lock,
   Pencil,
   Pill,
   Printer,
@@ -31,6 +33,12 @@ import {
   ProfileTab,
   ScreenRoute,
 } from '../types/caresync';
+import {
+  computePatientAgeInfo,
+  evaluateImmunizationPlan,
+  formatShortIsoDate,
+  getEncounterEligibility,
+} from '../utils/clinicalEligibility';
 import {
   getDisplayPatientId,
   isValidNin,
@@ -108,11 +116,13 @@ export const EncounterCard: React.FC<{
           </div>
         )}
         {encounter.extra &&
-          Object.entries(encounter.extra).map(([k, v]) => (
-            <div key={k}>
-              <span className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">{k}:</span> {v}
-            </div>
-          ))}
+          Object.entries(encounter.extra)
+            .filter(([k, v]) => !k.startsWith('__') && Boolean(v))
+            .map(([k, v]) => (
+              <div key={k}>
+                <span className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">{k}:</span> {v}
+              </div>
+            ))}
         {encounter.labs.length > 0 && (
           <div>
             <span className="font-semibold text-[#13221A] dark:text-[#EAF2ED]">
@@ -235,6 +245,12 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
     .filter((e) => e.patientId === patient.id)
     .slice()
     .reverse();
+  const ageInfo = computePatientAgeInfo(patient);
+  const immunizationPlan = evaluateImmunizationPlan(patient, patientEncounters, {});
+  const linkedNewborns = state.patients.filter((p) => p.linkedMotherId === patient.id);
+  const linkedMother = patient.linkedMotherId
+    ? state.patients.find((p) => p.id === patient.linkedMotherId)
+    : undefined;
   const latest = patientEncounters[0];
   const pendingLabs = state.labQueue.filter((t) => t.patientId === patient.id).length;
   const activeReferrals = state.referrals.filter((r) => r.patientId === patient.id);
@@ -306,7 +322,9 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
                 {patient.name}
               </h2>
               <div className="mt-0.5 text-sm text-[#5D6E64] dark:text-[#98AEA1]">
-                {patient.sex} · {patient.age} · Blood group {patient.bloodGroup} · MaKSET ID:{' '}
+                {patient.sex} · {ageInfo.ageLabel}
+                {ageInfo.dobIso ? ` (DOB ${formatShortIsoDate(ageInfo.dobIso)})` : ''} · Blood group{' '}
+                {patient.bloodGroup} · MaKSET ID:{' '}
                 <span className="font-mono-tabular font-bold text-[#0B5D34] dark:text-[#39C27A]">
                   {getDisplayPatientId(patient)}
                 </span>
@@ -503,6 +521,71 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
             Opened by emergency override (Reason: {emergencyReason}). Verify patient identity as soon as possible.
           </div>
         )}
+
+        {linkedMother && onOpenLocalPatient && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#F4FAF6] dark:bg-[#192A21] px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-2 text-[#13221A] dark:text-[#EAF2ED]">
+              <HeartHandshake className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
+              <span>
+                Linked mother: <strong>{linkedMother.name}</strong> (MaKSET ID{' '}
+                <span className="font-mono-tabular">{getDisplayPatientId(linkedMother)}</span>)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenLocalPatient(linkedMother.id)}
+              className="min-h-[32px] rounded-lg border border-[#0B5D34] dark:border-[#39C27A] px-3 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326]"
+            >
+              Open mother&apos;s chart
+            </button>
+          </div>
+        )}
+
+        {linkedNewborns.length > 0 && onOpenLocalPatient && (
+          <div className="mt-3 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#F4FAF6] dark:bg-[#192A21] p-3.5 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
+              <Baby className="h-4 w-4 shrink-0" />
+              Linked Newborn Record{linkedNewborns.length > 1 ? 's' : ''} (Immunization &amp; Child Care)
+            </div>
+            <div className="space-y-2">
+              {linkedNewborns.map((baby) => {
+                const babyAge = computePatientAgeInfo(baby);
+                const babyImm = evaluateImmunizationPlan(
+                  baby,
+                  state.encounters.filter((e) => e.patientId === baby.id),
+                  {}
+                );
+                return (
+                  <div
+                    key={baby.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#15221B] px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                        {baby.name}{' '}
+                        <span className="font-normal text-[#5D6E64] dark:text-[#98AEA1]">
+                          · {baby.sex} · {babyAge.ageLabel} · ID{' '}
+                          <span className="font-mono-tabular">{getDisplayPatientId(baby)}</span>
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
+                        Immunization: {babyImm.completedCount}/{babyImm.totalApplicableCount} doses received
+                        {babyImm.dueNowCount > 0 ? ` · ${babyImm.dueNowCount} due now` : ' · Up to date'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLocalPatient(baby.id)}
+                      className="min-h-[34px] rounded-lg bg-[#0B5D34] px-3 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap"
+                    >
+                      Open newborn chart
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="flex border-b border-[#D9E3DD] dark:border-[#24352B]">
@@ -631,11 +714,43 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
 
       {activeTab === 'Services' && (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
-            <h3 className="font-display text-sm font-bold">Immunization</h3>
-            <p className="mt-1 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-              Schedule loads from approved NPHCDA master data and preserves prior received doses.
-            </p>
+          <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold">Immunization</h3>
+              {immunizationPlan.eligible ? (
+                <span className="rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] px-2.5 py-0.5 text-[11px] font-bold text-[#0B5D34] dark:text-[#39C27A] font-mono-tabular">
+                  {immunizationPlan.completedCount}/{immunizationPlan.totalApplicableCount} doses
+                </span>
+              ) : (
+                <span className="rounded-full bg-[#F2F6F3] dark:bg-[#1E2E25] px-2.5 py-0.5 text-[11px] font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                  Not applicable
+                </span>
+              )}
+            </div>
+            {immunizationPlan.eligible ? (
+              <>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#EBF1ED] dark:bg-[#24352B]">
+                  <div
+                    className="h-full rounded-full bg-[#0B5D34] dark:bg-[#39C27A] transition-all"
+                    style={{ width: `${immunizationPlan.progressPercent}%` }}
+                  />
+                </div>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  {immunizationPlan.dueNowCount > 0
+                    ? `${immunizationPlan.dueNowCount} dose(s) currently due for ${ageInfo.ageLabel}.`
+                    : 'All age-appropriate doses received so far.'}
+                  {immunizationPlan.suggestedNextAppointmentIso
+                    ? ` Next milestone: ${immunizationPlan.nextMilestoneLabel} (${formatShortIsoDate(
+                        immunizationPlan.suggestedNextAppointmentIso
+                      )}).`
+                    : ''}
+                </p>
+              </>
+            ) : (
+              <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                {immunizationPlan.ineligibleReason}
+              </p>
+            )}
           </div>
           <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
             <h3 className="font-display text-sm font-bold">Referrals</h3>
@@ -1061,7 +1176,10 @@ export const EncounterSelectView: React.FC<EncounterSelectViewProps> = ({
   onSelectType,
   onViewHistory,
 }) => {
-  const latest = state.encounters.filter((e) => e.patientId === patient.id).slice(-1)[0];
+  const patientEncounters = state.encounters.filter((e) => e.patientId === patient.id);
+  const latest = patientEncounters.slice(-1)[0];
+  const ageInfo = computePatientAgeInfo(patient);
+  const immunizationPlan = evaluateImmunizationPlan(patient, patientEncounters, {});
 
   const encounterTypes: {
     type: EncounterType;
@@ -1124,24 +1242,56 @@ export const EncounterSelectView: React.FC<EncounterSelectViewProps> = ({
 
       <div>
         <p className="mb-3 text-sm text-[#5D6E64] dark:text-[#98AEA1]">
-          Choose the encounter type for <strong>{patient.name}</strong>. This links directly to the same patient record.
+          Choose an eligible encounter type for <strong>{patient.name}</strong> ({patient.sex},{' '}
+          {ageInfo.ageLabel}). Age- and sex-restricted services are automatically gated.
         </p>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {encounterTypes.map((item) => {
             const Icon = item.icon;
+            const eligibility = getEncounterEligibility(item.type, patient);
+            const disabled = !eligibility.eligible;
             return (
               <button
                 key={item.type}
                 type="button"
+                disabled={disabled}
+                title={disabled ? eligibility.reason : `Start ${item.label}`}
                 onClick={() => onSelectType(item.type)}
-                className="flex min-h-[108px] flex-col items-center justify-center rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 text-center hover:border-[#0B5D34] dark:hover:border-[#39C27A] transition"
+                className={`relative flex min-h-[120px] flex-col items-center justify-center rounded-2xl border p-4 text-center transition ${
+                  disabled
+                    ? 'cursor-not-allowed border-[#E3ECE6] dark:border-[#1E2C24] bg-[#F5F8F6] dark:bg-[#111B16] opacity-60'
+                    : 'border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] hover:border-[#0B5D34] dark:hover:border-[#39C27A]'
+                }`}
               >
-                <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]">
-                  <Icon className="h-5 w-5" />
+                <div
+                  className={`mb-2 flex h-10 w-10 items-center justify-center rounded-xl ${
+                    disabled
+                      ? 'bg-[#E7EEEA] dark:bg-[#1B2821] text-[#6B7C72] dark:text-[#7E9287]'
+                      : 'bg-[#E6F3EC] dark:bg-[#1B3326] text-[#0B5D34] dark:text-[#39C27A]'
+                  }`}
+                >
+                  {disabled ? <Lock className="h-4 w-4" /> : <Icon className="h-5 w-5" />}
                 </div>
                 <div className="text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
                   {item.label}
                 </div>
+                {disabled && eligibility.badge && (
+                  <div className="mt-1 text-[11px] font-semibold text-[#6B7C72] dark:text-[#889D91]">
+                    {eligibility.badge}
+                  </div>
+                )}
+                {!disabled && item.type === 'Immunization' && immunizationPlan.eligible && (
+                  <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                    {immunizationPlan.dueNowCount > 0 ? (
+                      <span>{immunizationPlan.dueNowCount} due now</span>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>Up to date</span>
+                      </>
+                    )}
+                  </div>
+                )}
               </button>
             );
           })}

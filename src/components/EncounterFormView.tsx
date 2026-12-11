@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
   Clock,
   FlaskConical,
   Loader2,
+  Lock,
   Mic,
+  ShieldAlert,
   Square,
   Syringe,
 } from 'lucide-react';
@@ -14,10 +17,8 @@ import {
   useVoiceDictation,
 } from '../hooks/useVoiceDictation';
 import {
-  ALL_VACCINES,
   ENCOUNTER_FLAGS,
   ENCOUNTER_OUTCOMES,
-  IMMUNIZATION_SCHEDULE,
   LAB_TESTS,
 } from '../data/initialData';
 import {
@@ -27,6 +28,11 @@ import {
   MedicationOrder,
   Patient,
 } from '../types/caresync';
+import {
+  evaluateImmunizationPlan,
+  formatShortIsoDate,
+  todayIsoDate,
+} from '../utils/clinicalEligibility';
 import { formatMedicationDisplayLabel } from '../utils/patientIdentity';
 import { MedicationOrderBuilder } from './MedicationOrderBuilder';
 
@@ -87,7 +93,7 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
     onNotice: onToast,
   });
 
-  const flags = ENCOUNTER_FLAGS[draft.type] || 'LDR';
+  const flags = ENCOUNTER_FLAGS[draft.type] ?? 'LDR';
   const hasLabSection = flags.includes('L');
   const hasDxSection = flags.includes('D');
   const hasRxSection = flags.includes('R');
@@ -98,20 +104,17 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
   const isWaitingForLab =
     hasLabSection && draft.labs.length > 0 && pendingLabsForDraft.length > 0 && !draft.bypassReason;
 
-  // Previous vaccines given to this patient
-  const priorVaccines = useMemo(() => {
-    const map: Record<string, string> = {};
-    state.encounters
-      .filter((e) => e.patientId === patient.id && e.type === 'Immunization')
-      .forEach((e) => {
-        ALL_VACCINES.forEach((v) => {
-          if (e.extra?.[v] === 'Received') {
-            map[v] = e.time.split(',')[0];
-          }
-        });
-      });
-    return map;
-  }, [patient.id, state.encounters]);
+  // Age-aware sequential immunization evaluation
+  const immunizationPlan = useMemo(
+    () =>
+      evaluateImmunizationPlan(
+        patient,
+        state.encounters.filter((e) => e.patientId === patient.id),
+        draft.extra || {},
+        { excludeEncounterUid: draft.uid }
+      ),
+    [draft.extra, draft.uid, patient, state.encounters]
+  );
 
   // Previous visit card
   const latestVisit = useMemo(
@@ -138,9 +141,14 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
       .split(', ')
       .map((s) => s.trim())
       .filter(Boolean);
-    const next = current.includes(option)
-      ? current.filter((x) => x !== option)
-      : [...current, option];
+    let next: string[];
+    if (option === 'None') {
+      next = current.includes('None') ? [] : ['None'];
+    } else if (current.includes(option)) {
+      next = current.filter((x) => x !== option);
+    } else {
+      next = [...current.filter((x) => x !== 'None'), option];
+    }
     setExtra(key, next.join(', '));
   };
 
@@ -262,7 +270,12 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
       onToast('Tap Send lab order and wait, or clear the selected tests');
       return;
     }
-    onUpdateDraft({ ...draft, stage: 2 });
+    onUpdateDraft({
+      ...draft,
+      stage: 2,
+      diagnosisMethod:
+        draft.labs.length === 0 ? 'Clinical diagnosis' : draft.diagnosisMethod,
+    });
   };
 
   const toggleCatalogueDrug = (
@@ -305,8 +318,7 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
     }
     if (
       target !== 'newborn' &&
-      hasDxSection &&
-      activeDraft.type !== 'Labour/Delivery' &&
+      (activeDraft.type === 'OPD' || activeDraft.type === 'Inpatient') &&
       !activeDraft.diagnosis.trim()
     ) {
       onToast('Enter the diagnosis before sending to pharmacy');
@@ -358,6 +370,56 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
       !activeDraft.diagnosis.trim()
     ) {
       onToast('Enter the diagnosis before completing');
+      return;
+    }
+    if (activeDraft.type === 'Immunization') {
+      if (!immunizationPlan.eligible) {
+        onToast(
+          immunizationPlan.ineligibleReason ||
+            'Routine childhood immunization applies to children 0–14 years only'
+        );
+        return;
+      }
+      if (
+        activeDraft.outcome !== 'Deferred' &&
+        immunizationPlan.dueNowCount > 0 &&
+        immunizationPlan.selectedTodayCount === 0
+      ) {
+        onToast(
+          'Mark at least one due vaccine as Received or Not received (or choose Deferred)'
+        );
+        return;
+      }
+      const selectableSet = new Set(
+        immunizationPlan.stages
+          .flatMap((s) => s.vaccines)
+          .filter((v) => v.selectable)
+          .map((v) => v.name)
+      );
+      const sanitizedExtra: Record<string, string> = {};
+      for (const [k, v] of Object.entries(activeDraft.extra || {})) {
+        if (!v) continue;
+        if (k === 'AEFI' || k === 'Next appointment' || k.startsWith('__')) {
+          sanitizedExtra[k] = v;
+        } else if (selectableSet.has(k) && (v === 'Received' || v === 'Not received')) {
+          sanitizedExtra[k] = v;
+        }
+      }
+      sanitizedExtra['__visitDateIso'] = todayIsoDate();
+      if (!sanitizedExtra['Next appointment'] && immunizationPlan.suggestedNextAppointmentIso) {
+        sanitizedExtra['Next appointment'] = immunizationPlan.suggestedNextAppointmentIso;
+      }
+      onCompleteEncounter({
+        ...activeDraft,
+        labs: [],
+        results: [],
+        diagnosis: '',
+        rx: [],
+        outcome: activeDraft.outcome || 'Completed',
+        extra: sanitizedExtra,
+        status: '',
+        synced: false,
+      });
       return;
     }
     if (pendingLabsForDraft.length > 0 && !activeDraft.bypassReason) {
@@ -526,12 +588,14 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
             </div>
             {renderSingleChips('Client type', ['New acceptor', 'Revisit', 'Switching method'])}
           </div>
-          <div>
-            <div className="mb-1.5 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-              Pregnancy ruled out
+          {(patient.sex || '').trim().toLowerCase() !== 'male' && (
+            <div>
+              <div className="mb-1.5 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                Pregnancy ruled out
+              </div>
+              {renderSingleChips('Pregnancy ruled out', ['Yes', 'No'])}
             </div>
-            {renderSingleChips('Pregnancy ruled out', ['Yes', 'No'])}
-          </div>
+          )}
           <div>
             <div className="mb-1.5 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
               Method
@@ -1155,65 +1219,242 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
     }
 
     if (t === 'Immunization') {
+      if (!immunizationPlan.eligible) {
+        return (
+          <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-[#FFF8E6] dark:bg-[#2B2210] p-6 space-y-3">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="h-5 w-5 text-[#9A5B00] dark:text-amber-300 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="font-display text-base font-bold text-[#7A4B00] dark:text-amber-200">
+                  Not eligible for Routine Childhood Immunization
+                </h3>
+                <p className="text-sm text-[#5D4316] dark:text-amber-100/90">
+                  {immunizationPlan.ineligibleReason}
+                </p>
+                <p className="text-xs text-[#6B542B] dark:text-amber-200/80">
+                  Routine childhood immunization (including HPV for girls aged 9–14 years) applies only to patients under 15 years of age.
+                </p>
+              </div>
+            </div>
+            <div>
+              <button
+                type="button"
+                onClick={onBackHome}
+                className="min-h-[42px] rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B]"
+              >
+                Return to Home
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      const effectiveCompleted =
+        immunizationPlan.completedCount + immunizationPlan.receivedTodayCount;
+
       return (
         <div className="space-y-4">
-          <div className="flex items-start gap-2.5 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-4 text-xs font-medium text-[#0B5D34] dark:text-[#39C27A]">
-            <Syringe className="h-4 w-4 shrink-0 mt-0.5" />
-            <span>
-              Tap Received or Not received for each vaccine. Earlier doses show their date automatically from the patient record. Confirm against the current NPHCDA schedule.
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {IMMUNIZATION_SCHEDULE.map(([ageStage, vaccines]) => (
-              <div
-                key={ageStage}
-                className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 space-y-3"
-              >
-                <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-                  {ageStage}
-                </h3>
-                <div className="space-y-2.5">
-                  {vaccines.map((vaccine) => {
-                    const currentVal =
-                      extra[vaccine] ?? (priorVaccines[vaccine] ? 'Received' : '');
-                    return (
-                      <div
-                        key={vaccine}
-                        className="flex items-center justify-between gap-2 border-b border-[#EEF3F0] dark:border-[#223229] pb-2 last:border-b-0 last:pb-0"
-                      >
-                        <div>
-                          <div className="text-xs font-bold">{vaccine}</div>
-                          {priorVaccines[vaccine] && (
-                            <div className="text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
-                              Given {priorVaccines[vaccine]}
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex gap-1.5 shrink-0">
-                          {(['Received', 'Not received'] as const).map((status) => (
-                            <button
-                              key={status}
-                              type="button"
-                              onClick={() =>
-                                setExtra(vaccine, currentVal === status ? '' : status)
-                              }
-                              className={`min-h-[34px] rounded-lg border px-2.5 text-[11px] font-semibold transition ${
-                                currentVal === status
-                                  ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
-                                  : 'border-[#D9E3DD] dark:border-[#26382E]'
-                              }`}
-                            >
-                              {status}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })}
+          {/* Child Age & Journey Summary */}
+          <div className="rounded-2xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0B5D34] text-white shrink-0">
+                  <Syringe className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                    NPHCDA Immunization Journey · {immunizationPlan.ageInfo.ageLabel}
+                  </div>
+                  <div className="text-xs text-[#394A40] dark:text-[#C8DAD0]">
+                    {patient.sex}
+                    {immunizationPlan.ageInfo.dobIso
+                      ? ` · DOB ${formatShortIsoDate(immunizationPlan.ageInfo.dobIso)}`
+                      : ' · DOB not on file (verify date of birth)'}
+                  </div>
                 </div>
               </div>
-            ))}
+              <div className="text-right font-mono-tabular">
+                <div className="text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                  {effectiveCompleted} / {immunizationPlan.totalApplicableCount} doses
+                </div>
+                <div className="text-[11px] text-[#394A40] dark:text-[#C8DAD0]">
+                  {immunizationPlan.progressPercent}% of schedule
+                </div>
+              </div>
+            </div>
+
+            <div className="h-2 w-full overflow-hidden rounded-full bg-white/70 dark:bg-[#22392C]">
+              <div
+                className="h-full rounded-full bg-[#0B5D34] dark:bg-[#39C27A] transition-all"
+                style={{ width: `${immunizationPlan.progressPercent}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="rounded-lg bg-white/80 dark:bg-[#1C3427] px-2.5 py-1 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                {immunizationPlan.dueNowCount > 0
+                  ? `${immunizationPlan.dueNowCount} dose(s) unlocked & due today`
+                  : 'No doses due today — child is up to date'}
+              </span>
+              {immunizationPlan.overdueCount > 0 && (
+                <span className="rounded-lg bg-[#FFF3D6] dark:bg-[#382A0E] px-2.5 py-1 font-semibold text-[#8A5A00] dark:text-amber-300">
+                  {immunizationPlan.overdueCount} overdue catch-up
+                </span>
+              )}
+              {immunizationPlan.suggestedNextAppointmentIso && (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-white/80 dark:bg-[#1C3427] px-2.5 py-1 font-medium text-[#394A40] dark:text-[#C8DAD0]">
+                  <Calendar className="h-3.5 w-3.5 text-[#0B5D34] dark:text-[#39C27A]" />
+                  Next: {immunizationPlan.nextMilestoneLabel} (
+                  {formatShortIsoDate(immunizationPlan.suggestedNextAppointmentIso)})
+                </span>
+              )}
+            </div>
+
+            <p className="text-[11px] text-[#394A40] dark:text-[#B8CFC2]">
+              Only doses due for this child&apos;s age and sequential spacing are unlocked. Completed historical doses and future follow-up doses remain locked so multi-dose series cannot be ticked all at once.
+            </p>
+          </div>
+
+          {!immunizationPlan.ageInfo.hasDob && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-[#FFF8E6] dark:bg-[#2B2210] px-4 py-3 text-xs text-[#7A4B00] dark:text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>
+                This legacy record has no Date of Birth saved. Schedule milestones are estimated from the recorded age ({immunizationPlan.ageInfo.ageLabel}). Confirm child&apos;s age before vaccinating.
+              </span>
+            </div>
+          )}
+
+          {/* Stage Cards */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {immunizationPlan.stages.map((stageItem) => {
+              const allDone = stageItem.completedCount === stageItem.totalCount;
+              const hasDue = stageItem.dueCount > 0;
+              return (
+                <div
+                  key={stageItem.stageLabel}
+                  className={`rounded-2xl border p-4 space-y-3 transition ${
+                    hasDue
+                      ? 'border-[#0B5D34] dark:border-[#39C27A] bg-white dark:bg-[#15221B]'
+                      : allDone
+                      ? 'border-[#C6DED0] dark:border-[#244030] bg-[#F7FBF8] dark:bg-[#132119]'
+                      : 'border-[#E3ECE6] dark:border-[#202F26] bg-[#FAFDFB] dark:bg-[#121C16] opacity-85'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                      {stageItem.stageLabel}
+                    </h3>
+                    {allDone ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] px-2.5 py-0.5 text-[11px] font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Completed
+                      </span>
+                    ) : hasDue ? (
+                      <span className="rounded-full bg-[#0B5D34] px-2.5 py-0.5 text-[11px] font-bold text-white">
+                        {stageItem.dueCount} due
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[#EEF3F0] dark:bg-[#1E2D24] px-2.5 py-0.5 text-[11px] font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                        <Lock className="h-3 w-3" />
+                        Locked
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {stageItem.vaccines.map((vax) => {
+                      if (vax.status === 'completed') {
+                        return (
+                          <div
+                            key={vax.name}
+                            className="flex items-center justify-between gap-2 border-b border-[#EEF3F0] dark:border-[#223229] pb-2 last:border-b-0 last:pb-0"
+                          >
+                            <div>
+                              <div className="text-xs font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                                {vax.name}
+                              </div>
+                              <div className="text-[11px] text-[#0B5D34] dark:text-[#39C27A]">
+                                Given {vax.priorDateLabel || 'earlier visit'}
+                              </div>
+                            </div>
+                            <span className="inline-flex items-center gap-1 rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] px-2.5 py-1.5 text-[11px] font-bold text-[#0B5D34] dark:text-[#39C27A] shrink-0">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Received
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      if (!vax.selectable) {
+                        return (
+                          <div
+                            key={vax.name}
+                            className="flex items-center justify-between gap-2 border-b border-[#EEF3F0] dark:border-[#223229] pb-2 last:border-b-0 last:pb-0 opacity-75"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#5D6E64] dark:text-[#98AEA1]">
+                                {vax.name}
+                              </div>
+                              <div className="text-[11px] text-[#6B7C72] dark:text-[#84998D]">
+                                {vax.lockReason}
+                              </div>
+                            </div>
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-[#D9E3DD] dark:border-[#26382E] px-2 py-1 text-[11px] font-semibold text-[#6B7C72] dark:text-[#84998D] shrink-0">
+                              <Lock className="h-3 w-3" />
+                              {vax.status === 'upcoming' ? 'Upcoming' : 'Locked'}
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      const currentVal = vax.currentSelection || '';
+                      return (
+                        <div
+                          key={vax.name}
+                          className="flex items-center justify-between gap-2 border-b border-[#EEF3F0] dark:border-[#223229] pb-2 last:border-b-0 last:pb-0"
+                        >
+                          <div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                                {vax.name}
+                              </span>
+                              {vax.status === 'overdue' && (
+                                <span className="rounded bg-[#FFF3D6] dark:bg-[#382A0E] px-1.5 py-0.5 text-[10px] font-bold text-[#8A5A00] dark:text-amber-300">
+                                  Overdue
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#5D6E64] dark:text-[#98AEA1]">
+                              {vax.status === 'overdue' ? 'Catch-up dose due now' : 'Due for current stage'}
+                            </div>
+                          </div>
+                          <div className="flex gap-1.5 shrink-0">
+                            {(['Received', 'Not received'] as const).map((status) => (
+                              <button
+                                key={status}
+                                type="button"
+                                onClick={() =>
+                                  setExtra(vax.name, currentVal === status ? '' : status)
+                                }
+                                className={`min-h-[34px] rounded-lg border px-2.5 text-[11px] font-semibold transition ${
+                                  currentVal === status
+                                    ? status === 'Received'
+                                      ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                                      : 'border-[#8A5A00] bg-[#8A5A00] text-white'
+                                    : 'border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] hover:border-[#0B5D34]'
+                                }`}
+                              >
+                                {status}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-4">
@@ -1227,9 +1468,24 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
               {renderSingleChips('AEFI', ['None', 'Mild', 'Serious (report)'])}
             </div>
             <div>
-              <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-                Next appointment
-              </label>
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                  Next appointment
+                </label>
+                {immunizationPlan.suggestedNextAppointmentIso &&
+                  extra['Next appointment'] !== immunizationPlan.suggestedNextAppointmentIso && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExtra('Next appointment', immunizationPlan.suggestedNextAppointmentIso!)
+                      }
+                      className="text-[11px] font-bold text-[#0B5D34] dark:text-[#39C27A] hover:underline"
+                    >
+                      Use suggested: {formatShortIsoDate(immunizationPlan.suggestedNextAppointmentIso)} (
+                      {immunizationPlan.nextMilestoneLabel})
+                    </button>
+                  )}
+              </div>
               <input
                 type="date"
                 value={extra['Next appointment'] || ''}
@@ -1439,7 +1695,9 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
               onClick={handleProceedWithoutLab}
               className="min-h-[46px] flex-1 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A]"
             >
-              No investigation needed. Continue to diagnosis
+              {hasDxSection
+                ? 'No investigation needed. Continue to diagnosis'
+                : 'No investigation needed. Continue to treatment & outcome'}
             </button>
           </div>
         </div>
@@ -1516,35 +1774,39 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
             />
           )}
 
-          <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3">
-            <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-              Outcome
-            </h3>
-            <div className="flex flex-wrap gap-2">
-              {(ENCOUNTER_OUTCOMES[draft.type] || ENCOUNTER_OUTCOMES.OPD).map((out) => (
-                <button
-                  key={out}
-                  type="button"
-                  onClick={() => onUpdateDraft({ ...draft, outcome: out })}
-                  className={`min-h-[40px] rounded-xl border px-3.5 text-xs font-semibold ${
-                    draft.outcome === out
-                      ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
-                      : 'border-[#D9E3DD] dark:border-[#26382E]'
-                  }`}
-                >
-                  {out}
-                </button>
-              ))}
-            </div>
-          </div>
+          {!(draft.type === 'Immunization' && !immunizationPlan.eligible) && (
+            <>
+              <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                  Outcome
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  {(ENCOUNTER_OUTCOMES[draft.type] || ENCOUNTER_OUTCOMES.OPD).map((out) => (
+                    <button
+                      key={out}
+                      type="button"
+                      onClick={() => onUpdateDraft({ ...draft, outcome: out })}
+                      className={`min-h-[40px] rounded-xl border px-3.5 text-xs font-semibold ${
+                        draft.outcome === out
+                          ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                          : 'border-[#D9E3DD] dark:border-[#26382E]'
+                      }`}
+                    >
+                      {out}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          <button
-            type="button"
-            onClick={() => handleCompleteClick()}
-            className="w-full sm:w-auto min-h-[48px] rounded-xl bg-[#0B5D34] px-8 py-3 text-sm font-bold text-white hover:bg-[#094D2B]"
-          >
-            Complete {draft.type} encounter
-          </button>
+              <button
+                type="button"
+                onClick={() => handleCompleteClick()}
+                className="w-full sm:w-auto min-h-[48px] rounded-xl bg-[#0B5D34] px-8 py-3 text-sm font-bold text-white hover:bg-[#094D2B]"
+              >
+                Complete {draft.type} encounter
+              </button>
+            </>
+          )}
         </>
       )}
 

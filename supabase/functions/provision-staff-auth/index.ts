@@ -76,6 +76,7 @@ function isTrustedHostedOrigin(parsed: URL): boolean {
   const host = parsed.hostname.toLowerCase();
   return (
     host === 'localhost' ||
+    host.endsWith('.ai.studio') ||
     host.endsWith('.run.app') ||
     host.endsWith('.usercontent.goog') ||
     host.endsWith('.googleusercontent.com')

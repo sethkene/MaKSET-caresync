@@ -54,6 +54,11 @@ import {
   UNCONFIGURED_FACILITY_CONFIG,
 } from './data/initialData';
 import {
+  addDaysIso,
+  getEncounterEligibility,
+  todayIsoDate,
+} from './utils/clinicalEligibility';
+import {
   AccessPermissions,
   AdminAccount,
   AdminViewContext,
@@ -2647,8 +2652,14 @@ export default function App() {
         showToast('Select or register a patient before starting an encounter.');
         return;
       }
+      const eligibility = getEncounterEligibility(type, currentPatient);
+      if (!eligibility.eligible) {
+        showToast(eligibility.reason || `${type} is not applicable for this patient.`);
+        return;
+      }
       const cur = stateRef.current;
-      const hasLab = (ENCOUNTER_FLAGS[type] || 'LDR').includes('L');
+      const flags = ENCOUNTER_FLAGS[type] ?? 'LDR';
+      const hasLab = flags.includes('L');
       const newDraft: Encounter = {
         uid: `enc-${Date.now()}`,
         patientId: currentPatient.id,
@@ -2660,7 +2671,7 @@ export default function App() {
         labs: [],
         results: [],
         diagnosis: '',
-        diagnosisMethod: 'Confirmed by laboratory',
+        diagnosisMethod: hasLab ? 'Confirmed by laboratory' : 'Clinical diagnosis',
         rx: [],
         rxStatus: '',
         outcome: '',
@@ -2881,6 +2892,7 @@ export default function App() {
       let toastMsg = cur.offline
         ? 'Saved offline on this device. Will sync when online.'
         : 'Encounter saved and synced.';
+      const todayIso = todayIsoDate();
       const isLiveBirth =
         Boolean(motherPatient) &&
         finalDraft.type === 'Labour/Delivery' &&
@@ -2888,6 +2900,42 @@ export default function App() {
       const newbornIds = isLiveBirth
         ? createNewPatientIdentifiers(cur.patients)
         : null;
+      const newbornReceivedBirthVaccines =
+        isLiveBirth &&
+        Boolean(newbornIds) &&
+        (finalDraft.extra?.['Newborn care'] || '').includes('BCG, OPV0, Hep B0 given');
+
+      const birthImmunizationEncounter: Encounter | undefined =
+        newbornReceivedBirthVaccines && newbornIds
+          ? {
+              uid: `enc-imm-birth-${Date.now()}`,
+              patientId: newbornIds.id,
+              facilityId,
+              type: 'Immunization',
+              time: nowTimeLabel(),
+              recordedBy: cur.staffName,
+              complaint: 'At-birth immunization administered during delivery',
+              labs: [],
+              results: [],
+              diagnosis: '',
+              diagnosisMethod: 'Clinical diagnosis',
+              rx: [],
+              rxStatus: '',
+              outcome: 'Completed',
+              notes: 'Recorded automatically from Labour/Delivery immediate newborn care.',
+              synced: !cur.offline,
+              status: '',
+              stage: 2,
+              extra: {
+                BCG: 'Received',
+                OPV0: 'Received',
+                'Hep B0': 'Received',
+                AEFI: 'None',
+                'Next appointment': addDaysIso(todayIso, 42),
+                __visitDateIso: todayIso,
+              },
+            }
+          : undefined;
 
       const recordToSave: Encounter = {
         ...finalDraft,
@@ -2908,6 +2956,7 @@ export default function App() {
             facilityId,
             name: `Baby of ${motherPatient.name}`,
             sex: finalDraft.extra?.['Newborn sex'] || 'Unknown',
+            dob: todayIso,
             age: '0 days',
             allergies: '',
             bloodGroup: 'Newborn',
@@ -2917,9 +2966,12 @@ export default function App() {
           });
         }
         const exists = prev.encounters.some((e) => e.uid === recordToSave.uid);
-        const nextEncounters = exists
+        const baseEncounters = exists
           ? prev.encounters.map((e) => (e.uid === recordToSave.uid ? recordToSave : e))
           : [...prev.encounters, recordToSave];
+        const nextEncounters = birthImmunizationEncounter
+          ? [...baseEncounters, birthImmunizationEncounter]
+          : baseEncounters;
 
         return {
           ...prev,
@@ -2937,11 +2989,14 @@ export default function App() {
           actorName: cur.staffName,
           motherForNewborn: isLiveBirth ? motherPatient : undefined,
           newbornIds: newbornIds ? { ...newbornIds, pin: '1234' } : undefined,
+          birthImmunizationEncounter,
         });
       });
 
       if (isLiveBirth && newbornIds) {
-        toastMsg = `Saved. Linked newborn record created (MaKSET ID ${newbornIds.shortId}).`;
+        toastMsg = birthImmunizationEncounter
+          ? `Saved. Linked newborn created (MaKSET ID ${newbornIds.shortId}) with At-birth vaccines (BCG, OPV0, Hep B0) logged.`
+          : `Saved. Linked newborn record created (MaKSET ID ${newbornIds.shortId}).`;
       }
       setDraftEncounter(null);
       setProfileTab('History');

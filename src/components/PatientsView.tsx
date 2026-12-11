@@ -385,17 +385,22 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
 
   const computeAge = (dateStr: string): string => {
     if (!dateStr) return 'Unknown age';
-    const birth = new Date(dateStr);
+    const birth = new Date(`${dateStr}T00:00:00`);
     if (Number.isNaN(birth.getTime())) return 'Unknown age';
     const now = new Date();
-    let years = now.getFullYear() - birth.getFullYear();
-    const m = now.getMonth() - birth.getMonth();
-    if (m < 0 || (m === 0 && now.getDate() < birth.getDate())) years -= 1;
-    if (years <= 0) {
-      const months = Math.max(0, (now.getFullYear() - birth.getFullYear()) * 12 + m);
-      return months <= 0 ? 'Newborn' : `${months} months`;
+    const diffDays = Math.floor((now.getTime() - birth.getTime()) / (1000 * 60 * 60 * 24));
+    if (diffDays < 0) return '0 days';
+    if (diffDays < 28) return `${diffDays} ${diffDays === 1 ? 'day' : 'days'}`;
+    if (diffDays < 112) {
+      const weeks = Math.floor(diffDays / 7);
+      return `${weeks} ${weeks === 1 ? 'week' : 'weeks'}`;
     }
-    return `${years} years`;
+    if (diffDays < 730) {
+      const months = Math.floor(diffDays / 30.4375);
+      return `${months} ${months === 1 ? 'month' : 'months'}`;
+    }
+    const years = Math.floor(diffDays / 365.25);
+    return `${years} ${years === 1 ? 'year' : 'years'}`;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -403,6 +408,15 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
     if (isSaving) return;
     if (!firstName.trim() || !surname.trim()) {
       onToast('Enter both first name and surname');
+      return;
+    }
+    if (!dob) {
+      onToast('Enter the patient’s date of birth');
+      return;
+    }
+    const parsedDob = new Date(`${dob}T00:00:00`);
+    if (Number.isNaN(parsedDob.getTime()) || parsedDob.getTime() > Date.now()) {
+      onToast('Enter a valid date of birth (cannot be in the future)');
       return;
     }
     if (cleanNin.length > 0 && !isValidNin(cleanNin)) {
@@ -529,10 +543,12 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
 
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-              Date of birth
+              Date of birth <span className="text-[#C62828] dark:text-rose-400">*</span>
             </label>
             <input
               type="date"
+              required
+              max={new Date().toISOString().slice(0, 10)}
               value={dob}
               onChange={(e) => setDob(e.target.value)}
               className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-white dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34] font-mono-tabular"
