@@ -2646,6 +2646,52 @@ export default function App() {
     [enqueuePersist, resolveFacilityId, showToast]
   );
 
+  const handleAcceptIncomingReferral = useCallback(
+    (referralId: string) => {
+      const cur = stateRef.current;
+      const ref = cur.referrals.find((r) => r.id === referralId);
+      if (!ref || ref.status === 'Completed' || ref.status === 'Accepted') return;
+
+      const stamp = nowTimeLabel();
+      const notifyMsg = `Referral accepted by ${cur.staffName} at ${ref.to}`;
+      setState((prev) => ({
+        ...prev,
+        referrals: prev.referrals.map((r) =>
+          r.id === referralId
+            ? {
+                ...r,
+                status: 'Accepted',
+                acceptedAt: stamp,
+              }
+            : r
+        ),
+        notifications: [
+          {
+            uid: `notif-acc-${Date.now()}`,
+            kind: 'ref',
+            patientId: ref.patientId,
+            patientName: ref.patientName,
+            text: notifyMsg,
+            read: false,
+            time: stamp,
+          },
+          ...prev.notifications,
+        ],
+      }));
+      enqueuePersist(() =>
+        referralRepository.acceptReferral(referralId, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+          facilityId: resolveFacilityId(cur, ref.to),
+          displayTime: stamp,
+          notifyMessage: notifyMsg,
+        })
+      );
+      showToast(`Accepted incoming referral for ${ref.patientName}`);
+    },
+    [enqueuePersist, resolveFacilityId, showToast]
+  );
+
   const handleStartEncounterType = useCallback(
     (type: EncounterType) => {
       if (!currentPatient) {
@@ -4278,23 +4324,52 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'note' && activeReferral && (
-        <ReferralNoteView
-          referral={activeReferral}
-          patientDisplayId={getDisplayPatientId(
-            state.patients.find((p) => p.id === activeReferral.patientId)
-          )}
-          isRegisteredFacility={isRegisteredReferralDest}
-          onPromptAutoAccept={handlePromptAutoAccept}
-          onViewAllReferrals={() => navigate('refs', true)}
-          onToast={showToast}
-        />
-      )}
+      {currentScreen === 'note' && activeReferral && (() => {
+        const activeFacId = state.facilityConfig.facilityId;
+        const isReceiving = Boolean(
+          activeFacId && activeReferral.toFacilityId
+            ? activeReferral.toFacilityId === activeFacId
+            : activeReferral.to === state.activeFacility
+        );
+        const linkedPatient = state.patients.find((p) => p.id === activeReferral.patientId);
+        return (
+          <ReferralNoteView
+            referral={activeReferral}
+            patientDisplayId={getDisplayPatientId(linkedPatient)}
+            isRegisteredFacility={isRegisteredReferralDest}
+            isReceivingFacility={isReceiving}
+            hasLocalPatientRecord={Boolean(linkedPatient)}
+            onPromptAutoAccept={handlePromptAutoAccept}
+            onAcceptIncoming={handleAcceptIncomingReferral}
+            onRecordOutcome={(id) => {
+              setActiveReferralId(id);
+              navigate('rfo');
+            }}
+            onOpenPatient={(patientId) => {
+              setSelectedPatientId(patientId);
+              setProfileTab('Summary');
+              navigate('profile');
+            }}
+            onViewAllReferrals={() => navigate('refs', true)}
+            onToast={showToast}
+          />
+        );
+      })()}
 
       {currentScreen === 'refs' && (
         <ReferralsListView
           state={state}
           onPromptAutoAccept={handlePromptAutoAccept}
+          onAcceptIncoming={handleAcceptIncomingReferral}
+          onRecordOutcome={(id) => {
+            setActiveReferralId(id);
+            navigate('rfo');
+          }}
+          onOpenPatient={(patientId) => {
+            setSelectedPatientId(patientId);
+            setProfileTab('Summary');
+            navigate('profile');
+          }}
           onViewNote={(id) => {
             setActiveReferralId(id);
             navigate('note');
@@ -4302,44 +4377,65 @@ export default function App() {
         />
       )}
 
-      {currentScreen === 'rfo' && activeReferral && (
-        <ReferralOutcomeView
-          referral={activeReferral}
-          onSubmitFeedback={(outcome, note) => {
-            const cur = stateRef.current;
-            const fbText = note ? `${outcome}: ${note}` : outcome;
-            const stamp = nowTimeLabel();
-            setState((prev) => ({
-              ...prev,
-              referrals: prev.referrals.map((r) =>
-                r.id === activeReferral.id ? { ...r, status: 'Completed', feedback: fbText } : r
-              ),
-              notifications: [
-                {
-                  uid: `notif-${Date.now()}`,
-                  kind: 'ref',
-                  patientId: activeReferral.patientId,
-                  patientName: activeReferral.patientName,
-                  text: `Referral feedback from ${activeReferral.to}: ${fbText}`,
-                  read: false,
-                  time: stamp,
-                },
-                ...prev.notifications,
-              ],
-            }));
-            enqueuePersist(() =>
-              referralRepository.submitReferralFeedback(activeReferral.id, outcome, note, {
-                actorId: cur.staffId,
-                actorName: cur.staffName,
-                facilityId: resolveFacilityId(cur, activeReferral.to),
-                displayTime: stamp,
-              })
-            );
-            showToast(`Feedback sent to ${activeReferral.from}`);
-            goBack();
-          }}
-        />
-      )}
+      {currentScreen === 'rfo' && activeReferral && (() => {
+        const activeFacId = state.facilityConfig.facilityId;
+        const isReceiving = Boolean(
+          activeFacId && activeReferral.toFacilityId
+            ? activeReferral.toFacilityId === activeFacId
+            : activeReferral.to === state.activeFacility
+        );
+        return (
+          <ReferralOutcomeView
+            referral={activeReferral}
+            mode={isReceiving ? 'receiving' : 'referring'}
+            onSubmitFeedback={(outcome, note) => {
+              const cur = stateRef.current;
+              const fbText = note ? `${outcome} — ${note}` : outcome;
+              const stamp = nowTimeLabel();
+              setState((prev) => ({
+                ...prev,
+                referrals: prev.referrals.map((r) =>
+                  r.id === activeReferral.id
+                    ? { ...r, status: 'Completed', feedback: fbText, completedAt: stamp }
+                    : r
+                ),
+                notifications: [
+                  {
+                    uid: `notif-${Date.now()}`,
+                    kind: 'ref',
+                    patientId: activeReferral.patientId,
+                    patientName: activeReferral.patientName,
+                    text: isReceiving
+                      ? `Referral feedback from ${activeReferral.to}: ${fbText}`
+                      : `Referral closed (${activeReferral.to}): ${fbText}`,
+                    read: false,
+                    time: stamp,
+                  },
+                  ...prev.notifications,
+                ],
+              }));
+              enqueuePersist(() =>
+                referralRepository.submitReferralFeedback(activeReferral.id, outcome, note, {
+                  actorId: cur.staffId,
+                  actorName: cur.staffName,
+                  facilityId: resolveFacilityId(
+                    cur,
+                    isReceiving ? activeReferral.to : activeReferral.from
+                  ),
+                  displayTime: stamp,
+                  closedByRole: isReceiving ? 'receiving' : 'referring',
+                })
+              );
+              showToast(
+                isReceiving
+                  ? `Feedback sent to ${activeReferral.from} and referral completed`
+                  : `Referral closed and marked completed`
+              );
+              goBack();
+            }}
+          />
+        );
+      })()}
 
       {currentScreen === 'reports' && (
         <ReportsView

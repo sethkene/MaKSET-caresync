@@ -313,6 +313,7 @@ export interface Referral {
   feedback: string;
   autoAcceptPrompted?: boolean;
   acceptedAt?: string;
+  completedAt?: string;
 }
 
 export interface NotificationItem {

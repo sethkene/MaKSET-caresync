@@ -213,12 +213,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const facilityPatientsCount = state.patients.filter((p) =>
     activeFacId && p.facilityId ? p.facilityId === activeFacId : true
   ).length;
-  const pendingFollowUpRefs = state.referrals.filter(
-    (r) =>
-      (activeFacId && r.fromFacilityId
-        ? r.fromFacilityId === activeFacId
-        : r.from === state.activeFacility) && r.status !== 'Completed'
+  const outgoingRefs = state.referrals.filter((r) =>
+    activeFacId && r.fromFacilityId
+      ? r.fromFacilityId === activeFacId
+      : r.from === state.activeFacility
+  );
+  const incomingRefs = state.referrals.filter((r) =>
+    activeFacId && r.toFacilityId
+      ? r.toFacilityId === activeFacId
+      : r.to === state.activeFacility
+  );
+  const unacceptedOutgoing = outgoingRefs.filter(
+    (r) => r.status === 'Queued' || r.status === 'Delivered'
   ).length;
+  const unacceptedIncoming = incomingRefs.filter(
+    (r) => r.status === 'Queued' || r.status === 'Delivered'
+  ).length;
+  const awaitingOutcomeRefs =
+    outgoingRefs.filter((r) => r.status === 'Accepted').length +
+    incomingRefs.filter((r) => r.status === 'Accepted').length;
+  const urgentAcceptanceCount = unacceptedOutgoing + unacceptedIncoming;
+  const activeReferralsCount = urgentAcceptanceCount + awaitingOutcomeRefs;
+
   const openLabWaits = state.encounters.filter(
     (e) =>
       e.status === 'open' &&
@@ -239,7 +255,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     {
       name: 'Referrals',
       icon: ArrowUpRight,
-      desc: `${pendingFollowUpRefs} active`,
+      desc: activeReferralsCount > 0 ? `${activeReferralsCount} active` : 'All closed',
       allowed: perms.referrals,
     },
   ].filter((s) => s.allowed);
@@ -340,7 +356,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       )}
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        {perms.referrals && (
+        {perms.referrals && urgentAcceptanceCount > 0 && (
           <button
             type="button"
             onClick={() => onNavigate('refs')}
@@ -349,11 +365,47 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <span className="flex items-center gap-3">
               <AlertTriangle className="h-5 w-5 shrink-0" />
               <span>
-                {pendingFollowUpRefs}{' '}
-                {pendingFollowUpRefs === 1 ? 'referral needs' : 'referrals need'} follow-up
+                {unacceptedIncoming > 0 && unacceptedOutgoing > 0
+                  ? `${unacceptedIncoming} incoming & ${unacceptedOutgoing} outgoing referrals awaiting acceptance`
+                  : unacceptedIncoming > 0
+                    ? `${unacceptedIncoming} incoming ${unacceptedIncoming === 1 ? 'referral waiting' : 'referrals waiting'} to be accepted`
+                    : `${unacceptedOutgoing} ${unacceptedOutgoing === 1 ? 'referral awaiting' : 'referrals awaiting'} facility acceptance`}
               </span>
             </span>
             <span className="text-xs font-bold underline whitespace-nowrap shrink-0">View</span>
+          </button>
+        )}
+
+        {perms.referrals && urgentAcceptanceCount === 0 && awaitingOutcomeRefs > 0 && (
+          <button
+            type="button"
+            onClick={() => onNavigate('refs')}
+            className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-[#FFF8E6] dark:bg-[#2B2210] px-4 py-3 text-left text-sm font-semibold text-[#7A5100] dark:text-amber-200 hover:bg-[#FFF0CC] dark:hover:bg-[#352A14] transition"
+          >
+            <span className="flex items-center gap-3">
+              <ArrowUpRight className="h-5 w-5 shrink-0" />
+              <span>
+                {awaitingOutcomeRefs} accepted{' '}
+                {awaitingOutcomeRefs === 1 ? 'referral' : 'referrals'} awaiting final outcome
+              </span>
+            </span>
+            <span className="text-xs font-bold underline whitespace-nowrap shrink-0">
+              Record outcome
+            </span>
+          </button>
+        )}
+
+        {perms.referrals && activeReferralsCount === 0 && (
+          <button
+            type="button"
+            onClick={() => onNavigate('refs')}
+            className="flex min-h-[56px] items-center justify-between gap-3 rounded-xl border border-[#C6DED0] dark:border-[#244030] bg-[#F4FAF6] dark:bg-[#14241B] px-4 py-3 text-left text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1A3024] transition"
+          >
+            <span className="flex items-center gap-3">
+              <CheckCircle2 className="h-5 w-5 shrink-0" />
+              <span>All referrals closed &amp; up to date</span>
+            </span>
+            <span className="text-xs font-bold whitespace-nowrap shrink-0">History</span>
           </button>
         )}
 

@@ -31,6 +31,7 @@ function mapReferralRow(row: Record<string, unknown>): Referral {
     feedback: String(row.feedback ?? ''),
     autoAcceptPrompted: Number(row.auto_accept_prompted) === 1,
     acceptedAt: row.accepted_at ? String(row.accepted_at) : undefined,
+    completedAt: row.completed_at ? String(row.completed_at) : undefined,
   };
 }
 
@@ -306,10 +307,17 @@ export const referralRepository = {
     referralId: string,
     outcome: string,
     note: string,
-    actor: { actorId?: string; actorName: string; facilityId: string; displayTime: string }
+    actor: {
+      actorId?: string;
+      actorName: string;
+      facilityId: string;
+      displayTime: string;
+      closedByRole?: 'receiving' | 'referring';
+    }
   ): Promise<void> {
     const now = new Date().toISOString();
     const feedback = note.trim() ? `${outcome} — ${note.trim()}` : outcome;
+    const closedByRole = actor.closedByRole || 'receiving';
 
     await sqliteClient.withTransaction(async (tx) => {
       const rows = await tx.query<Record<string, unknown>>(
@@ -330,7 +338,7 @@ export const referralRepository = {
                client_updated_at = ?,
                sync_version = ?
          WHERE id = ?;`,
-        [feedback, now, now, nextVersion, referralId]
+        [feedback, actor.displayTime, now, nextVersion, referralId]
       );
 
       await createNotificationTx(tx, {
@@ -339,7 +347,10 @@ export const referralRepository = {
         patientId: String(ref.patient_id),
         patientName: String(ref.patient_name),
         referralId,
-        message: `Referral feedback for ${String(ref.patient_name)} (${String(ref.to_facility_name)}): ${feedback}`,
+        message:
+          closedByRole === 'receiving'
+            ? `Referral feedback for ${String(ref.patient_name)} (${String(ref.to_facility_name)}): ${feedback}`
+            : `Referral closed for ${String(ref.patient_name)} (${String(ref.to_facility_name)}): ${feedback}`,
         displayTime: actor.displayTime,
       });
 
@@ -367,7 +378,10 @@ export const referralRepository = {
           actionType: 'COMPLETE_REFERRAL_FEEDBACK',
           entityTable: 'referrals',
           entityId: referralId,
-          summary: `${actor.actorName} sent referral feedback for ${String(ref.patient_name)}: ${feedback}`,
+          summary:
+            closedByRole === 'receiving'
+              ? `${actor.actorName} sent referral feedback for ${String(ref.patient_name)}: ${feedback}`
+              : `${actor.actorName} closed referral follow-up for ${String(ref.patient_name)}: ${feedback}`,
         },
         true
       );
