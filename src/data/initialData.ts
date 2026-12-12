@@ -14,6 +14,7 @@ import {
   StaffPosition,
   SurveillanceSignal,
 } from '../types/caresync';
+import { ALL_LAB_INVESTIGATION_NAMES } from './labInvestigations';
 import {
   INITIAL_ADMIN_ACCOUNTS,
   INITIAL_FACILITIES,
@@ -157,14 +158,7 @@ export function defaultPermissionsForRole(role: StaffPosition): AccessPermission
   };
 }
 
-export const LAB_TESTS = [
-  'Malaria RDT',
-  'Hb/PCV',
-  'Urinalysis',
-  'Blood glucose',
-  'HIV screen',
-  'Stool microscopy',
-];
+export const LAB_TESTS: string[] = ALL_LAB_INVESTIGATION_NAMES;
 
 export const MEDICATIONS = [
   'Artemether-lumefantrine',

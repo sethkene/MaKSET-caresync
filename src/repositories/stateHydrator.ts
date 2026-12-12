@@ -44,6 +44,7 @@ export async function loadCareSyncStateFromSqlite(
       | 'activePermissions'
       | 'staffName'
       | 'staffId'
+      | 'staffAvatarUrl'
       | 'activeAdminAccountId'
       | 'viewingFacilityId'
       | 'adminViewContext'
@@ -199,6 +200,17 @@ export async function loadCareSyncStateFromSqlite(
         ? facilityConfig.name
         : '';
 
+  const resolvedStaffList = staffList.length > 0 ? staffList : base.staffList;
+  const resolvedAdminAccounts = adminAccounts.length > 0 ? adminAccounts : base.adminAccounts;
+  const resolvedStaffId = sessionOverlay?.staffId ?? base.staffId;
+  const resolvedAdminId = sessionOverlay?.activeAdminAccountId ?? null;
+  const matchedAccountAvatar =
+    sessionOverlay?.staffAvatarUrl ??
+    resolvedStaffList.find((s) => s.id === resolvedStaffId)?.avatarUrl ??
+    resolvedAdminAccounts.find(
+      (a) => a.id === resolvedAdminId || a.id === resolvedStaffId
+    )?.avatarUrl;
+
   return {
     invalidStoredFacilityNotice,
     state: {
@@ -216,16 +228,17 @@ export async function loadCareSyncStateFromSqlite(
       facilityMetrics:
         Object.keys(facilityMetrics).length > 0 ? facilityMetrics : base.facilityMetrics,
       surveillanceNotifications,
-      adminAccounts: adminAccounts.length > 0 ? adminAccounts : base.adminAccounts,
-      staffList: staffList.length > 0 ? staffList : base.staffList,
-      activeAdminAccountId: sessionOverlay?.activeAdminAccountId ?? null,
+      adminAccounts: resolvedAdminAccounts,
+      staffList: resolvedStaffList,
+      activeAdminAccountId: resolvedAdminId,
       viewingFacilityId: sessionOverlay?.viewingFacilityId ?? null,
       adminViewContext: sessionOverlay?.adminViewContext ?? null,
       position: sessionOverlay?.position ?? base.position,
       effectiveRole: sessionOverlay?.effectiveRole ?? base.effectiveRole,
       activePermissions: sessionOverlay?.activePermissions ?? base.activePermissions,
       staffName: sessionOverlay?.staffName ?? base.staffName,
-      staffId: sessionOverlay?.staffId ?? base.staffId,
+      staffId: resolvedStaffId,
+      staffAvatarUrl: matchedAccountAvatar,
       activeFacility: resolvedActiveFacility,
       assistantGranted: sessionOverlay?.assistantGranted ?? base.assistantGranted,
       patients,

@@ -139,6 +139,7 @@ export interface StaffMember {
   fac: string;
   status: StaffStatus;
   permissions: AccessPermissions;
+  avatarUrl?: string;
 }
 
 export interface AdminAccount {
@@ -153,6 +154,7 @@ export interface AdminAccount {
   assignedLgaId?: string;
   assignedFacilityId?: string;
   createdAt: string;
+  avatarUrl?: string;
 }
 
 export interface FacilityHealthMetrics {
@@ -233,6 +235,18 @@ export interface Patient {
   ninUpdatedBy?: string;
   idVerified?: 'Verified' | 'Not verified';
   pin?: string;
+  createdAt?: string;
+  avatarUrl?: string;
+}
+
+export interface DiagnosticAttachment {
+  id: string;
+  label: string;
+  dataUrl: string;
+  caption?: string;
+  source: 'lab' | 'clinical';
+  recordedBy?: string;
+  recordedAt: string;
 }
 
 export interface MedicationOrder {
@@ -273,6 +287,7 @@ export interface Encounter {
   stage?: 1 | 2;
   bypassReason?: string;
   extra?: Record<string, string>;
+  occurredAt?: string;
 }
 
 export interface LabTask {
@@ -392,6 +407,7 @@ export interface CareSyncState {
   activePermissions: AccessPermissions;
   staffName: string;
   staffId: string;
+  staffAvatarUrl?: string;
   activeFacility: string;
   assistantGranted: boolean;
   patients: Patient[];

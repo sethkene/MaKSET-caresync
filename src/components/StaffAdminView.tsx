@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   BarChart3,
+  Camera,
   Check,
   Eye,
   EyeOff,
@@ -23,16 +24,8 @@ import {
   StaffStatus,
 } from '../types/caresync';
 import type { OutboxEntry } from '../repositories/types';
-
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join('')
-    .toUpperCase();
-}
+import { AvatarBadge, AvatarPickerModal } from './AvatarPickerModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 const PERMISSION_OPTIONS: { key: keyof AccessPermissions; label: string }[] = [
   { key: 'patients', label: 'Find & Register Patients' },
@@ -63,6 +56,7 @@ interface StaffManagementViewProps {
     staffId: string,
     newPassword: string
   ) => Promise<{ ok: true; message?: string } | { ok: false; error: string }>;
+  onUpdateMyAvatar?: (avatarUrl: string | null) => void;
   onToast: (msg: string) => void;
 }
 
@@ -73,8 +67,10 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
   onEnrollStaff,
   onResendInvite,
   onResetStaffPassword,
+  onUpdateMyAvatar,
   onToast,
 }) => {
+  const [myPhotoModalOpen, setMyPhotoModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -230,9 +226,7 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
             >
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] font-display text-xs font-bold text-[#0B5D34] dark:text-[#39C27A]">
-                    {getInitials(s.name)}
-                  </div>
+                  <AvatarBadge name={s.name} avatarUrl={s.avatarUrl} size="md" />
                   <div>
                     <div className="font-display text-sm font-bold">{s.name}</div>
                     <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
@@ -254,6 +248,16 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
                   >
                     {s.status}
                   </span>
+                  {s.id === state.staffId && onUpdateMyAvatar && (
+                    <button
+                      type="button"
+                      onClick={() => setMyPhotoModalOpen(true)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-3 text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326]"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      {s.avatarUrl ? 'Edit My Photo' : 'Add My Photo'}
+                    </button>
+                  )}
                   {canEditThis && (
                     <>
                       <button
@@ -593,6 +597,22 @@ export const StaffManagementView: React.FC<StaffManagementViewProps> = ({
           </button>
         </form>
       )}
+
+      {onUpdateMyAvatar && (
+        <AvatarPickerModal
+          open={myPhotoModalOpen}
+          title="My Profile Photo"
+          subtitle={`Signed in as ${state.staffName} (${ROLE_LABELS[state.position] || 'Staff'})`}
+          subjectName={state.staffName || 'Staff'}
+          currentAvatarUrl={
+            state.staffAvatarUrl ||
+            state.staffList.find((s) => s.id === state.staffId)?.avatarUrl
+          }
+          defaultFacingMode="user"
+          onSave={(url) => onUpdateMyAvatar(url)}
+          onClose={() => setMyPhotoModalOpen(false)}
+        />
+      )}
     </div>
   );
 };
@@ -620,9 +640,12 @@ const OUTBOX_TABLE_LABELS: Record<string, string> = {
 interface SyncMoreViewProps {
   state: CareSyncState;
   syncIssues?: OutboxEntry[];
+  needsCloudReconnect?: boolean;
+  onOpenCloudReconnect?: () => void;
   onRetrySyncIssue?: (outboxId: number) => void;
   onRetryAllSyncIssues?: () => void;
   onDismissSyncIssue?: (outboxId: number) => void;
+  onUpdateMyAvatar?: (avatarUrl: string | null) => void;
   onNavigate: (route: ScreenRoute) => void;
   onResetDemoData: () => void;
   onLogout: () => void;
@@ -631,15 +654,61 @@ interface SyncMoreViewProps {
 export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
   state,
   syncIssues = [],
+  needsCloudReconnect = false,
+  onOpenCloudReconnect,
   onRetrySyncIssue,
   onRetryAllSyncIssues,
   onDismissSyncIssue,
+  onUpdateMyAvatar,
   onNavigate,
   onResetDemoData,
   onLogout,
 }) => {
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
+  const myAvatarUrl =
+    state.staffAvatarUrl ||
+    state.staffList.find((s) => s.id === state.staffId)?.avatarUrl;
+
   return (
     <div className="space-y-5 max-w-3xl">
+      {onUpdateMyAvatar && (
+        <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <AvatarBadge
+              name={state.staffName || 'Staff'}
+              avatarUrl={myAvatarUrl}
+              size="lg"
+            />
+            <div className="min-w-0">
+              <div className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED] truncate">
+                {state.staffName}
+              </div>
+              <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                {ROLE_LABELS[state.position] || 'Staff'} · ID {state.staffId}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPhotoModalOpen(true)}
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 py-2 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326] whitespace-nowrap shrink-0"
+          >
+            <Camera className="h-4 w-4" />
+            {myAvatarUrl ? 'Edit My Photo' : 'Add Profile Photo'}
+          </button>
+          <AvatarPickerModal
+            open={photoModalOpen}
+            title={myAvatarUrl ? 'Edit My Profile Photo' : 'Add My Profile Photo'}
+            subtitle={`Signed in as ${state.staffName} (${ROLE_LABELS[state.position] || 'Staff'})`}
+            subjectName={state.staffName || 'Staff'}
+            currentAvatarUrl={myAvatarUrl}
+            defaultFacingMode="user"
+            onSave={(url) => onUpdateMyAvatar(url)}
+            onClose={() => setPhotoModalOpen(false)}
+          />
+        </div>
+      )}
+
       <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
         <div className="flex items-center justify-between gap-2">
           <h2 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
@@ -647,14 +716,16 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
           </h2>
           <span
             className={`text-xs font-bold ${
-              state.offline
+              state.offline || needsCloudReconnect
                 ? 'text-[#8A5A00] dark:text-amber-300'
                 : 'text-[#0B5D34] dark:text-[#39C27A]'
             }`}
           >
             {state.offline
               ? 'Offline · Auto-syncs when online'
-              : 'Online · Auto-sync active'}
+              : needsCloudReconnect
+                ? 'Online · Password verification needed to resume auto-sync'
+                : 'Online · Auto-sync active'}
           </span>
         </div>
 
@@ -679,8 +750,20 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
         <p className="mt-3 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
           {state.offline
             ? 'Records are safely stored on this device and synchronize automatically as soon as an internet connection is detected.'
-            : `Automatic cloud synchronization is active. Last sync: ${state.lastSyncedLabel}.`}
+            : needsCloudReconnect
+              ? 'You signed in while offline. Verify your password once so automatic background cloud synchronization can resume.'
+              : `Automatic cloud synchronization is active. Last sync: ${state.lastSyncedLabel}.`}
         </p>
+        {!state.offline && needsCloudReconnect && onOpenCloudReconnect && (
+          <button
+            type="button"
+            onClick={onOpenCloudReconnect}
+            className="mt-3 inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[#0B5D34] px-4 text-xs font-bold text-white hover:bg-[#094D2B]"
+          >
+            <KeyRound className="h-4 w-4" />
+            Verify Password &amp; Resume Auto-Sync
+          </button>
+        )}
       </div>
 
       {syncIssues.length > 0 && (
@@ -808,6 +891,7 @@ export const SyncMoreView: React.FC<SyncMoreViewProps> = ({
       )}
 
       <div className="flex flex-wrap gap-3">
+        <PWAInstallButton variant="card" />
         <button
           type="button"
           onClick={onResetDemoData}

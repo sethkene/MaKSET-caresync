@@ -33,6 +33,8 @@ function mapPatientRow(row: Record<string, unknown>): Patient {
     ninUpdatedAt: row.nin_updated_at ? String(row.nin_updated_at) : undefined,
     ninUpdatedBy: row.nin_updated_by ? String(row.nin_updated_by) : undefined,
     idVerified: row.id_verified ? (String(row.id_verified) as Patient['idVerified']) : undefined,
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    avatarUrl: row.avatar_url ? String(row.avatar_url) : undefined,
   };
 }
 
@@ -126,6 +128,7 @@ export async function insertPatientTx(
     bloodGroup?: string;
     nin?: string;
     pin?: string;
+    avatarUrl?: string;
     actorId?: string;
     actorName?: string;
   },
@@ -147,9 +150,9 @@ export async function insertPatientTx(
     `INSERT INTO patients (
       id, legacy_patient_code, short_id, short_id_status, origin_facility_id,
       linked_mother_id, full_name, sex, age_label, dob, phone, ward, address,
-      allergies, blood_group, created_by_id, created_at, client_updated_at,
+      allergies, blood_group, avatar_url, created_by_id, created_at, client_updated_at,
       sync_version, origin_device_id, idempotency_key
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);`,
     [
       id,
       input.legacyPatientCode || null,
@@ -166,6 +169,7 @@ export async function insertPatientTx(
       input.address || null,
       input.allergies || '',
       input.bloodGroup || 'Unknown',
+      input.avatarUrl || null,
       input.actorId || null,
       now,
       now,
@@ -221,6 +225,7 @@ export async function insertPatientTx(
         address: input.address || null,
         allergies: input.allergies || '',
         blood_group: input.bloodGroup || 'Unknown',
+        avatar_url: input.avatarUrl || null,
         nin_present: isValidNin(cleanNin),
         client_updated_at: now,
         origin_device_id: originDeviceId,
@@ -267,6 +272,8 @@ export async function insertPatientTx(
     nin: isValidNin(cleanNin) ? cleanNin : ninMasked,
     ninUpdatedAt: ninMasked ? now : undefined,
     ninUpdatedBy: ninMasked ? input.actorName : undefined,
+    createdAt: now,
+    avatarUrl: input.avatarUrl || undefined,
   };
 }
 
@@ -324,6 +331,48 @@ export const patientRepository = {
     input: Parameters<typeof insertPatientTx>[1]
   ): Promise<Patient> {
     return sqliteClient.withTransaction((tx) => insertPatientTx(tx, input, true));
+  },
+
+  async updatePatientAvatar(
+    patientId: string,
+    avatarUrl: string | null,
+    actor: { actorId?: string; actorName: string; facilityId?: string }
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(
+        `UPDATE patients
+            SET avatar_url = ?,
+                client_updated_at = ?,
+                sync_version = sync_version + 1
+          WHERE id = ?;`,
+        [avatarUrl || null, now, patientId]
+      );
+      await enqueueOutboxMutation(tx, {
+        entityTable: 'patients',
+        entityId: patientId,
+        operation: 'upsert',
+        payload: {
+          id: patientId,
+          avatar_url: avatarUrl || null,
+          client_updated_at: now,
+        },
+        dependencyTier: 2,
+      });
+      await insertAuditLogTx(
+        tx,
+        {
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          facilityId: actor.facilityId,
+          actionType: avatarUrl ? 'UPDATE_PATIENT_AVATAR' : 'REMOVE_PATIENT_AVATAR',
+          entityTable: 'patients',
+          entityId: patientId,
+          summary: `${actor.actorName} ${avatarUrl ? 'updated' : 'removed'} profile photo for patient ${patientId}`,
+        },
+        true
+      );
+    });
   },
 
   async updatePatientNin(

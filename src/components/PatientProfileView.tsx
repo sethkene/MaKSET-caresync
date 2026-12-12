@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Baby,
   Calendar,
+  Camera,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -45,16 +46,9 @@ import {
   maskNin,
   normalizeNin,
 } from '../utils/patientIdentity';
-
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join('')
-    .toUpperCase();
-}
+import { parseEncounterAttachments } from '../utils/diagnosticAttachments';
+import { AvatarBadge, AvatarPickerModal } from './AvatarPickerModal';
+import { ScanAttachmentStrip } from './ScanAttachmentComponents';
 
 export const EncounterCard: React.FC<{
   encounter: Encounter;
@@ -173,6 +167,19 @@ export const EncounterCard: React.FC<{
         )}
       </div>
 
+      {(() => {
+        const attachments = parseEncounterAttachments(encounter.extra);
+        if (attachments.length === 0) return null;
+        return (
+          <div className="mt-2.5 pt-2 border-t border-[#EBF1ED] dark:border-[#24352B]">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-[#0B5D34] dark:text-[#39C27A] mb-1">
+              Scan &amp; Lab Photos ({attachments.length}) — tap to view
+            </div>
+            <ScanAttachmentStrip attachments={attachments} compact />
+          </div>
+        );
+      })()}
+
       <div className="mt-3 flex items-center justify-between gap-3 border-t border-[#EBF1ED] dark:border-[#24352B] pt-2.5 text-xs text-[#6B7C72] dark:text-[#84998D]">
         <span>Recorded by {encounter.recordedBy}</span>
         {encounter.status === 'open' && onContinue && (
@@ -209,6 +216,7 @@ interface PatientProfileViewProps {
   }>;
   onOpenRemoteMatchedPatient?: (match: NinConflictMatch) => Promise<void> | void;
   onOpenLocalPatient?: (patientId: string) => void;
+  onUpdatePatientAvatar?: (patientId: string, avatarUrl: string | null) => void;
 }
 
 export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
@@ -223,12 +231,14 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
   onCheckNinConflict,
   onOpenRemoteMatchedPatient,
   onOpenLocalPatient,
+  onUpdatePatientAvatar,
 }) => {
   const [showFullNin, setShowFullNin] = useState(false);
   const [editingNin, setEditingNin] = useState(false);
   const [ninInput, setNinInput] = useState('');
   const [checkingNin, setCheckingNin] = useState(false);
   const [savingNin, setSavingNin] = useState(false);
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
   const [ninConflict, setNinConflict] = useState<{
     source?: 'local' | 'cloud';
     match: NinConflictMatch | null;
@@ -314,8 +324,24 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
       <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
         <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
           <div className="flex items-center gap-4 min-w-0">
-            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] font-display text-lg font-bold text-[#0B5D34] dark:text-[#39C27A]">
-              {getInitials(patient.name)}
+            <div className="relative shrink-0">
+              <AvatarBadge
+                name={patient.name}
+                avatarUrl={patient.avatarUrl}
+                size="lg"
+                className="border-2 border-[#0B5D34]/20"
+              />
+              {onUpdatePatientAvatar && (
+                <button
+                  type="button"
+                  onClick={() => setPhotoModalOpen(true)}
+                  aria-label={patient.avatarUrl ? 'Edit patient photo' : 'Add patient photo'}
+                  title={patient.avatarUrl ? 'Edit patient photo' : 'Add patient photo'}
+                  className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full bg-[#0B5D34] text-white shadow hover:bg-[#094D2B]"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
             <div className="min-w-0">
               <h2 className="font-display text-xl font-bold text-[#13221A] dark:text-[#EAF2ED]">
@@ -359,6 +385,16 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
                   >
                     <Pencil className="h-3 w-3" />
                     {patient.nin ? 'Update NIN' : 'Add NIN'}
+                  </button>
+                )}
+                {onUpdatePatientAvatar && (
+                  <button
+                    type="button"
+                    onClick={() => setPhotoModalOpen(true)}
+                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[#D9E3DD] dark:border-[#26382E] px-2.5 py-0.5 text-[11px] font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326]"
+                  >
+                    <Camera className="h-3 w-3" />
+                    {patient.avatarUrl ? 'Edit Photo' : 'Add Photo'}
                   </button>
                 )}
                 {state.ninGateEnabled && (
@@ -761,6 +797,19 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
             </p>
           </div>
         </div>
+      )}
+
+      {onUpdatePatientAvatar && (
+        <AvatarPickerModal
+          open={photoModalOpen}
+          title={patient.avatarUrl ? 'Edit Patient Photo' : 'Add Patient Photo'}
+          subtitle={`Update profile photo for ${patient.name} (ID ${getDisplayPatientId(patient)}).`}
+          subjectName={patient.name}
+          currentAvatarUrl={patient.avatarUrl}
+          defaultFacingMode="environment"
+          onSave={(url) => onUpdatePatientAvatar(patient.id, url)}
+          onClose={() => setPhotoModalOpen(false)}
+        />
       )}
     </div>
   );

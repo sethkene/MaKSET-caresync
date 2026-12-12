@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Building2,
+  Camera,
   ChevronLeft,
   ClipboardList,
   FileBarChart2,
@@ -11,6 +12,7 @@ import {
   Globe2,
   Home,
   LayoutDashboard,
+  Lock,
   LogOut,
   MapPin,
   Menu,
@@ -38,6 +40,8 @@ import {
   getStateById,
 } from '../utils/adminSelectors';
 import { getTaskCenterAccess } from '../utils/taskAccess';
+import { AvatarBadge, AvatarPickerModal } from './AvatarPickerModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AppShellProps {
   state: CareSyncState;
@@ -54,6 +58,9 @@ interface AppShellProps {
   onToggleMute: () => void;
   onToggleNinGate: () => void;
   onToggleDark: () => void;
+  onUpdateMyAvatar?: (avatarUrl: string | null) => void;
+  needsCloudReconnect?: boolean;
+  onOpenCloudReconnect?: () => void;
   onLogout: () => void;
   onToast: (msg: string) => void;
   children: React.ReactNode;
@@ -74,22 +81,22 @@ export const AppShell: React.FC<AppShellProps> = ({
   onToggleMute,
   onToggleNinGate,
   onToggleDark,
+  onUpdateMyAvatar,
+  needsCloudReconnect = false,
+  onOpenCloudReconnect,
   onLogout,
   onToast,
   children,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
-
-  const initials = state.staffName
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join('')
-    .toUpperCase();
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
 
   const isAdmin = isAdminRole(state.position);
   const adminAccount = getActiveAdminAccount(state);
+  const activeAvatarUrl =
+    state.staffAvatarUrl ||
+    state.staffList.find((s) => s.id === state.staffId)?.avatarUrl ||
+    adminAccount?.avatarUrl;
 
   const adminScopeText = (() => {
     if (state.position === 'supreme_admin') return 'National System Governance';
@@ -350,8 +357,24 @@ export const AppShell: React.FC<AppShellProps> = ({
     <div className="flex h-full flex-col bg-white dark:bg-[#15221B]">
       <div className="bg-[#0B5D34] p-5 text-white">
         <div className="flex items-start justify-between">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-base font-bold text-[#0B5D34]">
-            {initials || 'MK'}
+          <div className="relative">
+            <AvatarBadge
+              name={state.staffName || 'MK'}
+              avatarUrl={activeAvatarUrl}
+              size="lg"
+              className="border-2 border-white/85 bg-white text-[#0B5D34]"
+            />
+            {onUpdateMyAvatar && (
+              <button
+                type="button"
+                onClick={() => setAvatarModalOpen(true)}
+                aria-label={activeAvatarUrl ? 'Edit my photo' : 'Add my photo'}
+                title={activeAvatarUrl ? 'Edit my photo' : 'Add my photo'}
+                className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full bg-white text-[#0B5D34] shadow-md hover:bg-emerald-50"
+              >
+                <Camera className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -368,19 +391,31 @@ export const AppShell: React.FC<AppShellProps> = ({
         <div className="text-xs text-emerald-100/85 font-mono-tabular">
           ID: {state.staffId}
         </div>
-        {state.position === 'supreme_admin' && (
-          <button
-            type="button"
-            onClick={() => {
-              setDrawerOpen(false);
-              onNavigate('admin_profile', true);
-            }}
-            className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25 transition"
-          >
-            <UserCog className="h-3.5 w-3.5" />
-            <span>Open Supreme Profile</span>
-          </button>
-        )}
+        <div className="mt-2.5 flex flex-wrap gap-2">
+          {onUpdateMyAvatar && (
+            <button
+              type="button"
+              onClick={() => setAvatarModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25 transition"
+            >
+              <Camera className="h-3.5 w-3.5" />
+              <span>{activeAvatarUrl ? 'Edit My Photo' : 'Add My Photo'}</span>
+            </button>
+          )}
+          {state.position === 'supreme_admin' && (
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerOpen(false);
+                onNavigate('admin_profile', true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25 transition"
+            >
+              <UserCog className="h-3.5 w-3.5" />
+              <span>Open Supreme Profile</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
@@ -556,6 +591,8 @@ export const AppShell: React.FC<AppShellProps> = ({
             </span>
           </button>
 
+          <PWAInstallButton variant="drawer" />
+
           {!isAdmin && (
             <button
               type="button"
@@ -645,28 +682,38 @@ export const AppShell: React.FC<AppShellProps> = ({
                   title={
                     state.offline
                       ? 'Offline — records queue locally and sync automatically when online'
-                      : 'Online — automatic cloud sync active'
+                      : needsCloudReconnect
+                        ? 'Online — verify your password to resume automatic cloud sync'
+                        : 'Online — automatic cloud sync active'
                   }
                   className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                    state.offline
+                    state.offline || needsCloudReconnect
                       ? 'bg-[#FFF3D6] text-[#8A5A00]'
                       : 'bg-[#1D7F4C] text-white border border-white/20'
                   }`}
                 >
                   {state.offline ? (
                     <WifiOff className="h-3.5 w-3.5 shrink-0" />
+                  ) : needsCloudReconnect ? (
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
                   ) : (
                     <Wifi className="h-3.5 w-3.5 shrink-0" />
                   )}
                   <span className="hidden sm:inline">
                     {state.offline
                       ? `Offline (${state.pendingCount} pending)`
-                      : state.pendingCount > 0
-                        ? `Online · Syncing (${state.pendingCount})`
-                        : 'Online · Synced'}
+                      : needsCloudReconnect
+                        ? `Verify to sync (${state.pendingCount})`
+                        : state.pendingCount > 0
+                          ? `Online · Syncing (${state.pendingCount})`
+                          : 'Online · Synced'}
                   </span>
                   <span className="sm:hidden">
-                    {state.offline ? 'Offline' : 'Online'}
+                    {state.offline
+                      ? 'Offline'
+                      : needsCloudReconnect
+                        ? 'Reconnect'
+                        : 'Online'}
                   </span>
                 </div>
               )}
@@ -690,7 +737,30 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </header>
 
-        {!isAdmin && currentScreen === 'home' && (
+        {!state.offline && needsCloudReconnect && onOpenCloudReconnect && (
+          <div className="w-full border-b border-amber-300 bg-[#FFF3D6] px-4 py-2 text-xs text-[#7A5100] dark:border-amber-800/70 dark:bg-[#2F250D] dark:text-amber-200">
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="h-4 w-4 shrink-0" />
+                <span className="font-medium">
+                  <strong>Internet restored</strong> — verify your password to unlock automatic cloud sync
+                  {state.pendingCount > 0
+                    ? ` (${state.pendingCount} pending record${state.pendingCount > 1 ? 's' : ''} waiting).`
+                    : '.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenCloudReconnect}
+                className="min-h-[34px] rounded-lg bg-[#0B5D34] px-3.5 text-xs font-bold text-white hover:bg-[#094D2B] shrink-0"
+              >
+                Verify &amp; Resume Auto-Sync
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!isAdmin && currentScreen === 'home' && !needsCloudReconnect && (
           <div
             className={`w-full border-b px-4 py-1.5 text-xs font-medium ${
               state.offline
@@ -783,6 +853,19 @@ export const AppShell: React.FC<AppShellProps> = ({
         >
           {toastMessage}
         </div>
+      )}
+
+      {onUpdateMyAvatar && (
+        <AvatarPickerModal
+          open={avatarModalOpen}
+          title={activeAvatarUrl ? 'Edit My Profile Photo' : 'Add My Profile Photo'}
+          subtitle={`Signed in as ${state.staffName} (${ROLE_LABELS[state.position] || 'Staff'})`}
+          subjectName={state.staffName || 'Staff'}
+          currentAvatarUrl={activeAvatarUrl}
+          defaultFacingMode="user"
+          onSave={(url) => onUpdateMyAvatar(url)}
+          onClose={() => setAvatarModalOpen(false)}
+        />
       )}
     </div>
   );

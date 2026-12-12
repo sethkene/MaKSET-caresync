@@ -1,13 +1,20 @@
 import React, { useState } from 'react';
 import {
   ArrowLeftRight,
+  Camera,
   Clock,
   Eye,
   FlaskConical,
   Pill,
 } from 'lucide-react';
-import { CareSyncState, MedicationOrder } from '../types/caresync';
+import { getInvestigationMeta } from '../data/labInvestigations';
+import {
+  CareSyncState,
+  DiagnosticAttachment,
+  MedicationOrder,
+} from '../types/caresync';
 import { getTaskCenterAccess } from '../utils/taskAccess';
+import { ScanAttachmentStrip, ScanCaptureModal } from './ScanAttachmentComponents';
 
 interface TasksViewProps {
   state: CareSyncState;
@@ -170,7 +177,8 @@ interface TaskDetailViewProps {
   patientName: string;
   items: string[];
   medicationOrders?: MedicationOrder[];
-  onSubmit: (entries: string[]) => void;
+  recordedBy?: string;
+  onSubmit: (entries: string[], attachments?: DiagnosticAttachment[]) => void;
   onToast: (msg: string) => void;
 }
 
@@ -179,34 +187,51 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
   patientName,
   items,
   medicationOrders,
+  recordedBy,
   onSubmit,
   onToast,
 }) => {
   const isLab = kind === 'lab';
   const [statuses, setStatuses] = useState<Record<number, string>>({});
   const [comments, setComments] = useState<Record<number, string>>({});
+  const [attachmentsByIdx, setAttachmentsByIdx] = useState<
+    Record<number, DiagnosticAttachment[]>
+  >({});
+  const [captureIdx, setCaptureIdx] = useState<number | null>(null);
 
-  const options = isLab
-    ? ['Negative', 'Positive']
-    : ['Fully dispensed', 'Partially dispensed', 'Not available'];
+  const pharmOptions = ['Fully dispensed', 'Partially dispensed', 'Not available'];
 
   const handleComplete = () => {
     const out: string[] = [];
+    const allAttachments: DiagnosticAttachment[] = [];
     for (let i = 0; i < items.length; i += 1) {
       const st = statuses[i] || '';
       const val = (comments[i] || '').trim();
-      if (!st && !(isLab && val)) {
-        onToast(isLab ? 'Enter a result for every test' : 'Set a status for every medicine');
+      const itemAttachments = attachmentsByIdx[i] || [];
+      if (!st && !(isLab && (val || itemAttachments.length > 0))) {
+        onToast(
+          isLab
+            ? `Enter a result or attach a scan for ${items[i]}`
+            : 'Set a status for every medicine'
+        );
         return;
       }
       if (isLab) {
-        out.push(`${items[i]}: ${st || 'Recorded'}${val ? ` (${val})` : ''}`);
+        const photoSuffix =
+          itemAttachments.length > 0
+            ? ` [${itemAttachments.length} scan photo${itemAttachments.length > 1 ? 's' : ''}]`
+            : '';
+        out.push(`${items[i]}: ${st || 'Recorded'}${val ? ` (${val})` : ''}${photoSuffix}`);
+        allAttachments.push(...itemAttachments);
       } else {
         out.push(`${items[i]}: ${st}`);
       }
     }
-    onSubmit(out);
+    onSubmit(out, isLab ? allAttachments : undefined);
   };
+
+  const isAlertStatus = (opt: string) =>
+    /Positive|Abnormal|High|Low|Elevated|Follow-up|Significant/i.test(opt);
 
   return (
     <div className="space-y-4 max-w-2xl">
@@ -216,15 +241,31 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
 
       {items.map((item, idx) => {
         const order = !isLab ? medicationOrders?.[idx] : undefined;
+        const meta = isLab ? getInvestigationMeta(item) : undefined;
+        const options = isLab
+          ? meta?.quickStatuses || ['Negative', 'Positive', 'Normal', 'Abnormal']
+          : pharmOptions;
+        const itemAttachments = attachmentsByIdx[idx] || [];
+        const useTextarea =
+          isLab && (meta?.resultMode === 'imaging' || meta?.resultMode === 'descriptive');
+
         return (
           <div
             key={`${item}-${idx}`}
             className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-display text-base font-bold">
-                {order ? order.drugName : item}
+              <div className="font-display text-base font-bold flex items-center gap-2">
+                {meta?.isImaging && (
+                  <Camera className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
+                )}
+                <span>{order ? order.drugName : item}</span>
               </div>
+              {meta?.isImaging && (
+                <span className="rounded-md bg-[#E6F3EC] dark:bg-[#1B3326] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#0B5D34] dark:text-[#7CE0AC]">
+                  Imaging &amp; Scan
+                </span>
+              )}
               {order && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {order.recipient === 'newborn' && (
@@ -244,6 +285,7 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
                 </div>
               )}
             </div>
+
             {order && order.source === 'manual' && (
               <div className="grid grid-cols-1 gap-1.5 rounded-xl border border-[#E3ECE6] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] p-3 text-xs text-[#5D6E64] dark:text-[#98AEA1] sm:grid-cols-2">
                 {order.strength && (
@@ -290,47 +332,133 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
                 )}
               </div>
             )}
-            <div className="text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
-              {isLab ? 'Result' : 'Dispensing Status'}
-            </div>
-          <div className="flex flex-wrap gap-2">
-            {options.map((opt) => (
-              <button
-                key={opt}
-                type="button"
-                onClick={() => setStatuses((prev) => ({ ...prev, [idx]: opt }))}
-                className={`min-h-[42px] rounded-xl border px-4 text-xs font-semibold transition ${
-                  statuses[idx] === opt
-                    ? opt === 'Positive'
-                      ? 'border-[#C62828] bg-[#C62828] text-white'
-                      : 'border-[#0B5D34] bg-[#0B5D34] text-white'
-                    : 'border-[#D9E3DD] dark:border-[#26382E]'
-                }`}
-              >
-                {opt}
-              </button>
-            ))}
-          </div>
 
-          {isLab && (
-            <input
-              type="text"
-              value={comments[idx] || ''}
-              onChange={(e) => setComments((prev) => ({ ...prev, [idx]: e.target.value }))}
-              placeholder="Value or comment (e.g. Hb 10.8 g/dL)"
-              className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 text-sm"
-            />
-          )}
+            <div className="text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+              {isLab
+                ? meta?.isImaging
+                  ? 'Scan Impression / Status'
+                  : 'Result Status'
+                : 'Dispensing Status'}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {options.map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setStatuses((prev) => ({ ...prev, [idx]: opt }))}
+                  className={`min-h-[42px] rounded-xl border px-4 text-xs font-semibold transition ${
+                    statuses[idx] === opt
+                      ? isLab && isAlertStatus(opt)
+                        ? 'border-[#C62828] bg-[#C62828] text-white'
+                        : 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                      : 'border-[#D9E3DD] dark:border-[#26382E]'
+                  }`}
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+
+            {isLab && (
+              <>
+                {useTextarea ? (
+                  <textarea
+                    rows={2}
+                    value={comments[idx] || ''}
+                    onChange={(e) =>
+                      setComments((prev) => ({ ...prev, [idx]: e.target.value }))
+                    }
+                    placeholder={meta?.placeholder || 'Enter findings or report details…'}
+                    className="w-full rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] p-3 text-sm outline-none focus:border-[#0B5D34]"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    value={comments[idx] || ''}
+                    onChange={(e) =>
+                      setComments((prev) => ({ ...prev, [idx]: e.target.value }))
+                    }
+                    placeholder={
+                      meta?.placeholder || 'Value or comment (e.g. Hb 10.8 g/dL)'
+                    }
+                    className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+                  />
+                )}
+
+                {/* Scan / Result Image Upload Strip */}
+                <div className="pt-1 border-t border-[#EBF1ED] dark:border-[#24352B] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                      {meta?.isImaging
+                        ? 'Attach scan image (ultrasound screen, X-ray film, or ECG printout)'
+                        : 'Optional: attach photo of lab slip or analyser printout'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCaptureIdx(idx)}
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition ${
+                        meta?.isImaging
+                          ? 'bg-[#E6F3EC] dark:bg-[#1B3326] border border-[#0B5D34]/40 text-[#0B5D34] dark:text-[#7CE0AC] hover:bg-[#D5ECE0]'
+                          : 'border border-[#D9E3DD] dark:border-[#26382E] text-[#394A40] dark:text-[#C8DAD0] hover:border-[#0B5D34]'
+                      }`}
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      {itemAttachments.length > 0
+                        ? `Add Another Photo (${itemAttachments.length})`
+                        : meta?.isImaging
+                          ? 'Attach Scan Photo'
+                          : 'Attach Result Photo'}
+                    </button>
+                  </div>
+
+                  {itemAttachments.length > 0 && (
+                    <ScanAttachmentStrip
+                      attachments={itemAttachments}
+                      editable
+                      compact
+                      onRemove={(attId) =>
+                        setAttachmentsByIdx((prev) => ({
+                          ...prev,
+                          [idx]: (prev[idx] || []).filter((a) => a.id !== attId),
+                        }))
+                      }
+                    />
+                  )}
+                </div>
+              </>
+            )}
           </div>
         );
       })}
+
+      <ScanCaptureModal
+        open={captureIdx !== null}
+        title={
+          captureIdx !== null
+            ? `Attach Photo — ${items[captureIdx] || 'Investigation'}`
+            : 'Attach Scan / Result Photo'
+        }
+        subtitle="Take a clear photo of the scan screen, film, or printed result slip, or upload an image from this device."
+        defaultLabel={captureIdx !== null ? items[captureIdx] || 'Lab Scan' : 'Lab Scan'}
+        source="lab"
+        recordedBy={recordedBy}
+        onAttach={(att) => {
+          if (captureIdx === null) return;
+          setAttachmentsByIdx((prev) => ({
+            ...prev,
+            [captureIdx]: [...(prev[captureIdx] || []), att],
+          }));
+          onToast(`Photo attached to ${items[captureIdx]}.`);
+        }}
+        onClose={() => setCaptureIdx(null)}
+      />
 
       <button
         type="button"
         onClick={handleComplete}
         className="w-full sm:w-auto min-h-[48px] rounded-xl bg-[#0B5D34] px-8 py-3 text-sm font-bold text-white hover:bg-[#094D2B]"
       >
-        {isLab ? 'Send results to clinician' : 'Complete dispensing'}
+        {isLab ? 'Send results & scans to clinician' : 'Complete dispensing'}
       </button>
     </div>
   );

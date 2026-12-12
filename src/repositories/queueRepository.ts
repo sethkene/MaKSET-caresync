@@ -1,10 +1,12 @@
 import { sqliteClient, type SqliteDbExecutor } from '../db/sqliteClient';
 import type {
+  DiagnosticAttachment,
   LabTask,
   MedicationOrder,
   NotificationItem,
   PharmacyTask,
 } from '../types/caresync';
+import { mergeEncounterAttachments } from '../utils/diagnosticAttachments';
 import { generatePatientUuid } from '../utils/patientIdentity';
 import { insertAuditLogTx } from './auditRepository';
 import { enqueueOutboxMutation } from './outboxRepository';
@@ -197,8 +199,9 @@ export const queueRepository = {
 
   async completeLabOrder(
     orderId: string,
-    results: { testName: string; resultStatus: 'Negative' | 'Positive' | 'Recorded'; resultValue?: string }[],
-    actor: { actorId?: string; actorName: string; displayTime: string }
+    results: { testName: string; resultStatus: string; resultValue?: string }[],
+    actor: { actorId?: string; actorName: string; displayTime: string },
+    attachments: DiagnosticAttachment[] = []
   ): Promise<void> {
     const now = new Date().toISOString();
 
@@ -244,19 +247,35 @@ export const queueRepository = {
       );
 
       if (encounterId) {
-        const encRows = await tx.query<{ results_json: string; sync_version: number }>(
-          `SELECT results_json, sync_version FROM encounters WHERE id = ? LIMIT 1;`,
+        const encRows = await tx.query<{
+          results_json: string;
+          clinical_details_json: string;
+          sync_version: number;
+        }>(
+          `SELECT results_json, clinical_details_json, sync_version FROM encounters WHERE id = ? LIMIT 1;`,
           [encounterId]
         );
         if (encRows.length > 0) {
           const existingResults = JSON.parse(String(encRows[0].results_json || '[]')) as string[];
           const mergedResults = [...existingResults, ...summaryLines];
+          const existingExtra = JSON.parse(
+            String(encRows[0].clinical_details_json || '{}')
+          ) as Record<string, string>;
+          const mergedExtra =
+            attachments.length > 0
+              ? mergeEncounterAttachments(existingExtra, attachments)
+              : existingExtra;
           await tx.run(
             `UPDATE encounters
-               SET results_json = ?, synced = 0, client_updated_at = ?, sync_version = ?
+               SET results_json = ?,
+                   clinical_details_json = ?,
+                   synced = 0,
+                   client_updated_at = ?,
+                   sync_version = ?
              WHERE id = ?;`,
             [
               JSON.stringify(mergedResults),
+              JSON.stringify(mergedExtra),
               now,
               Number(encRows[0].sync_version ?? 1) + 1,
               encounterId,

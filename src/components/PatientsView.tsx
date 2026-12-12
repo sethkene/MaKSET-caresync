@@ -1,12 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
+  Camera,
   CheckCircle2,
+  Clock,
   Fingerprint,
+  Globe,
   Loader2,
+  Pencil,
   QrCode,
   Search,
   ShieldAlert,
+  Trash2,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -15,7 +21,10 @@ import {
   NIGERIA_LGAS,
   NIGERIA_STATES,
 } from '../data/nigeriaGeoData';
-import type { NinConflictMatch } from '../services/cloudSyncService';
+import type {
+  CrossFacilityPatientMatch,
+  NinConflictMatch,
+} from '../services/cloudSyncService';
 import {
   CareSyncState,
   FacilityConfig,
@@ -23,23 +32,38 @@ import {
   Patient,
   StateRecord,
 } from '../types/caresync';
+import { computePatientAgeInfo } from '../utils/clinicalEligibility';
 import {
   getDisplayPatientId,
   isValidNin,
   maskNin,
   normalizeNin,
 } from '../utils/patientIdentity';
+import { AvatarBadge, AvatarPickerModal } from './AvatarPickerModal';
 
 const CUSTOM_WARD_OPTION = '__custom__';
+const INACTIVE_THRESHOLD_DAYS = 20;
+const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join('')
-    .toUpperCase();
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function formatActivityLabel(
+  daysSince: number | null,
+  hasEncounter: boolean
+): string {
+  if (daysSince === null) return '';
+  if (hasEncounter) {
+    if (daysSince <= 0) return 'Visited today';
+    if (daysSince === 1) return 'Visited yesterday';
+    return `Last visit ${daysSince}d ago`;
+  }
+  if (daysSince <= 0) return 'Registered today';
+  if (daysSince === 1) return 'Registered yesterday';
+  return `Registered ${daysSince}d ago`;
 }
 
 interface PatientSearchViewProps {
@@ -48,6 +72,12 @@ interface PatientSearchViewProps {
   onQueryChange: (q: string) => void;
   onSelectPatient: (patientId: string) => void;
   onRegisterNew: () => void;
+  onSearchOtherFacilities?: (
+    query: string
+  ) => Promise<{ matches: CrossFacilityPatientMatch[]; checkedCloud: boolean }>;
+  onOpenRemoteCrossFacilityPatient?: (
+    match: CrossFacilityPatientMatch
+  ) => Promise<void> | void;
 }
 
 export const PatientSearchView: React.FC<PatientSearchViewProps> = ({
@@ -56,108 +86,509 @@ export const PatientSearchView: React.FC<PatientSearchViewProps> = ({
   onQueryChange,
   onSelectPatient,
   onRegisterNew,
+  onSearchOtherFacilities,
+  onOpenRemoteCrossFacilityPatient,
 }) => {
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [otherFacilitiesMode, setOtherFacilitiesMode] = useState(false);
+  const [remoteMatches, setRemoteMatches] = useState<CrossFacilityPatientMatch[]>([]);
+  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [checkedCloud, setCheckedCloud] = useState(false);
+  const [openingRemoteId, setOpeningRemoteId] = useState<string | null>(null);
 
-  const results = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return state.patients;
-    return state.patients.filter((p) =>
-      `${p.name} ${p.shortId || ''} ${p.id} ${p.nin || ''} ${p.phone || ''}`
-        .toLowerCase()
-        .includes(q)
+  const activeFacilityId = state.facilityConfig.facilityId;
+  const activeFacilityName =
+    state.facilityConfig.name || state.activeFacility || 'This Facility';
+
+  const facilityNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of state.facilities) {
+      map.set(f.id, f.name);
+    }
+    return map;
+  }, [state.facilities]);
+
+  // Option A: Default facility list shows ONLY patients registered at this facility
+  // (plus legacy records without an origin facilityId).
+  const facilityPatients = useMemo(() => {
+    if (!activeFacilityId) return state.patients;
+    return state.patients.filter(
+      (p) => !p.facilityId || p.facilityId === activeFacilityId
     );
-  }, [query, state.patients]);
+  }, [activeFacilityId, state.patients]);
+
+  const localOtherFacilityPatients = useMemo(() => {
+    if (!activeFacilityId) return [];
+    return state.patients.filter(
+      (p) => Boolean(p.facilityId) && p.facilityId !== activeFacilityId
+    );
+  }, [activeFacilityId, state.patients]);
+
+  // Latest encounter timestamp per patient for smart 20-day recency sorting
+  const latestEncounterMsByPatient = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const enc of state.encounters) {
+      const ms = parseIsoMs(enc.occurredAt);
+      if (ms > (map.get(enc.patientId) || 0)) {
+        map.set(enc.patientId, ms);
+      }
+    }
+    return map;
+  }, [state.encounters]);
+
+  const { recentPatients, inactivePatients } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? facilityPatients.filter((p) =>
+          `${p.name} ${p.shortId || ''} ${p.id} ${p.nin || ''} ${p.phone || ''}`
+            .toLowerCase()
+            .includes(q)
+        )
+      : facilityPatients;
+
+    const nowMs = Date.now();
+    const enriched = filtered.map((patient, index) => {
+      const createdMs = parseIsoMs(patient.createdAt);
+      const latestEncMs = latestEncounterMsByPatient.get(patient.id) || 0;
+      const lastActivityMs = Math.max(createdMs, latestEncMs);
+      const hasEncounter = latestEncMs > 0 && latestEncMs >= createdMs;
+      const daysSince =
+        lastActivityMs > 0
+          ? Math.max(0, Math.floor((nowMs - lastActivityMs) / MS_PER_DAY))
+          : null;
+      const isInactive20Plus =
+        daysSince !== null && daysSince >= INACTIVE_THRESHOLD_DAYS;
+
+      return {
+        patient,
+        index,
+        lastActivityMs,
+        daysSince,
+        hasEncounter,
+        isInactive20Plus,
+        activityLabel: formatActivityLabel(daysSince, hasEncounter),
+      };
+    });
+
+    const recent = enriched
+      .filter((item) => !item.isInactive20Plus)
+      .sort((a, b) => {
+        if (b.lastActivityMs !== a.lastActivityMs) {
+          return b.lastActivityMs - a.lastActivityMs;
+        }
+        return b.index - a.index;
+      });
+
+    const inactive = enriched
+      .filter((item) => item.isInactive20Plus)
+      .sort((a, b) => {
+        // Most recently seen among inactive first, longest absent at the very bottom
+        if (b.lastActivityMs !== a.lastActivityMs) {
+          return b.lastActivityMs - a.lastActivityMs;
+        }
+        return b.index - a.index;
+      });
+
+    return { recentPatients: recent, inactivePatients: inactive };
+  }, [facilityPatients, latestEncounterMsByPatient, query]);
+
+  const totalFacilityMatches = recentPatients.length + inactivePatients.length;
+
+  // Cross-facility search (local cached other-facility patients + live Supabase cloud search)
+  useEffect(() => {
+    if (!otherFacilitiesMode) {
+      setRemoteMatches([]);
+      setSearchingRemote(false);
+      setCheckedCloud(false);
+      return;
+    }
+
+    const clean = query.trim();
+    if (clean.length < 2) {
+      setRemoteMatches([]);
+      setSearchingRemote(false);
+      setCheckedCloud(false);
+      return;
+    }
+
+    if (!onSearchOtherFacilities || state.offline) {
+      setRemoteMatches([]);
+      setSearchingRemote(false);
+      setCheckedCloud(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingRemote(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await onSearchOtherFacilities(clean);
+        if (!cancelled) {
+          setRemoteMatches(res.matches);
+          setCheckedCloud(res.checkedCloud);
+        }
+      } catch {
+        if (!cancelled) {
+          setRemoteMatches([]);
+          setCheckedCloud(false);
+        }
+      } finally {
+        if (!cancelled) setSearchingRemote(false);
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [otherFacilitiesMode, query, onSearchOtherFacilities, state.offline]);
+
+  const combinedOtherFacilityMatches = useMemo<CrossFacilityPatientMatch[]>(() => {
+    if (!otherFacilitiesMode) return [];
+    const q = query.trim().toLowerCase();
+    if (q.length < 2) return [];
+
+    const byId = new Map<string, CrossFacilityPatientMatch>();
+
+    for (const p of localOtherFacilityPatients) {
+      const hay = `${p.name} ${p.shortId || ''} ${p.id} ${p.nin || ''} ${p.phone || ''}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+      byId.set(p.id, {
+        id: p.id,
+        shortId: getDisplayPatientId(p),
+        fullName: p.name,
+        sex: p.sex,
+        ageLabel: computePatientAgeInfo(p).ageLabel,
+        dob: p.dob,
+        phone: p.phone,
+        originFacilityId: p.facilityId,
+        originFacilityName:
+          (p.facilityId && facilityNameById.get(p.facilityId)) ||
+          'Another MaKSET Facility',
+        createdAt: p.createdAt,
+        avatarUrl: p.avatarUrl,
+        source: 'local',
+      });
+    }
+
+    for (const remote of remoteMatches) {
+      if (!byId.has(remote.id)) {
+        byId.set(remote.id, remote);
+      }
+    }
+
+    return Array.from(byId.values());
+  }, [
+    facilityNameById,
+    localOtherFacilityPatients,
+    otherFacilitiesMode,
+    query,
+    remoteMatches,
+  ]);
+
+  const handleOpenCrossFacilityMatch = async (match: CrossFacilityPatientMatch) => {
+    if (match.source === 'local') {
+      onSelectPatient(match.id);
+      return;
+    }
+    if (!onOpenRemoteCrossFacilityPatient) return;
+    setOpeningRemoteId(match.id);
+    try {
+      await onOpenRemoteCrossFacilityPatient(match);
+    } finally {
+      setOpeningRemoteId(null);
+    }
+  };
+
+  const renderFacilityPatientRow = (item: {
+    patient: Patient;
+    activityLabel: string;
+    isInactive20Plus: boolean;
+  }) => {
+    const p = item.patient;
+    const liveAge = computePatientAgeInfo(p).ageLabel;
+    return (
+      <button
+        key={p.id}
+        type="button"
+        onClick={() => onSelectPatient(p.id)}
+        className={`flex w-full min-h-[70px] items-center justify-between gap-3 rounded-xl border p-3.5 text-left transition ${
+          item.isInactive20Plus
+            ? 'border-[#E6ECE8] dark:border-[#213127] bg-[#F7FAF8]/70 dark:bg-[#16231C]/75 hover:border-[#0B5D34] dark:hover:border-[#39C27A]'
+            : 'border-[#E3ECE6] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] hover:border-[#0B5D34] dark:hover:border-[#39C27A]'
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <AvatarBadge name={p.name} avatarUrl={p.avatarUrl} size="md" />
+          <div className="min-w-0">
+            <div className="truncate font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+              {p.name}
+            </div>
+            <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+              {p.sex} · {liveAge} ·{' '}
+              <span className="font-mono-tabular">
+                {state.ninGateEnabled
+                  ? `NIN ${maskNin(p.nin)} · ID ${getDisplayPatientId(p)}`
+                  : `ID ${getDisplayPatientId(p)}`}
+              </span>
+            </div>
+            {item.activityLabel && (
+              <div className="mt-0.5 flex items-center gap-1 text-[11px] text-[#6B7C72] dark:text-[#84998D]">
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>{item.activityLabel}</span>
+              </div>
+            )}
+          </div>
+        </div>
+        <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
+          Open ›
+        </span>
+      </button>
+    );
+  };
+
+  const qrPatients = facilityPatients.length > 0 ? facilityPatients : state.patients;
 
   return (
     <div className="space-y-5 max-w-4xl">
       <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5">
-        <div className="flex flex-col gap-3 sm:flex-row">
+        <div className="flex flex-col gap-2.5 sm:flex-row">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B7C72]" />
             <input
               type="text"
               value={query}
               onChange={(e) => onQueryChange(e.target.value)}
-              placeholder="Search by name, Patient ID, phone, or NIN"
+              placeholder={
+                otherFacilitiesMode
+                  ? 'Search other MaKSET facilities by name, ID, or phone…'
+                  : 'Search by name, Patient ID, phone, or NIN'
+              }
               className="w-full min-h-[46px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#F7FAF8] dark:bg-[#192820] pl-10 pr-4 text-sm outline-none focus:border-[#0B5D34] dark:focus:border-[#39C27A]"
             />
           </div>
-          <button
-            type="button"
-            onClick={() => setQrModalOpen(true)}
-            className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 py-2.5 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326] whitespace-nowrap shrink-0"
-          >
-            <QrCode className="h-4 w-4" />
-            Scan Patient QR
-          </button>
-        </div>
-
-        <div className="mt-4 flex items-center justify-between text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-          <span>
-            {query.trim()
-              ? `${results.length} matching ${results.length === 1 ? 'patient' : 'patients'} on this device`
-              : `Patients indexed on this device (${state.patients.length})`}
-          </span>
-          {query && (
+          <div className="flex gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => onQueryChange('')}
-              className="font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:underline"
+              onClick={() => setOtherFacilitiesMode((v) => !v)}
+              className={`inline-flex min-h-[46px] flex-1 sm:flex-initial items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition whitespace-nowrap ${
+                otherFacilitiesMode
+                  ? 'border-[#0B5D34] bg-[#0B5D34] text-white hover:bg-[#094D2B]'
+                  : 'border-[#D9E3DD] dark:border-[#2C4235] bg-[#F7FAF8] dark:bg-[#192820] text-[#13221A] dark:text-[#EAF2ED] hover:border-[#0B5D34] hover:text-[#0B5D34] dark:hover:border-[#39C27A] dark:hover:text-[#39C27A]'
+              }`}
+              title="Search patients registered at other MaKSET facilities"
             >
-              Clear search
+              <Globe className="h-4 w-4 shrink-0" />
+              {otherFacilitiesMode ? 'Other Facilities: ON' : 'Other Facilities'}
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => setQrModalOpen(true)}
+              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-3.5 py-2.5 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326] whitespace-nowrap shrink-0"
+            >
+              <QrCode className="h-4 w-4" />
+              <span className="hidden sm:inline">Scan QR</span>
+              <span className="sm:hidden">QR</span>
+            </button>
+          </div>
         </div>
 
-        <div className="mt-3 space-y-2.5">
-          {results.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[#CBD7CF] dark:border-[#2C4235] p-6 text-center">
-              <p className="text-sm font-medium text-[#5D6E64] dark:text-[#98AEA1]">
-                No matching patient record found on this device.
-              </p>
-              <button
-                type="button"
-                onClick={onRegisterNew}
-                className="mt-3 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-2 text-sm font-bold text-white hover:bg-[#094D2B]"
-              >
-                <UserPlus className="h-4 w-4" />
-                Register as New Patient
-              </button>
+        {/* Cross-facility mode banner */}
+        {otherFacilitiesMode ? (
+          <div className="mt-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-[#C6DED0] dark:border-[#264636] bg-[#E6F3EC]/70 dark:bg-[#152A1F] px-3.5 py-2.5 text-xs text-[#0B5D34] dark:text-[#7CE0AC]">
+            <div className="flex items-center gap-2">
+              <Building2 className="h-4 w-4 shrink-0" />
+              <span>
+                <strong>Cross-Facility Search:</strong> Searching patients registered at other MaKSET facilities
+                {state.offline ? ' (offline — cached records only)' : ''}.
+              </span>
             </div>
-          ) : (
-            results.map((p) => (
+            <button
+              type="button"
+              onClick={() => setOtherFacilitiesMode(false)}
+              className="font-bold underline underline-offset-2 whitespace-nowrap self-start sm:self-auto"
+            >
+              Back to {activeFacilityName}
+            </button>
+          </div>
+        ) : (
+          <div className="mt-4 flex items-center justify-between gap-2 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+            <span>
+              {query.trim()
+                ? `${totalFacilityMatches} matching ${
+                    totalFacilityMatches === 1 ? 'patient' : 'patients'
+                  } registered at ${activeFacilityName}`
+                : `${facilityPatients.length} ${
+                    facilityPatients.length === 1 ? 'patient' : 'patients'
+                  } registered at ${activeFacilityName} · Newest first`}
+            </span>
+            {query && (
               <button
-                key={p.id}
                 type="button"
-                onClick={() => onSelectPatient(p.id)}
-                className="flex w-full min-h-[68px] items-center justify-between gap-3 rounded-xl border border-[#E3ECE6] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] p-3.5 text-left hover:border-[#0B5D34] dark:hover:border-[#39C27A] transition"
+                onClick={() => onQueryChange('')}
+                className="font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:underline whitespace-nowrap"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-                    {getInitials(p.name)}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
-                      {p.name}
-                    </div>
-                    <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-                      {p.sex} · {p.age} ·{' '}
-                      <span className="font-mono-tabular">
-                        {state.ninGateEnabled
-                          ? `NIN ${maskNin(p.nin)} · ID ${getDisplayPatientId(p)}`
-                          : `ID ${getDisplayPatientId(p)}`}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0">
-                  Open ›
-                </span>
+                Clear search
               </button>
-            ))
-          )}
-        </div>
+            )}
+          </div>
+        )}
+
+        {/* List Results */}
+        {otherFacilitiesMode ? (
+          <div className="mt-3.5 space-y-2.5">
+            {query.trim().length < 2 ? (
+              <div className="rounded-xl border border-dashed border-[#CBD7CF] dark:border-[#2C4235] p-6 text-center">
+                <Globe className="mx-auto h-7 w-7 text-[#0B5D34]/60 dark:text-[#39C27A]/60" />
+                <p className="mt-2 text-sm font-semibold text-[#13221A] dark:text-[#EAF2ED]">
+                  Search patients from another MaKSET facility
+                </p>
+                <p className="mt-1 text-xs text-[#5D6E64] dark:text-[#98AEA1] max-w-md mx-auto">
+                  Enter at least 2 characters (patient name, Digital Health ID, phone number, or NIN) to look up visiting or referred patients from other facilities.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  <span>
+                    {searchingRemote
+                      ? 'Searching MaKSET network…'
+                      : `${combinedOtherFacilityMatches.length} cross-facility ${
+                          combinedOtherFacilityMatches.length === 1 ? 'match' : 'matches'
+                        }${checkedCloud ? ' (including cloud registry)' : ''}`}
+                  </span>
+                  {searchingRemote && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0B5D34]" />
+                  )}
+                </div>
+
+                {combinedOtherFacilityMatches.length === 0 && !searchingRemote ? (
+                  <div className="rounded-xl border border-dashed border-[#CBD7CF] dark:border-[#2C4235] p-6 text-center">
+                    <p className="text-sm font-medium text-[#5D6E64] dark:text-[#98AEA1]">
+                      No patients from other MaKSET facilities matched “{query.trim()}”.
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setOtherFacilitiesMode(false)}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#D9E3DD] dark:border-[#2C4235] px-3.5 py-2 text-xs font-semibold"
+                      >
+                        Return to This Facility
+                      </button>
+                      {state.activePermissions.patients && (
+                        <button
+                          type="button"
+                          onClick={onRegisterNew}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#0B5D34] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#094D2B]"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" />
+                          Register as New Patient
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  combinedOtherFacilityMatches.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={openingRemoteId === m.id}
+                      onClick={() => void handleOpenCrossFacilityMatch(m)}
+                      className="flex w-full min-h-[72px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] bg-[#FAFDFB] dark:bg-[#192820] p-3.5 text-left hover:border-[#0B5D34] dark:hover:border-[#39C27A] transition disabled:opacity-60"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <AvatarBadge
+                          name={m.fullName}
+                          avatarUrl={m.avatarUrl}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                            {m.fullName}
+                          </div>
+                          <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                            {m.sex} · {m.ageLabel || 'Age on file'} ·{' '}
+                            <span className="font-mono-tabular">ID {m.shortId}</span>
+                          </div>
+                          <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-[#E6F3EC] dark:bg-[#1B3326] px-2 py-0.5 text-[11px] font-semibold text-[#0B5D34] dark:text-[#7CE0AC]">
+                            <Building2 className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              Registered at {m.originFacilityName}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] whitespace-nowrap shrink-0 flex items-center gap-1">
+                        {openingRemoteId === m.id ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Loading…
+                          </>
+                        ) : (
+                          'Open ›'
+                        )}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="mt-3 space-y-2.5">
+            {totalFacilityMatches === 0 ? (
+              <div className="rounded-xl border border-dashed border-[#CBD7CF] dark:border-[#2C4235] p-6 text-center">
+                <p className="text-sm font-medium text-[#5D6E64] dark:text-[#98AEA1]">
+                  {query.trim()
+                    ? `No patient registered at ${activeFacilityName} matched “${query.trim()}”.`
+                    : `No patients registered at ${activeFacilityName} yet.`}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2.5">
+                  {query.trim().length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => setOtherFacilitiesMode(true)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 py-2 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326]"
+                    >
+                      <Globe className="h-4 w-4" />
+                      Search other MaKSET facilities for “{query.trim()}”
+                    </button>
+                  )}
+                  {state.activePermissions.patients && (
+                    <button
+                      type="button"
+                      onClick={onRegisterNew}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0B5D34] px-4 py-2 text-sm font-bold text-white hover:bg-[#094D2B]"
+                    >
+                      <UserPlus className="h-4 w-4" />
+                      Register as New Patient
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {recentPatients.map(renderFacilityPatientRow)}
+
+                {inactivePatients.length > 0 && (
+                  <div className="pt-3">
+                    <div className="mb-2.5 flex items-center gap-2 text-[11px] font-bold uppercase tracking-wide text-[#6B7C72] dark:text-[#84998D]">
+                      <div className="h-px flex-1 bg-[#DCE5DF] dark:bg-[#24352B]" />
+                      <span className="flex items-center gap-1 whitespace-nowrap">
+                        <Clock className="h-3.5 w-3.5" />
+                        Inactive · 20+ days since last encounter ({inactivePatients.length})
+                      </span>
+                      <div className="h-px flex-1 bg-[#DCE5DF] dark:bg-[#24352B]" />
+                    </div>
+                    <div className="space-y-2.5">
+                      {inactivePatients.map(renderFacilityPatientRow)}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {state.activePermissions.patients && (
@@ -189,7 +620,7 @@ export const PatientSearchView: React.FC<PatientSearchViewProps> = ({
               Point the device camera at a MaKSET patient card QR code, or select a sample QR card below to simulate scan:
             </p>
             <div className="mt-4 space-y-2">
-              {state.patients.slice(0, 4).map((p) => (
+              {qrPatients.slice(0, 4).map((p) => (
                 <button
                   key={p.id}
                   type="button"
@@ -197,15 +628,18 @@ export const PatientSearchView: React.FC<PatientSearchViewProps> = ({
                     setQrModalOpen(false);
                     onSelectPatient(p.id);
                   }}
-                  className="flex w-full min-h-[48px] items-center justify-between rounded-xl border border-[#D9E3DD] dark:border-[#24352B] px-3.5 py-2.5 text-left hover:border-[#0B5D34]"
+                  className="flex w-full min-h-[48px] items-center justify-between gap-3 rounded-xl border border-[#D9E3DD] dark:border-[#24352B] px-3.5 py-2.5 text-left hover:border-[#0B5D34]"
                 >
-                  <div>
-                    <div className="text-sm font-bold">{p.name}</div>
-                    <div className="text-xs font-mono-tabular text-[#5D6E64] dark:text-[#98AEA1]">
-                      QR Payload: ID {getDisplayPatientId(p)}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AvatarBadge name={p.name} avatarUrl={p.avatarUrl} size="sm" />
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-bold">{p.name}</div>
+                      <div className="text-xs font-mono-tabular text-[#5D6E64] dark:text-[#98AEA1]">
+                        QR Payload: ID {getDisplayPatientId(p)}
+                      </div>
                     </div>
                   </div>
-                  <QrCode className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A]" />
+                  <QrCode className="h-5 w-5 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
                 </button>
               ))}
             </div>
@@ -296,6 +730,8 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
   const [address, setAddress] = useState('');
   const [allergies, setAllergies] = useState('');
   const [bloodGroup, setBloodGroup] = useState('O+');
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(undefined);
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
 
   const stateLgas = useMemo(
     () => availableLgas.filter((l) => l.stateId === selectedStateId),
@@ -485,11 +921,74 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
       bloodGroup,
       nin: cleanNin || undefined,
       pin: pin.trim() || '1234',
+      avatarUrl,
+      createdAt: new Date().toISOString(),
     });
   };
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5 max-w-3xl">
+      {/* Patient Photo Capture Prompt */}
+      <div className="rounded-2xl border border-[#C6DED0] dark:border-[#264636] bg-[#FAFDFB] dark:bg-[#15221B] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="relative shrink-0">
+            <AvatarBadge
+              name={fullName || 'New Patient'}
+              avatarUrl={avatarUrl}
+              size="lg"
+              className="border-2 border-[#0B5D34]/25"
+            />
+            <button
+              type="button"
+              onClick={() => setPhotoModalOpen(true)}
+              aria-label={avatarUrl ? 'Edit patient photo' : 'Take patient photo'}
+              className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full bg-[#0B5D34] text-white shadow hover:bg-[#094D2B]"
+            >
+              <Camera className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="min-w-0">
+            <div className="font-display text-sm font-bold text-[#13221A] dark:text-[#EAF2ED]">
+              {avatarUrl ? 'Patient Photo Captured' : 'Take Patient Photo'}
+            </div>
+            <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1] mt-0.5">
+              {avatarUrl
+                ? 'Photo attached to this registration. You can retake or change it anytime.'
+                : 'Recommended during registration to help staff identify the patient on return visits.'}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPhotoModalOpen(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#0B5D34] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#094D2B] whitespace-nowrap"
+          >
+            {avatarUrl ? (
+              <>
+                <Pencil className="h-3.5 w-3.5" />
+                Edit Photo
+              </>
+            ) : (
+              <>
+                <Camera className="h-3.5 w-3.5" />
+                Take / Add Photo
+              </>
+            )}
+          </button>
+          {avatarUrl && (
+            <button
+              type="button"
+              onClick={() => setAvatarUrl(undefined)}
+              className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-red-200 dark:border-red-800/70 bg-red-50/70 dark:bg-red-950/30 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-100/70"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Remove
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-4">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
@@ -848,6 +1347,17 @@ export const RegisterPatientView: React.FC<RegisterPatientViewProps> = ({
       >
         {isSaving ? 'Checking & Saving…' : 'Save patient'}
       </button>
+
+      <AvatarPickerModal
+        open={photoModalOpen}
+        title="Patient Profile Photo"
+        subtitle="Capture a clear photo of the patient using the camera or upload an image."
+        subjectName={fullName || 'New Patient'}
+        currentAvatarUrl={avatarUrl}
+        defaultFacingMode="environment"
+        onSave={(url) => setAvatarUrl(url || undefined)}
+        onClose={() => setPhotoModalOpen(false)}
+      />
     </form>
   );
 };
@@ -892,9 +1402,7 @@ export const PatientVerifyView: React.FC<PatientVerifyViewProps> = ({
   return (
     <div className="space-y-5 max-w-2xl">
       <div className="flex items-center gap-3 rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4">
-        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#E6F3EC] dark:bg-[#1B3326] font-display font-bold text-[#0B5D34] dark:text-[#39C27A]">
-          {getInitials(patient.name)}
-        </div>
+        <AvatarBadge name={patient.name} avatarUrl={patient.avatarUrl} size="md" />
         <div>
           <div className="font-display text-base font-bold">{patient.name}</div>
           <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1] font-mono-tabular">

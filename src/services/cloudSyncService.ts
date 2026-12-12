@@ -526,12 +526,21 @@ async function pullScopedAnalyticsAndRegistryFromCloud(
         .is('deleted_at', null),
       supabase.from('facility_health_metrics').select('*'),
       supabase.from('surveillance_notifications').select('*'),
-      supabase
-        .from('user_accounts')
-        .select(
-          'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, created_at'
-        )
-        .is('deleted_at', null),
+      (async () => {
+        const withAvatar = await supabase
+          .from('user_accounts')
+          .select(
+            'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, avatar_url, created_at'
+          )
+          .is('deleted_at', null);
+        if (!withAvatar.error) return withAvatar;
+        return supabase
+          .from('user_accounts')
+          .select(
+            'id, auth_user_id, auth_login_email, staff_code, username, full_name, contact_email, role, status, assigned_state_id, assigned_lga_id, assigned_facility_id, facility_name, perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy, perm_referrals, perm_reports_dashboards, perm_manage_staff, invitation_status, invited_at, onboarding_completed_at, password_updated_at, must_change_password, created_at'
+          )
+          .is('deleted_at', null);
+      })(),
       supabase.from('system_settings').select('key, value_json, updated_at'),
       isClinical && profile.assigned_facility_id
         ? supabase
@@ -895,6 +904,10 @@ async function pullScopedAnalyticsAndRegistryFromCloud(
           : null,
         passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
         mustChangePassword: Boolean(row.must_change_password),
+        avatarUrl:
+          'avatar_url' in row && (row as Record<string, unknown>).avatar_url
+            ? String((row as Record<string, unknown>).avatar_url)
+            : null,
         createdAt: row.created_at ? String(row.created_at) : undefined,
       });
     } catch {
@@ -1161,6 +1174,25 @@ async function pushOutboxEntry(
     }
 
     case 'user_accounts_cache': {
+      if (payload.action === 'update_avatar') {
+        const avatarVal =
+          payload.avatar_url !== undefined && payload.avatar_url !== null
+            ? String(payload.avatar_url)
+            : null;
+        const { error: avatarErr } = await supabase
+          .from('user_accounts')
+          .update({ avatar_url: avatarVal })
+          .eq('id', entry.entityId);
+        if (avatarErr && !isMissingAvatarColumnError(avatarErr)) {
+          // Non-fatal if RLS/policy blocks cross-user avatar edit; only surface real network errors
+          const code = String((avatarErr as { code?: unknown }).code || '');
+          if (code !== '42501') {
+            throw avatarErr;
+          }
+        }
+        return;
+      }
+
       if (entry.operation === 'delete' || payload.action === 'delete_account') {
         const res = await syncStaffAccountProvisioning({
           action: 'delete_account',
@@ -1323,8 +1355,10 @@ async function pushOutboxEntry(
 
       const createdById = await resolveCloudUserId(row.created_by_id, profile.id);
 
+      const avatarUrlVal = row.avatar_url ? String(row.avatar_url) : null;
+
       if (!remotePatient) {
-        const { error: insErr } = await supabase.from('patients').insert({
+        const insertPayload: Record<string, unknown> = {
           id: String(row.id),
           legacy_patient_code: row.legacy_patient_code
             ? String(row.legacy_patient_code)
@@ -1344,6 +1378,7 @@ async function pushOutboxEntry(
           address: row.address ? String(row.address) : null,
           allergies: String(row.allergies ?? ''),
           blood_group: String(row.blood_group ?? 'Unknown'),
+          avatar_url: avatarUrlVal,
           id_verified: row.id_verified ? String(row.id_verified) : null,
           nin_verification_status: String(
             row.nin_verification_status || 'unverified'
@@ -1357,29 +1392,43 @@ async function pushOutboxEntry(
           idempotency_key: row.idempotency_key
             ? String(row.idempotency_key)
             : entry.idempotencyKey,
-        });
+        };
+        let { error: insErr } = await supabase.from('patients').insert(insertPayload);
+        if (insErr && isMissingAvatarColumnError(insErr)) {
+          delete insertPayload.avatar_url;
+          ({ error: insErr } = await supabase.from('patients').insert(insertPayload));
+        }
         if (insErr) throw insErr;
       } else {
-        const { error: updErr } = await supabase
+        const updatePayload: Record<string, unknown> = {
+          linked_mother_id: linkedMotherId,
+          full_name: String(row.full_name),
+          sex: String(row.sex),
+          age_label: String(row.age_label),
+          dob: row.dob ? String(row.dob) : null,
+          phone: row.phone ? String(row.phone) : null,
+          ward: row.ward ? String(row.ward) : null,
+          address: row.address ? String(row.address) : null,
+          allergies: String(row.allergies ?? ''),
+          blood_group: String(row.blood_group ?? 'Unknown'),
+          avatar_url: avatarUrlVal,
+          id_verified: row.id_verified ? String(row.id_verified) : null,
+          nin_verification_status: String(
+            row.nin_verification_status || 'unverified'
+          ),
+          client_updated_at: String(row.client_updated_at),
+        };
+        let { error: updErr } = await supabase
           .from('patients')
-          .update({
-            linked_mother_id: linkedMotherId,
-            full_name: String(row.full_name),
-            sex: String(row.sex),
-            age_label: String(row.age_label),
-            dob: row.dob ? String(row.dob) : null,
-            phone: row.phone ? String(row.phone) : null,
-            ward: row.ward ? String(row.ward) : null,
-            address: row.address ? String(row.address) : null,
-            allergies: String(row.allergies ?? ''),
-            blood_group: String(row.blood_group ?? 'Unknown'),
-            id_verified: row.id_verified ? String(row.id_verified) : null,
-            nin_verification_status: String(
-              row.nin_verification_status || 'unverified'
-            ),
-            client_updated_at: String(row.client_updated_at),
-          })
+          .update(updatePayload)
           .eq('id', entry.entityId);
+        if (updErr && isMissingAvatarColumnError(updErr)) {
+          delete updatePayload.avatar_url;
+          ({ error: updErr } = await supabase
+            .from('patients')
+            .update(updatePayload)
+            .eq('id', entry.entityId));
+        }
         if (updErr) throw updErr;
       }
 
@@ -1652,7 +1701,7 @@ async function pushOutboxEntry(
       if (entry.operation === 'status_transition' && order.encounter_id) {
         const encId = String(order.encounter_id);
         const encRows = await sqliteClient.query<Record<string, unknown>>(
-          `SELECT results_json, client_updated_at FROM encounters WHERE id = ? LIMIT 1;`,
+          `SELECT results_json, clinical_details_json, client_updated_at FROM encounters WHERE id = ? LIMIT 1;`,
           [encId]
         );
         if (encRows.length > 0) {
@@ -1668,6 +1717,10 @@ async function pushOutboxEntry(
                 results_json: parseJsonSafe<string[]>(
                   encRows[0].results_json,
                   []
+                ),
+                clinical_details_json: parseJsonSafe<Record<string, unknown>>(
+                  encRows[0].clinical_details_json,
+                  {}
                 ),
                 client_updated_at: String(encRows[0].client_updated_at),
               })
@@ -2854,10 +2907,10 @@ async function pullIncrementalChangesForProfile(
           `INSERT INTO patients (
             id, legacy_patient_code, short_id, short_id_status, origin_facility_id,
             linked_mother_id, full_name, sex, age_label, dob, phone, ward, address,
-            allergies, blood_group, id_verified, nin_verification_status,
+            allergies, blood_group, avatar_url, id_verified, nin_verification_status,
             created_by_id, created_at, client_updated_at, server_updated_at,
             sync_version, origin_device_id, idempotency_key, deleted_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             short_id = excluded.short_id,
             short_id_status = excluded.short_id_status,
@@ -2871,6 +2924,7 @@ async function pullIncrementalChangesForProfile(
             address = excluded.address,
             allergies = excluded.allergies,
             blood_group = excluded.blood_group,
+            avatar_url = COALESCE(excluded.avatar_url, patients.avatar_url),
             id_verified = excluded.id_verified,
             nin_verification_status = excluded.nin_verification_status,
             client_updated_at = excluded.client_updated_at,
@@ -2892,6 +2946,7 @@ async function pullIncrementalChangesForProfile(
             p.address ? String(p.address) : null,
             String(p.allergies ?? ''),
             String(p.blood_group ?? 'Unknown'),
+            p.avatar_url ? String(p.avatar_url) : null,
             p.id_verified ? String(p.id_verified) : null,
             String(p.nin_verification_status || 'unverified'),
             p.created_by_id ? String(p.created_by_id) : null,
@@ -3830,10 +3885,10 @@ export async function hydratePatientLongitudinalFromCloud(
         `INSERT INTO patients (
           id, legacy_patient_code, short_id, short_id_status, origin_facility_id,
           linked_mother_id, full_name, sex, age_label, dob, phone, ward, address,
-          allergies, blood_group, id_verified, nin_verification_status,
+          allergies, blood_group, avatar_url, id_verified, nin_verification_status,
           created_by_id, created_at, client_updated_at, server_updated_at,
           sync_version, origin_device_id, idempotency_key, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
           short_id = excluded.short_id,
           short_id_status = excluded.short_id_status,
@@ -3847,6 +3902,7 @@ export async function hydratePatientLongitudinalFromCloud(
           address = excluded.address,
           allergies = excluded.allergies,
           blood_group = excluded.blood_group,
+          avatar_url = COALESCE(excluded.avatar_url, patients.avatar_url),
           id_verified = excluded.id_verified,
           nin_verification_status = excluded.nin_verification_status,
           client_updated_at = excluded.client_updated_at,
@@ -3867,6 +3923,7 @@ export async function hydratePatientLongitudinalFromCloud(
           p.address ? String(p.address) : null,
           String(p.allergies ?? ''),
           String(p.blood_group ?? 'Unknown'),
+          p.avatar_url ? String(p.avatar_url) : null,
           p.id_verified ? String(p.id_verified) : null,
           String(p.nin_verification_status || 'unverified'),
           p.created_by_id ? String(p.created_by_id) : null,
@@ -4023,6 +4080,151 @@ export async function hydratePatientLongitudinalFromCloud(
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to load remote patient record.',
     };
+  }
+}
+
+export interface CrossFacilityPatientMatch {
+  id: string;
+  shortId: string;
+  fullName: string;
+  sex: string;
+  ageLabel: string;
+  dob?: string;
+  phone?: string;
+  originFacilityId?: string;
+  originFacilityName: string;
+  createdAt?: string;
+  avatarUrl?: string;
+  source: 'local' | 'cloud';
+}
+
+function isMissingAvatarColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code || '');
+  const msg = String((err as { message?: unknown }).message || '').toLowerCase();
+  return (
+    (code === '42703' || code === 'PGRST204' || msg.includes('column')) &&
+    msg.includes('avatar_url')
+  );
+}
+
+/**
+ * Searches Supabase for patients registered at OTHER MaKSET facilities by name,
+ * MaKSET Digital Health ID (short_id), or phone number.
+ */
+export async function searchCrossFacilityPatientsInCloud(
+  rawQuery: string,
+  excludeFacilityId?: string
+): Promise<{ matches: CrossFacilityPatientMatch[]; checkedCloud: boolean }> {
+  const clean = rawQuery.trim().replace(/[%_,()]/g, '');
+  if (clean.length < 2 || !isSupabaseConfigured || !supabase) {
+    return { matches: [], checkedCloud: false };
+  }
+
+  try {
+    const runSearch = async (includeAvatar: boolean) => {
+      let queryBuilder = supabase!
+        .from('patients')
+        .select(
+          includeAvatar
+            ? 'id, short_id, full_name, sex, age_label, dob, phone, origin_facility_id, created_at, avatar_url'
+            : 'id, short_id, full_name, sex, age_label, dob, phone, origin_facility_id, created_at'
+        )
+        .is('deleted_at', null)
+        .or(
+          `full_name.ilike.%${clean}%,short_id.ilike.%${clean}%,phone.ilike.%${clean}%`
+        )
+        .order('created_at', { ascending: false })
+        .limit(25);
+
+      if (excludeFacilityId) {
+        queryBuilder = queryBuilder.neq('origin_facility_id', excludeFacilityId);
+      }
+
+      return queryBuilder;
+    };
+
+    let { data, error } = await runSearch(true);
+    if (error && isMissingAvatarColumnError(error)) {
+      ({ data, error } = await runSearch(false));
+    }
+    if (error || !data) {
+      return { matches: [], checkedCloud: false };
+    }
+
+    const rows = data as unknown as Record<string, unknown>[];
+    const facIds = Array.from(
+      new Set(
+        rows
+          .map((r) => (r.origin_facility_id ? String(r.origin_facility_id) : ''))
+          .filter(Boolean)
+      )
+    );
+
+    const facNameMap = new Map<string, string>();
+    if (facIds.length > 0) {
+      const localFacs = await sqliteClient.query<{ id: string; name: string }>(
+        `SELECT id, name FROM facilities;`
+      );
+      for (const f of localFacs) {
+        facNameMap.set(String(f.id), String(f.name));
+      }
+      const missingFacIds = facIds.filter((fid) => !facNameMap.has(fid));
+      if (missingFacIds.length > 0) {
+        const { data: remoteFacs } = await supabase
+          .from('facilities')
+          .select('id, name')
+          .in('id', missingFacIds);
+        if (remoteFacs) {
+          for (const rf of remoteFacs as { id: string; name: string }[]) {
+            facNameMap.set(String(rf.id), String(rf.name));
+          }
+        }
+      }
+    }
+
+    const matches: CrossFacilityPatientMatch[] = rows.map((r) => {
+      const fid = r.origin_facility_id ? String(r.origin_facility_id) : undefined;
+      return {
+        id: String(r.id),
+        shortId: String(r.short_id || ''),
+        fullName: String(r.full_name || 'Unknown Patient'),
+        sex: String(r.sex || 'Unknown'),
+        ageLabel: String(r.age_label || ''),
+        dob: r.dob ? String(r.dob) : undefined,
+        phone: r.phone ? String(r.phone) : undefined,
+        originFacilityId: fid,
+        originFacilityName: (fid && facNameMap.get(fid)) || 'Another MaKSET Facility',
+        createdAt: r.created_at ? String(r.created_at) : undefined,
+        avatarUrl: r.avatar_url ? String(r.avatar_url) : undefined,
+        source: 'cloud',
+      };
+    });
+
+    return { matches, checkedCloud: true };
+  } catch {
+    return { matches: [], checkedCloud: false };
+  }
+}
+
+/**
+ * Best-effort non-blocking avatar update to Supabase. Silently ignores
+ * offline/schema errors (e.g., before optional avatar_url migration is applied)
+ * so local SQLite persistence and sync outbox are never disrupted.
+ */
+export async function trySyncAvatarToCloud(
+  table: 'patients' | 'user_accounts',
+  recordId: string,
+  avatarUrl: string | null
+): Promise<void> {
+  if (!isSupabaseConfigured || !supabase || !recordId) return;
+  try {
+    await supabase
+      .from(table)
+      .update({ avatar_url: avatarUrl || null })
+      .eq('id', recordId);
+  } catch {
+    // Non-blocking best-effort sync
   }
 }
 
@@ -4268,11 +4470,20 @@ async function runSyncOnce(options: SyncRunOptions): Promise<CloudSyncResult> {
       case 'share_logs':
         return isClinical && (profile.perm_patients || profile.perm_clinical_encounters);
       case 'user_accounts':
+      case 'user_accounts_cache': {
+        const parsedPayload = parseJsonSafe<Record<string, unknown>>(
+          entry.payloadJson,
+          {}
+        );
+        if (parsedPayload.action === 'update_avatar') {
+          return entry.entityId === profile.id;
+        }
         return (
           role === 'supreme_admin' ||
           role === 'facility_admin' ||
           (isClinical && (role === 'oc' || profile.perm_manage_staff))
         );
+      }
       case 'facilities':
       case 'states':
       case 'lgas':

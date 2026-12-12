@@ -32,6 +32,7 @@ function mapEncounterRow(row: Record<string, unknown>): Encounter {
     facilityId: String(row.facility_id),
     type: row.encounter_type as Encounter['type'],
     time: String(row.display_time),
+    occurredAt: row.occurred_at ? String(row.occurred_at) : undefined,
     recordedBy: String(row.recorded_by_name),
     complaint: String(row.complaint ?? ''),
     labs: JSON.parse(labsRaw) as string[],
@@ -400,7 +401,7 @@ export const encounterRepository = {
       );
 
       return {
-        encounter: { ...encounter, facilityId: options.facilityId, synced: false },
+        encounter: { ...encounter, facilityId: options.facilityId, occurredAt: now, synced: false },
         createdNewborn,
       };
     });

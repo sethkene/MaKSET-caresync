@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isSupabaseConfigured } from './lib/supabase';
 import { AppShell } from './components/AppShell';
 import { EncounterFormView } from './components/EncounterFormView';
@@ -63,6 +63,7 @@ import {
   AdminAccount,
   AdminViewContext,
   CareSyncState,
+  DiagnosticAttachment,
   Encounter,
   EncounterType,
   Facility,
@@ -78,6 +79,7 @@ import {
   SurveillanceCaseClassification,
   SurveillanceNotification,
 } from './types/caresync';
+import { mergeEncounterAttachments } from './utils/diagnosticAttachments';
 import {
   adminGeoRepository,
   auditRepository,
@@ -95,6 +97,7 @@ import {
 import type { OutboxEntry } from './repositories/types';
 import {
   checkNinBlindHashAcrossFacilities,
+  type CrossFacilityPatientMatch,
   hydratePatientLongitudinalFromCloud,
   listConflictedNinEntries,
   type NinConflictMatch,
@@ -104,8 +107,10 @@ import {
   pushGlobalSystemSettingToCloud,
   type RealtimeChangeNotice,
   resolveNinConflictClearLocal,
+  searchCrossFacilityPatientsInCloud,
   subscribeCloudRealtimeChanges,
   syncClinicalDataWithCloud,
+  trySyncAvatarToCloud,
 } from './services/cloudSyncService';
 import { scopeCareSyncStateForSession } from './utils/adminSelectors';
 import { playAlertChime } from './utils/audio';
@@ -214,6 +219,11 @@ export default function App() {
   const [pendingNinConflicts, setPendingNinConflicts] = useState<PendingNinConflict[]>([]);
   const [ninConflictBusyId, setNinConflictBusyId] = useState<string | null>(null);
   const [syncIssues, setSyncIssues] = useState<OutboxEntry[]>([]);
+  const [needsCloudReconnect, setNeedsCloudReconnect] = useState(false);
+  const [reconnectModalOpen, setReconnectModalOpen] = useState(false);
+  const [reconnectPassword, setReconnectPassword] = useState('');
+  const [reconnectingCloud, setReconnectingCloud] = useState(false);
+  const [reconnectError, setReconnectError] = useState<string | null>(null);
   const dismissedNinConflictIdsRef = useRef<Set<number>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const sqliteReadyRef = useRef(false);
@@ -462,8 +472,25 @@ export default function App() {
       });
 
       if (!cloudRes.executed) {
+        if (cloudRes.reason === 'unauthenticated') {
+          const activeRoute = stackRef.current[stackRef.current.length - 1];
+          const isSignedInScreen =
+            activeRoute !== 'splash' &&
+            activeRoute !== 'login' &&
+            activeRoute !== 'onboarding';
+          if (isSignedInScreen && isSupabaseConfigured) {
+            setNeedsCloudReconnect(true);
+          }
+          setState((prev) =>
+            prev.pendingCount === cloudRes.pendingOutboxCount
+              ? prev
+              : { ...prev, pendingCount: cloudRes.pendingOutboxCount }
+          );
+        }
         return;
       }
+
+      setNeedsCloudReconnect(false);
 
       const cur = stateRef.current;
       const syncLabel = nowTimeLabel();
@@ -2141,6 +2168,10 @@ export default function App() {
               ? mergeById(prev.surveillanceNotifications, res.syncedSurveillance)
               : prev.surveillanceNotifications;
 
+        const matchedAvatar =
+          nextStaffList.find((s) => s.id === res.staffId || s.id === res.userId)?.avatarUrl ||
+          nextAdminAccounts.find((a) => a.id === res.userId || a.id === res.staffId)?.avatarUrl;
+
         return scopeCareSyncStateForSession({
           ...prev,
           facilities: nextFacilities,
@@ -2152,6 +2183,7 @@ export default function App() {
           activePermissions: res.permissions,
           staffName: res.staffName,
           staffId: res.staffId,
+          staffAvatarUrl: matchedAvatar,
           activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
           viewingFacilityId: null,
           adminViewContext: null,
@@ -2174,6 +2206,9 @@ export default function App() {
         showToast(`Supabase Auth linked for ${res.staffName}`);
       } else if (res.warningMessage) {
         showToast(res.warningMessage);
+      }
+      if (res.authMode === 'supabase') {
+        setNeedsCloudReconnect(false);
       }
       if (!offlineRef.current) {
         scheduleAutoSync(200, { silent: true });
@@ -2307,6 +2342,11 @@ export default function App() {
           activePermissions: res.permissions,
           staffName: res.staffName,
           staffId: res.staffId,
+          staffAvatarUrl:
+            res.refreshedStaffMember?.avatarUrl ||
+            res.refreshedAdminAccount?.avatarUrl ||
+            prev.staffList.find((s) => s.id === res.staffId)?.avatarUrl ||
+            prev.adminAccounts.find((a) => a.id === res.userId)?.avatarUrl,
           activeAdminAccountId: res.kind === 'admin' ? res.userId : null,
           viewingFacilityId: null,
           adminViewContext: null,
@@ -2573,6 +2613,10 @@ export default function App() {
     setPendingPasswordSetup(null);
     setInviteContext(null);
     setDraftEncounter(null);
+    setNeedsCloudReconnect(false);
+    setReconnectModalOpen(false);
+    setReconnectPassword('');
+    setReconnectError(null);
     setState((prev) => ({
       ...prev,
       viewingFacilityId: null,
@@ -2580,6 +2624,66 @@ export default function App() {
     }));
     setStack([getPostSplashRoute(stateRef.current.facilityConfig)]);
   }, []);
+
+  const handleConfirmCloudReconnect = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      if (reconnectingCloud) return;
+      const cleanPass = reconnectPassword.trim();
+      if (!cleanPass) {
+        setReconnectError('Enter your password to resume automatic cloud sync.');
+        return;
+      }
+      const cur = stateRef.current;
+      const matchedStaff = cur.staffList.find((s) => s.id === cur.staffId);
+      const matchedAdmin = cur.adminAccounts.find(
+        (a) => a.id === cur.activeAdminAccountId || a.id === cur.staffId
+      );
+      const identifier =
+        matchedStaff?.username ||
+        matchedStaff?.email ||
+        matchedAdmin?.username ||
+        matchedAdmin?.email ||
+        cur.staffId;
+
+      if (!identifier) {
+        setReconnectError('Unable to identify active account. Please sign out and sign in again.');
+        return;
+      }
+
+      setReconnectingCloud(true);
+      setReconnectError(null);
+      try {
+        const res = await authenticateStaffOrAdmin({
+          state: { ...cur, offline: false },
+          identifier,
+          password: cleanPass,
+        });
+        if (!res.ok) {
+          setReconnectError(res.error);
+          return;
+        }
+        if (res.authMode !== 'supabase') {
+          setReconnectError(
+            'Could not reach MaKSET cloud authentication. Check your internet connection and try again.'
+          );
+          return;
+        }
+        setNeedsCloudReconnect(false);
+        setReconnectModalOpen(false);
+        setReconnectPassword('');
+        showToast('Cloud session restored. Auto-syncing queued records…');
+        scheduleAutoSync(150, {
+          toastMessage: 'Automatic cloud sync complete.',
+        });
+      } catch {
+        setReconnectError('Could not connect to cloud authentication. Try again.');
+      } finally {
+        setReconnectingCloud(false);
+      }
+    },
+    [reconnectPassword, reconnectingCloud, scheduleAutoSync, showToast]
+  );
 
   const handlePromptAutoAccept = useCallback(
     (referralId: string) => {
@@ -2951,6 +3055,7 @@ export default function App() {
         Boolean(newbornIds) &&
         (finalDraft.extra?.['Newborn care'] || '').includes('BCG, OPV0, Hep B0 given');
 
+      const nowIso = new Date().toISOString();
       const birthImmunizationEncounter: Encounter | undefined =
         newbornReceivedBirthVaccines && newbornIds
           ? {
@@ -2959,6 +3064,7 @@ export default function App() {
               facilityId,
               type: 'Immunization',
               time: nowTimeLabel(),
+              occurredAt: nowIso,
               recordedBy: cur.staffName,
               complaint: 'At-birth immunization administered during delivery',
               labs: [],
@@ -2986,6 +3092,7 @@ export default function App() {
       const recordToSave: Encounter = {
         ...finalDraft,
         facilityId: finalDraft.facilityId || facilityId,
+        occurredAt: nowIso,
         status: '',
         synced: !cur.offline,
       };
@@ -3009,6 +3116,7 @@ export default function App() {
             ward: motherPatient.ward,
             address: motherPatient.address,
             pin: '1234',
+            createdAt: nowIso,
           });
         }
         const exists = prev.encounters.some((e) => e.uid === recordToSave.uid);
@@ -3058,7 +3166,7 @@ export default function App() {
   );
 
   const handleTaskSubmit = useCallback(
-    (entries: string[]) => {
+    (entries: string[], attachments: DiagnosticAttachment[] = []) => {
       if (!activeTask) return;
       const cur = stateRef.current;
       const isLab = activeTask.kind === 'lab';
@@ -3084,6 +3192,10 @@ export default function App() {
             return {
               ...e,
               results: [...e.results, ...entries],
+              extra:
+                attachments.length > 0
+                  ? mergeEncounterAttachments(e.extra, attachments)
+                  : e.extra,
               synced: !prev.offline,
             };
           }
@@ -3127,22 +3239,29 @@ export default function App() {
         if (isLab) {
           const parsedResults = task.items.map((testName, idx) => {
             const entry = entries[idx] || '';
-            const rawOutcome = entry.slice(testName.length + 2).trim();
-            let resultStatus: 'Negative' | 'Positive' | 'Recorded' = 'Recorded';
-            if (rawOutcome.startsWith('Negative')) resultStatus = 'Negative';
-            else if (rawOutcome.startsWith('Positive')) resultStatus = 'Positive';
-            const matchVal = rawOutcome.match(/\((.+)\)$/);
+            const rawOutcome = entry
+              .slice(testName.length + 2)
+              .replace(/\s*\[\d+\s+scan photos?\]$/i, '')
+              .trim();
+            const matchVal = rawOutcome.match(/^([^(]+?)(?:\s*\((.+)\))?$/);
+            const resultStatus = matchVal?.[1]?.trim() || 'Recorded';
+            const resultValue = matchVal?.[2]?.trim() || rawOutcome || resultStatus;
             return {
               testName,
               resultStatus,
-              resultValue: matchVal ? matchVal[1] : rawOutcome || resultStatus,
+              resultValue,
             };
           });
-          await queueRepository.completeLabOrder(task.uid, parsedResults, {
-            actorId: cur.staffId,
-            actorName: cur.staffName,
-            displayTime: stamp,
-          });
+          await queueRepository.completeLabOrder(
+            task.uid,
+            parsedResults,
+            {
+              actorId: cur.staffId,
+              actorName: cur.staffName,
+              displayTime: stamp,
+            },
+            attachments
+          );
         } else {
           const pharmTask = cur.pharmQueue.find((t) => t.uid === activeTask.uid);
           const parsedStatuses = task.items.map((label, idx) => {
@@ -3308,6 +3427,88 @@ export default function App() {
       );
     },
     [navigate, showToast]
+  );
+
+  const handleSearchOtherFacilities = useCallback(
+    async (query: string) => {
+      const excludeFacId = stateRef.current.facilityConfig.facilityId || undefined;
+      return searchCrossFacilityPatientsInCloud(query, excludeFacId);
+    },
+    []
+  );
+
+  const handleOpenCrossFacilityPatient = useCallback(
+    async (match: CrossFacilityPatientMatch) => {
+      await handleOpenRemoteMatchedPatient({
+        id: match.id,
+        shortId: match.shortId,
+        shortIdStatus: 'confirmed',
+        fullName: match.fullName,
+        sex: match.sex,
+        ageLabel: match.ageLabel,
+        originFacilityId: match.originFacilityId || null,
+        originFacilityName: match.originFacilityName,
+        ninMasked: null,
+      });
+    },
+    [handleOpenRemoteMatchedPatient]
+  );
+
+  const handleUpdatePatientAvatar = useCallback(
+    (patientId: string, avatarUrl: string | null) => {
+      const cur = stateRef.current;
+      const cleanUrl = avatarUrl || undefined;
+      setState((prev) => ({
+        ...prev,
+        patients: prev.patients.map((p) =>
+          p.id === patientId ? { ...p, avatarUrl: cleanUrl } : p
+        ),
+      }));
+      enqueuePersist(async () => {
+        await patientRepository.updatePatientAvatar(patientId, avatarUrl, {
+          actorId: cur.staffId,
+          actorName: cur.staffName,
+          facilityId: resolveFacilityId(cur),
+        });
+      });
+      if (!cur.offline && isSupabaseConfigured) {
+        void trySyncAvatarToCloud('patients', patientId, avatarUrl);
+      }
+      showToast(avatarUrl ? 'Patient photo saved.' : 'Patient photo removed.');
+    },
+    [enqueuePersist, showToast]
+  );
+
+  const handleUpdateMyAvatar = useCallback(
+    (avatarUrl: string | null) => {
+      const cur = stateRef.current;
+      const targetAccountId = cur.activeAdminAccountId || cur.staffId;
+      const cleanUrl = avatarUrl || undefined;
+      setState((prev) => ({
+        ...prev,
+        staffAvatarUrl: cleanUrl,
+        staffList: prev.staffList.map((s) =>
+          s.id === prev.staffId || s.id === targetAccountId
+            ? { ...s, avatarUrl: cleanUrl }
+            : s
+        ),
+        adminAccounts: prev.adminAccounts.map((a) =>
+          a.id === prev.activeAdminAccountId || a.id === prev.staffId
+            ? { ...a, avatarUrl: cleanUrl }
+            : a
+        ),
+      }));
+      if (targetAccountId) {
+        enqueuePersist(async () => {
+          await authCacheRepository.updateAccountAvatar(targetAccountId, avatarUrl);
+        });
+        if (!cur.offline && isSupabaseConfigured) {
+          void trySyncAvatarToCloud('user_accounts', targetAccountId, avatarUrl);
+        }
+      }
+      showToast(avatarUrl ? 'Profile photo updated.' : 'Profile photo removed.');
+    },
+    [enqueuePersist, showToast]
   );
 
   const handleUpdatePatientNin = useCallback(
@@ -3753,6 +3954,13 @@ export default function App() {
       }}
       onToggleNinGate={handleToggleNinGate}
       onToggleDark={() => setDarkMode((d) => !d)}
+      onUpdateMyAvatar={handleUpdateMyAvatar}
+      needsCloudReconnect={needsCloudReconnect}
+      onOpenCloudReconnect={() => {
+        setReconnectError(null);
+        setReconnectPassword('');
+        setReconnectModalOpen(true);
+      }}
       onLogout={handleLogout}
       onToast={showToast}
     >
@@ -3960,6 +4168,8 @@ export default function App() {
             }
           }}
           onRegisterNew={() => navigate('register')}
+          onSearchOtherFacilities={handleSearchOtherFacilities}
+          onOpenRemoteCrossFacilityPatient={handleOpenCrossFacilityPatient}
         />
       )}
 
@@ -3983,6 +4193,7 @@ export default function App() {
               shortIdStatus: ids.shortIdStatus,
               facilityId,
               nin: cleanNin || undefined,
+              createdAt: patientData.createdAt || new Date().toISOString(),
             };
 
             setState((prev) => ({
@@ -4016,9 +4227,13 @@ export default function App() {
                 bloodGroup: newPatient.bloodGroup,
                 nin: cleanNin || undefined,
                 pin: patientData.pin,
+                avatarUrl: newPatient.avatarUrl,
                 actorId: cur.staffId,
                 actorName: cur.staffName,
               });
+              if (newPatient.avatarUrl && !cur.offline && isSupabaseConfigured) {
+                void trySyncAvatarToCloud('patients', ids.id, newPatient.avatarUrl);
+              }
               await adminGeoRepository.setSetting('verifiedPatients', {
                 ...cur.verifiedPatients,
                 [ids.id]: true,
@@ -4117,6 +4332,7 @@ export default function App() {
             setProfileTab('Summary');
             navigate('profile', false, pid);
           }}
+          onUpdatePatientAvatar={handleUpdatePatientAvatar}
         />
       )}
 
@@ -4241,6 +4457,7 @@ export default function App() {
               ? state.pharmQueue.find((t) => t.uid === activeTask.uid)?.medicationOrders
               : undefined
           }
+          recordedBy={state.staffName}
           onSubmit={handleTaskSubmit}
           onToast={showToast}
         />
@@ -4571,9 +4788,16 @@ export default function App() {
         <SyncMoreView
           state={state}
           syncIssues={syncIssues}
+          needsCloudReconnect={needsCloudReconnect}
+          onOpenCloudReconnect={() => {
+            setReconnectError(null);
+            setReconnectPassword('');
+            setReconnectModalOpen(true);
+          }}
           onRetrySyncIssue={handleRetrySyncIssue}
           onRetryAllSyncIssues={handleRetryAllSyncIssues}
           onDismissSyncIssue={handleDismissSyncIssue}
+          onUpdateMyAvatar={handleUpdateMyAvatar}
           onNavigate={(r) => navigate(r)}
           onResetDemoData={resetDemoDataHandler}
           onLogout={handleLogout}
@@ -4827,6 +5051,7 @@ export default function App() {
           }}
           onResendInvite={handleResendAccountInvite}
           onResetStaffPassword={handleResetAccountPassword}
+          onUpdateMyAvatar={handleUpdateMyAvatar}
           onToast={showToast}
         />
       )}
@@ -4990,6 +5215,78 @@ export default function App() {
             </div>
           );
         })()}
+
+      {reconnectModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Verify password to resume automatic cloud sync"
+        >
+          <form
+            onSubmit={handleConfirmCloudReconnect}
+            className="w-full max-w-md rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-6 shadow-2xl space-y-4"
+          >
+            <div>
+              <h3 className="font-display text-base font-bold text-[#13221A] dark:text-[#EAF2ED]">
+                Resume Automatic Cloud Sync
+              </h3>
+              <p className="mt-1 text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                You signed in offline as{' '}
+                <strong className="text-[#13221A] dark:text-[#EAF2ED]">
+                  {state.staffName}
+                </strong>
+                . Re-enter your password once to activate your cloud session so queued records sync automatically without losing your current work.
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                Account Password
+              </label>
+              <input
+                type="password"
+                autoFocus
+                value={reconnectPassword}
+                onChange={(e) => setReconnectPassword(e.target.value)}
+                placeholder="Enter your password"
+                className="w-full min-h-[44px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3.5 text-sm outline-none focus:border-[#0B5D34]"
+              />
+            </div>
+
+            {reconnectError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-[#FDE4E4] dark:bg-[#381B1B] px-3 py-2 text-xs font-medium text-[#C62828] dark:text-rose-200"
+              >
+                {reconnectError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={reconnectingCloud}
+                onClick={() => {
+                  setReconnectModalOpen(false);
+                  setReconnectPassword('');
+                  setReconnectError(null);
+                }}
+                className="min-h-[42px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] px-4 text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reconnectingCloud || !reconnectPassword.trim()}
+                className="min-h-[42px] rounded-xl bg-[#0B5D34] px-5 text-xs font-bold text-white hover:bg-[#094D2B] disabled:opacity-60"
+              >
+                {reconnectingCloud ? 'Verifying…' : 'Verify & Resume Auto-Sync'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </AppShell>
   );
 }

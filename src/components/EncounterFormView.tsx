@@ -2,15 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
+  Camera,
   CheckCircle2,
   Clock,
   FlaskConical,
+  Image as ImageIcon,
   Loader2,
   Lock,
   Mic,
+  Plus,
+  Search,
   ShieldAlert,
   Square,
   Syringe,
+  X,
 } from 'lucide-react';
 import {
   formatDictationTime,
@@ -19,10 +24,14 @@ import {
 import {
   ENCOUNTER_FLAGS,
   ENCOUNTER_OUTCOMES,
-  LAB_TESTS,
 } from '../data/initialData';
 import {
+  InvestigationCategoryId,
+  LAB_INVESTIGATION_GROUPS,
+} from '../data/labInvestigations';
+import {
   CareSyncState,
+  DiagnosticAttachment,
   Encounter,
   EncounterType,
   MedicationOrder,
@@ -33,8 +42,14 @@ import {
   formatShortIsoDate,
   todayIsoDate,
 } from '../utils/clinicalEligibility';
+import {
+  mergeEncounterAttachments,
+  parseEncounterAttachments,
+  setEncounterAttachments,
+} from '../utils/diagnosticAttachments';
 import { formatMedicationDisplayLabel } from '../utils/patientIdentity';
 import { MedicationOrderBuilder } from './MedicationOrderBuilder';
+import { ScanAttachmentStrip, ScanCaptureModal } from './ScanAttachmentComponents';
 
 interface EncounterFormViewProps {
   state: CareSyncState;
@@ -66,6 +81,10 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
   onToast,
 }) => {
   const [selectedLabs, setSelectedLabs] = useState<string[]>([]);
+  const [labCategoryFilter, setLabCategoryFilter] = useState<'all' | InvestigationCategoryId>('all');
+  const [labSearch, setLabSearch] = useState('');
+  const [customLabInput, setCustomLabInput] = useState('');
+  const [scanModalOpen, setScanModalOpen] = useState(false);
   const [stagedMeds, setStagedMeds] = useState<MedicationOrder[]>([]);
   const [stagedNewbornMeds, setStagedNewbornMeds] = useState<MedicationOrder[]>([]);
   const [bypassModal, setBypassModal] = useState<'rx' | 'save' | null>(null);
@@ -1503,45 +1522,63 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
 
   return (
     <div className="space-y-5 max-w-4xl">
-      {/* Lab results card if any labs ordered */}
-      {hasLabSection && draft.labs.length > 0 && (
-        <div
-          className={`rounded-2xl border p-4 bg-white dark:bg-[#15221B] ${
-            pendingLabsForDraft.length > 0
-              ? 'border-amber-300 dark:border-amber-800'
-              : 'border-[#0B5D34] dark:border-[#39C27A]'
-          }`}
-        >
-          <div className="flex items-center gap-2 font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-            <FlaskConical className="h-4 w-4" />
-            Lab Results
-          </div>
-          <div className="mt-2 space-y-1 text-sm">
-            {draft.results.map((r, i) => (
-              <div key={i} className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
-                <span className={r.includes('Positive') ? 'font-bold text-[#C62828] dark:text-rose-400' : ''}>
-                  {r}
-                </span>
-              </div>
-            ))}
-            {pendingLabsForDraft.length > 0 ? (
-              <div className="text-xs font-semibold text-[#8A5A00] dark:text-amber-300">
-                Awaiting lab: {pendingLabsForDraft.map((t) => t.tests).join(', ')}
-              </div>
-            ) : (
-              <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                All results are back. Enter the diagnosis and treatment below.
+      {/* Lab results & scan attachments card if any labs ordered */}
+      {hasLabSection && draft.labs.length > 0 && (() => {
+        const draftAttachments = parseEncounterAttachments(draft.extra);
+        const labAttachments = draftAttachments.filter((a) => a.source === 'lab');
+        return (
+          <div
+            className={`rounded-2xl border p-4 bg-white dark:bg-[#15221B] space-y-2.5 ${
+              pendingLabsForDraft.length > 0
+                ? 'border-amber-300 dark:border-amber-800'
+                : 'border-[#0B5D34] dark:border-[#39C27A]'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+              <FlaskConical className="h-4 w-4" />
+              Investigation &amp; Scan Results
+            </div>
+            <div className="space-y-1 text-sm">
+              {draft.results.map((r, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-[#0B5D34] dark:text-[#39C27A] shrink-0" />
+                  <span
+                    className={
+                      /Positive|Abnormal|Follow-up|Elevated/i.test(r)
+                        ? 'font-bold text-[#C62828] dark:text-rose-400'
+                        : ''
+                    }
+                  >
+                    {r}
+                  </span>
+                </div>
+              ))}
+              {pendingLabsForDraft.length > 0 ? (
+                <div className="text-xs font-semibold text-[#8A5A00] dark:text-amber-300">
+                  Awaiting lab/imaging: {pendingLabsForDraft.map((t) => t.tests).join(', ')}
+                </div>
+              ) : (
+                <div className="text-xs font-semibold text-[#0B5D34] dark:text-[#39C27A]">
+                  All results are back. Enter the diagnosis and treatment below.
+                </div>
+              )}
+              {draft.bypassReason && (
+                <div className="text-xs font-bold text-[#C62828] dark:text-rose-400">
+                  Lab result bypassed — Reason: {draft.bypassReason}
+                </div>
+              )}
+            </div>
+            {labAttachments.length > 0 && (
+              <div className="pt-1 border-t border-[#E6EFE9] dark:border-[#24352B]">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-[#5D6E64] dark:text-[#98AEA1] mb-1">
+                  Attached Scan / Lab Photos ({labAttachments.length}) — tap to enlarge
+                </div>
+                <ScanAttachmentStrip attachments={labAttachments} />
               </div>
             )}
-            {draft.bypassReason && (
-              <div className="text-xs font-bold text-[#C62828] dark:text-rose-400">
-                Lab result bypassed — Reason: {draft.bypassReason}
-              </div>
-            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Previous visit & timestamp */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -1648,60 +1685,317 @@ export const EncounterFormView: React.FC<EncounterFormViewProps> = ({
       {/* Specialized fields */}
       {renderTypeSpecificFields(draft.type)}
 
-      {/* Stage 1: Investigations */}
-      {hasLabSection && stage === 1 && (
-        <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-4">
-          <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
-            Stage 1 — Investigations Available at this PHC
-          </h3>
-          <div className="flex flex-wrap gap-2">
-            {LAB_TESTS.map((test) => {
-              const on = selectedLabs.includes(test);
-              return (
+      {/* Stage 1: Categorized Investigations & Imaging */}
+      {hasLabSection && stage === 1 && (() => {
+        const searchTerm = labSearch.trim().toLowerCase();
+        const visibleGroups = LAB_INVESTIGATION_GROUPS.filter(
+          (g) => labCategoryFilter === 'all' || g.id === labCategoryFilter
+        )
+          .map((g) => ({
+            ...g,
+            items: g.items.filter(
+              (item) =>
+                !searchTerm ||
+                item.name.toLowerCase().includes(searchTerm) ||
+                g.label.toLowerCase().includes(searchTerm)
+            ),
+          }))
+          .filter((g) => g.items.length > 0);
+
+        const handleAddCustomInvestigation = () => {
+          const clean = customLabInput.trim();
+          if (!clean) return;
+          if (!selectedLabs.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+            setSelectedLabs((prev) => [...prev, clean]);
+          }
+          setCustomLabInput('');
+        };
+
+        return (
+          <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A]">
+                  Stage 1 — Laboratory &amp; Imaging Investigations
+                </h3>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1] mt-0.5">
+                  Select lab tests or scans to order, or add a custom investigation below.
+                </p>
+              </div>
+              {selectedLabs.length > 0 && (
+                <span className="inline-flex items-center self-start sm:self-auto rounded-lg bg-[#E6F3EC] dark:bg-[#1B3326] px-2.5 py-1 text-xs font-bold text-[#0B5D34] dark:text-[#7CE0AC]">
+                  {selectedLabs.length} selected
+                </span>
+              )}
+            </div>
+
+            {/* Category filter tabs + quick search */}
+            <div className="flex flex-col gap-2.5">
+              <div className="flex flex-wrap gap-1.5">
                 <button
-                  key={test}
                   type="button"
-                  onClick={() =>
-                    setSelectedLabs((prev) =>
-                      prev.includes(test) ? prev.filter((x) => x !== test) : [...prev, test]
-                    )
-                  }
-                  className={`min-h-[40px] rounded-xl border px-3.5 text-xs font-semibold transition ${
-                    on
+                  onClick={() => setLabCategoryFilter('all')}
+                  className={`min-h-[34px] rounded-lg px-3 text-xs font-semibold border transition ${
+                    labCategoryFilter === 'all'
                       ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
-                      : 'border-[#D9E3DD] dark:border-[#26382E]'
+                      : 'border-[#D9E3DD] dark:border-[#26382E] text-[#4B5D52] dark:text-[#A5B8AD]'
                   }`}
                 >
-                  {test}
+                  All
                 </button>
-              );
-            })}
-          </div>
-          {draft.labs.length > 0 && (
-            <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
-              Already ordered: {draft.labs.join(', ')}
+                {LAB_INVESTIGATION_GROUPS.map((group) => (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => setLabCategoryFilter(group.id)}
+                    className={`min-h-[34px] rounded-lg px-3 text-xs font-semibold border transition inline-flex items-center gap-1.5 ${
+                      labCategoryFilter === group.id
+                        ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                        : 'border-[#D9E3DD] dark:border-[#26382E] text-[#4B5D52] dark:text-[#A5B8AD]'
+                    }`}
+                  >
+                    {group.id === 'imaging' && <Camera className="h-3.5 w-3.5" />}
+                    {group.shortLabel}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#6B7C72]" />
+                <input
+                  type="text"
+                  value={labSearch}
+                  onChange={(e) => setLabSearch(e.target.value)}
+                  placeholder="Filter tests or scans (e.g. Malaria, FBC, Ultrasound, X-Ray, HIV)…"
+                  className="w-full min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] pl-9 pr-8 text-xs outline-none focus:border-[#0B5D34]"
+                />
+                {labSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setLabSearch('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6B7C72] hover:text-[#13221A]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
-          )}
-          <div className="flex flex-col sm:flex-row gap-3 pt-1">
-            <button
-              type="button"
-              onClick={handleSendWait}
-              className="min-h-[46px] flex-1 rounded-xl bg-[#0B5D34] px-4 text-sm font-bold text-white hover:bg-[#094D2B]"
-            >
-              Send lab order and wait for results
-            </button>
-            <button
-              type="button"
-              onClick={handleProceedWithoutLab}
-              className="min-h-[46px] flex-1 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A]"
-            >
-              {hasDxSection
-                ? 'No investigation needed. Continue to diagnosis'
-                : 'No investigation needed. Continue to treatment & outcome'}
-            </button>
+
+            {/* Selected summary bar (allows removing any item including custom investigations) */}
+            {selectedLabs.length > 0 && (
+              <div className="rounded-xl border border-[#C6DED0] dark:border-[#264636] bg-[#F4FAF6] dark:bg-[#16271E] p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#0B5D34] dark:text-[#39C27A]">
+                    Selected to Order ({selectedLabs.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLabs([])}
+                    className="text-[11px] font-semibold text-[#5D6E64] hover:text-[#C62828]"
+                  >
+                    Clear all
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedLabs.map((test) => (
+                    <span
+                      key={test}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B5D34] px-2.5 py-1 text-xs font-semibold text-white"
+                    >
+                      {test}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedLabs((prev) => prev.filter((x) => x !== test))
+                        }
+                        aria-label={`Remove ${test}`}
+                        className="rounded hover:bg-white/20 p-0.5"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Categorized investigations list */}
+            <div className="space-y-4">
+              {visibleGroups.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#D9E3DD] dark:border-[#26382E] p-4 text-center text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                  No catalogue investigation matched "{labSearch}". Add it below as a custom investigation.
+                </div>
+              ) : (
+                visibleGroups.map((group) => (
+                  <div key={group.id} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-[#13221A] dark:text-[#EAF2ED] flex items-center gap-1.5">
+                        {group.id === 'imaging' && (
+                          <Camera className="h-3.5 w-3.5 text-[#0B5D34] dark:text-[#39C27A]" />
+                        )}
+                        {group.label}
+                      </div>
+                      <span className="text-[11px] text-[#6B7C72] dark:text-[#84998D] hidden sm:inline">
+                        {group.description}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {group.items.map((item) => {
+                        const on = selectedLabs.includes(item.name);
+                        return (
+                          <button
+                            key={item.name}
+                            type="button"
+                            onClick={() =>
+                              setSelectedLabs((prev) =>
+                                prev.includes(item.name)
+                                  ? prev.filter((x) => x !== item.name)
+                                  : [...prev, item.name]
+                              )
+                            }
+                            className={`min-h-[38px] rounded-xl border px-3 text-xs font-semibold transition inline-flex items-center gap-1.5 ${
+                              on
+                                ? 'border-[#0B5D34] bg-[#0B5D34] text-white'
+                                : 'border-[#D9E3DD] dark:border-[#26382E] hover:border-[#0B5D34]/50'
+                            }`}
+                          >
+                            {item.isImaging && (
+                              <Camera className="h-3.5 w-3.5 opacity-80 shrink-0" />
+                            )}
+                            {item.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Custom investigation quick add */}
+            <div className="pt-2 border-t border-[#EBF1ED] dark:border-[#24352B]">
+              <label className="mb-1.5 block text-xs font-semibold text-[#5D6E64] dark:text-[#98AEA1]">
+                Need another test or scan not listed above?
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={customLabInput}
+                  onChange={(e) => setCustomLabInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddCustomInvestigation();
+                    }
+                  }}
+                  placeholder="Type custom investigation (e.g. Pelvic Scan, HbA1c, Thyroid Panel)…"
+                  className="flex-1 min-h-[40px] rounded-xl border border-[#D9E3DD] dark:border-[#26382E] bg-[#FAFDFB] dark:bg-[#192820] px-3 text-xs outline-none focus:border-[#0B5D34]"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCustomInvestigation}
+                  disabled={!customLabInput.trim()}
+                  className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-3.5 text-xs font-bold text-[#0B5D34] dark:text-[#39C27A] hover:bg-[#E6F3EC] dark:hover:bg-[#1B3326] disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add
+                </button>
+              </div>
+            </div>
+
+            {draft.labs.length > 0 && (
+              <div className="text-xs text-[#5D6E64] dark:text-[#98AEA1]">
+                Already ordered: {draft.labs.join(', ')}
+              </div>
+            )}
+            <div className="flex flex-col sm:flex-row gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleSendWait}
+                className="min-h-[46px] flex-1 rounded-xl bg-[#0B5D34] px-4 text-sm font-bold text-white hover:bg-[#094D2B]"
+              >
+                Send lab / scan order and wait for results
+              </button>
+              <button
+                type="button"
+                onClick={handleProceedWithoutLab}
+                className="min-h-[46px] flex-1 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] px-4 text-sm font-semibold text-[#0B5D34] dark:text-[#39C27A]"
+              >
+                {hasDxSection
+                  ? 'No investigation needed. Continue to diagnosis'
+                  : 'No investigation needed. Continue to treatment & outcome'}
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* External Scan / Lab Report Photos (brought from outside or attached directly by clinician) */}
+      {draft.type !== 'Immunization' && (() => {
+        const allAttachments = parseEncounterAttachments(draft.extra);
+        const clinicalAttachments = allAttachments.filter(
+          (a) => a.source === 'clinical' || !hasLabSection || draft.labs.length === 0
+        );
+        const handleAttachClinicalScan = (att: DiagnosticAttachment) => {
+          onUpdateDraft({
+            ...draft,
+            extra: mergeEncounterAttachments(draft.extra, [att]),
+          });
+          onToast(`Attached "${att.label}" to encounter.`);
+        };
+        const handleRemoveAttachment = (attId: string) => {
+          const remaining = allAttachments.filter((a) => a.id !== attId);
+          onUpdateDraft({
+            ...draft,
+            extra: setEncounterAttachments(draft.extra, remaining),
+          });
+          onToast('Attachment removed.');
+        };
+
+        return (
+          <div className="rounded-2xl border border-[#D9E3DD] dark:border-[#24352B] bg-white dark:bg-[#15221B] p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#0B5D34] dark:text-[#39C27A] flex items-center gap-1.5">
+                  <ImageIcon className="h-4 w-4" />
+                  External Scan / Lab Report Photos
+                </h3>
+                <p className="text-xs text-[#5D6E64] dark:text-[#98AEA1] mt-0.5">
+                  Attach ultrasound scans, X-rays, ECGs, or printed lab reports brought by the patient. Syncs with the encounter.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScanModalOpen(true)}
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[#0B5D34] dark:border-[#39C27A] bg-[#E6F3EC]/60 dark:bg-[#1B3326] px-3.5 text-xs font-bold text-[#0B5D34] dark:text-[#7CE0AC] hover:bg-[#E6F3EC] shrink-0"
+              >
+                <Camera className="h-4 w-4" />
+                Attach Scan / Photo
+              </button>
+            </div>
+
+            {clinicalAttachments.length > 0 && (
+              <ScanAttachmentStrip
+                attachments={clinicalAttachments}
+                editable
+                onRemove={handleRemoveAttachment}
+              />
+            )}
+
+            <ScanCaptureModal
+              open={scanModalOpen}
+              title="Attach Scan or External Lab Report"
+              subtitle="Capture a clear photo of an ultrasound, X-ray, ECG, or external lab printout, or upload from your device."
+              defaultLabel="External Scan / Lab Report"
+              source="clinical"
+              recordedBy={state.staffName}
+              onAttach={handleAttachClinicalScan}
+              onClose={() => setScanModalOpen(false)}
+            />
+          </div>
+        );
+      })()}
 
       {/* Stage 2: Diagnosis, Medication & Outcome */}
       {stage === 2 && (

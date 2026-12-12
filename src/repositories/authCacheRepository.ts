@@ -43,6 +43,7 @@ export interface CachedUserAccount {
   onboardingCompletedAt: string | null;
   passwordUpdatedAt: string | null;
   mustChangePassword: boolean;
+  avatarUrl?: string;
   createdAt: string;
 }
 
@@ -84,6 +85,7 @@ function mapCachedAccount(row: Record<string, unknown>): CachedUserAccount {
       : null,
     passwordUpdatedAt: row.password_updated_at ? String(row.password_updated_at) : null,
     mustChangePassword: Number(row.must_change_password ?? 0) === 1,
+    avatarUrl: row.avatar_url ? String(row.avatar_url) : undefined,
     createdAt: String(row.created_at),
   };
 }
@@ -100,6 +102,7 @@ export function toStaffMemberView(acc: CachedUserAccount): StaffMember {
     fac: acc.facilityName,
     status: acc.status,
     permissions: acc.permissions,
+    avatarUrl: acc.avatarUrl,
   };
 }
 
@@ -115,6 +118,7 @@ export function toAdminAccountView(acc: CachedUserAccount): AdminAccount {
     assignedStateId: acc.assignedStateId || undefined,
     assignedLgaId: acc.assignedLgaId || undefined,
     assignedFacilityId: acc.assignedFacilityId || undefined,
+    avatarUrl: acc.avatarUrl,
     createdAt: acc.createdAt,
   };
 }
@@ -248,6 +252,7 @@ export const authCacheRepository = {
       onboardingCompletedAt?: string | null;
       passwordUpdatedAt?: string | null;
       mustChangePassword?: boolean;
+      avatarUrl?: string | null;
       createdAt?: string;
     },
     rawPasswordOptional?: string,
@@ -288,8 +293,8 @@ export const authCacheRepository = {
           perm_patients, perm_clinical_encounters, perm_laboratory, perm_pharmacy,
           perm_referrals, perm_reports_dashboards, perm_manage_staff,
           offline_verifier_hash, invitation_status, invited_at, onboarding_completed_at,
-          password_updated_at, must_change_password, created_at, client_updated_at, sync_version
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+          password_updated_at, must_change_password, avatar_url, created_at, client_updated_at, sync_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         ON CONFLICT(id) DO UPDATE SET
           auth_user_id = COALESCE(excluded.auth_user_id, user_accounts_cache.auth_user_id),
           auth_login_email = COALESCE(excluded.auth_login_email, user_accounts_cache.auth_login_email),
@@ -324,6 +329,7 @@ export const authCacheRepository = {
             WHEN excluded.onboarding_completed_at IS NOT NULL AND excluded.must_change_password = 0 THEN 0
             ELSE excluded.must_change_password
           END,
+          avatar_url = COALESCE(excluded.avatar_url, user_accounts_cache.avatar_url),
           client_updated_at = excluded.client_updated_at,
           sync_version = user_accounts_cache.sync_version + 1;`,
         [
@@ -353,6 +359,7 @@ export const authCacheRepository = {
           input.onboardingCompletedAt ?? null,
           input.passwordUpdatedAt ?? null,
           input.mustChangePassword ? 1 : 0,
+          input.avatarUrl ?? null,
           createdAt,
           now,
         ]
@@ -786,6 +793,34 @@ export const authCacheRepository = {
         accountId,
       ]
     );
+  },
+
+  async updateAccountAvatar(
+    accountId: string,
+    avatarUrl: string | null
+  ): Promise<void> {
+    const now = new Date().toISOString();
+    await sqliteClient.withTransaction(async (tx) => {
+      await tx.run(
+        `UPDATE user_accounts_cache
+            SET avatar_url = ?,
+                client_updated_at = ?
+          WHERE id = ? OR staff_code = ?;`,
+        [avatarUrl || null, now, accountId, accountId]
+      );
+      await enqueueOutboxMutation(tx, {
+        entityTable: 'user_accounts_cache',
+        entityId: accountId,
+        operation: 'upsert',
+        payload: {
+          id: accountId,
+          action: 'update_avatar',
+          avatar_url: avatarUrl || null,
+          client_updated_at: now,
+        },
+        dependencyTier: 1,
+      });
+    });
   },
 
   async verifyOfflineCredentials(

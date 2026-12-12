@@ -2,11 +2,13 @@ import type { SQLiteDBConnection } from '@capacitor-community/sqlite';
 import { LOCAL_MIGRATIONS, type SqliteMigration } from './migrations/001_initial_schema';
 import { MIGRATION_002_AUTH_USER_LINKAGE } from './migrations/002_auth_user_linkage';
 import { MIGRATION_003_ACCOUNT_ONBOARDING_TRACKING } from './migrations/003_account_onboarding_tracking';
+import { MIGRATION_004_PATIENT_AND_STAFF_AVATARS } from './migrations/004_patient_and_staff_avatars';
 
 const DEFAULT_MIGRATIONS: SqliteMigration[] = [
   ...LOCAL_MIGRATIONS,
   MIGRATION_002_AUTH_USER_LINKAGE,
   MIGRATION_003_ACCOUNT_ONBOARDING_TRACKING,
+  MIGRATION_004_PATIENT_AND_STAFF_AVATARS,
 ];
 
 export interface MigrationExecutionReport {
