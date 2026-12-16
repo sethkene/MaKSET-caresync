@@ -26,7 +26,7 @@ export default defineConfig(() => {
           description:
             'Connected Care. Anywhere. Offline-first Primary Healthcare clinical, laboratory, pharmacy, referral, and surveillance system.',
           theme_color: '#0B5D34',
-          background_color: '#F2F6F3',
+          background_color: '#0B5D34',
           display: 'standalone',
           start_url: '/',
           scope: '/',

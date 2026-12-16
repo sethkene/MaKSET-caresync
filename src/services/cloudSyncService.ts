@@ -1179,6 +1179,22 @@ async function pushOutboxEntry(
           payload.avatar_url !== undefined && payload.avatar_url !== null
             ? String(payload.avatar_url)
             : null;
+        if (entry.entityId === profile.id) {
+          const { error: rpcAvatarErr } = await supabase.rpc('update_my_avatar', {
+            p_avatar_url: avatarVal,
+          });
+          if (!rpcAvatarErr) {
+            return;
+          }
+          const rpcMsg = String((rpcAvatarErr as { message?: unknown }).message || '').toLowerCase();
+          if (!rpcMsg.includes('update_my_avatar') && !rpcMsg.includes('could not find the function')) {
+            const rpcCode = String((rpcAvatarErr as { code?: unknown }).code || '');
+            if (rpcCode !== '42501') {
+              throw rpcAvatarErr;
+            }
+            return;
+          }
+        }
         const { error: avatarErr } = await supabase
           .from('user_accounts')
           .update({ avatar_url: avatarVal })
@@ -4219,6 +4235,12 @@ export async function trySyncAvatarToCloud(
 ): Promise<void> {
   if (!isSupabaseConfigured || !supabase || !recordId) return;
   try {
+    if (table === 'user_accounts') {
+      const { error: rpcErr } = await supabase.rpc('update_my_avatar', {
+        p_avatar_url: avatarUrl || null,
+      });
+      if (!rpcErr) return;
+    }
     await supabase
       .from(table)
       .update({ avatar_url: avatarUrl || null })

@@ -71,15 +71,14 @@ interface ProvisionPayload {
   };
 }
 
-function isTrustedHostedOrigin(parsed: URL): boolean {
+function isTrustedPreviewOrigin(parsed: URL): boolean {
   if (parsed.protocol !== 'https:') return false;
   const host = parsed.hostname.toLowerCase();
   return (
     host === 'localhost' ||
-    host.endsWith('.ai.studio') ||
-    host.endsWith('.run.app') ||
-    host.endsWith('.usercontent.goog') ||
-    host.endsWith('.googleusercontent.com')
+    /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/.test(host) ||
+    host === 'ai.studio' ||
+    host.endsWith('.ai.studio')
   );
 }
 
@@ -89,10 +88,18 @@ function resolveAllowedOrigin(req: Request): string | null {
 
   const configured = (Deno.env.get('MAKSET_ALLOWED_ORIGINS') || '')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
-  if (configured.includes(origin)) {
-    return origin;
+
+  if (configured.length > 0) {
+    if (
+      configured.includes(origin) ||
+      origin === 'capacitor://localhost' ||
+      origin === 'ionic://localhost'
+    ) {
+      return origin;
+    }
+    return null;
   }
 
   try {
@@ -102,7 +109,7 @@ function resolveAllowedOrigin(req: Request): string | null {
       origin === 'ionic://localhost' ||
       (parsed.protocol === 'http:' &&
         (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) ||
-      isTrustedHostedOrigin(parsed)
+      isTrustedPreviewOrigin(parsed)
     ) {
       return origin;
     }
@@ -166,6 +173,10 @@ function formatInviteErrorMessage(rawMessage?: string): string {
 
 function resolveSafeInviteRedirect(req: Request, requested?: string): string | undefined {
   const envDefault = Deno.env.get('MAKSET_INVITE_REDIRECT_URL')?.trim();
+  const configuredOrigins = (Deno.env.get('MAKSET_ALLOWED_ORIGINS') || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
   const candidates = [requested?.trim(), envDefault].filter(Boolean) as string[];
 
   for (const candidate of candidates) {
@@ -174,13 +185,15 @@ function resolveSafeInviteRedirect(req: Request, requested?: string): string | u
         return candidate;
       }
       const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:') continue;
       const reqOrigin = resolveAllowedOrigin(req);
-      if (
-        isTrustedHostedOrigin(parsed) ||
-        (parsed.protocol === 'https:' &&
-          ((envDefault && candidate === envDefault) ||
-            (reqOrigin && parsed.origin === reqOrigin)))
-      ) {
+      const isExplicitlyConfigured =
+        (envDefault && candidate === envDefault) ||
+        configuredOrigins.includes(parsed.origin);
+      const isAllowedFallback =
+        configuredOrigins.length === 0 &&
+        (isTrustedPreviewOrigin(parsed) || (reqOrigin && parsed.origin === reqOrigin));
+      if (isExplicitlyConfigured || isAllowedFallback) {
         return parsed.toString();
       }
     } catch {
@@ -232,7 +245,15 @@ Deno.serve(async (req: Request) => {
       : rawIdent.replace(/^@+/, '').trim().toLowerCase();
 
     if (!cleanIdent || !rawPassword.trim()) {
-      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+      return jsonResponse(
+        req,
+        {
+          ok: false,
+          error:
+            'Invalid username, staff ID, or password. If you were just invited, open your activation email first.',
+        },
+        401
+      );
     }
 
     let candidateEmail: string | null = null;
@@ -306,7 +327,15 @@ Deno.serve(async (req: Request) => {
     }
 
     if (!candidateEmail) {
-      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+      return jsonResponse(
+        req,
+        {
+          ok: false,
+          error:
+            'Invalid username, staff ID, or password. If you were just invited, open your activation email first.',
+        },
+        401
+      );
     }
 
     const authClient = createClient(supabaseUrl, anonKey, {
@@ -319,19 +348,15 @@ Deno.serve(async (req: Request) => {
     });
 
     if (signInErr || !signInData?.session) {
-      const msg = (signInErr?.message || '').toLowerCase();
-      if (msg.includes('email not confirmed')) {
-        return jsonResponse(
-          req,
-          {
-            ok: false,
-            error:
-              'Please open the MaKSET invitation link sent to your email address to activate your account before signing in.',
-          },
-          401
-        );
-      }
-      return jsonResponse(req, { ok: false, error: 'Invalid username, staff ID, or password.' }, 401);
+      return jsonResponse(
+        req,
+        {
+          ok: false,
+          error:
+            'Invalid username, staff ID, or password. If you were just invited, open your activation email first.',
+        },
+        401
+      );
     }
 
     return jsonResponse(req, {
@@ -580,7 +605,7 @@ Deno.serve(async (req: Request) => {
         authUpdate.email = nextAuthEmail;
         authUpdate.email_confirm = true;
       }
-      if (payload.password && payload.password.trim().length >= 6) {
+      if (payload.password && payload.password.trim().length >= 8) {
         authUpdate.password = payload.password.trim();
       }
       const { error: authUpdErr } = await adminClient.auth.admin.updateUserById(
@@ -887,10 +912,10 @@ Deno.serve(async (req: Request) => {
 
   if (payload.action === 'reset_password') {
     const cleanPassword = (payload.password || '').trim();
-    if (cleanPassword.length < 6) {
+    if (cleanPassword.length < 8) {
       return jsonResponse(
         req,
-        { error: 'Temporary password must be at least 6 characters.' },
+        { error: 'Temporary password must be at least 8 characters.' },
         400
       );
     }

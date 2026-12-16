@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 export type DictationStatus = 'idle' | 'listening' | 'transcribing';
 export type DictationEngine = 'speech' | 'recorder' | null;
@@ -204,10 +205,22 @@ export function useVoiceDictation({
     }
 
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (isSupabaseConfigured && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const accessToken = sessionData.session?.access_token;
+        if (!accessToken) {
+          throw new Error(
+            'Verify your password online to reconnect your cloud session before using cloud voice dictation.'
+          );
+        }
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
       const audioBase64 = await blobToBase64(blob);
       const resp = await fetch('/api/transcribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           audioBase64,
           mimeType: mimeType || blob.type || 'audio/webm',

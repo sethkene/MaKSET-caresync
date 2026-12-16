@@ -21,6 +21,7 @@ import {
   StaffMember,
   StateRecord,
 } from '../types/caresync';
+import { PWAInstallPromptBanner } from './PWAInstallButton';
 
 export interface PendingPasswordSetup {
   accountId: string;
@@ -653,6 +654,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </button>
             </form>
           )}
+          <PWAInstallPromptBanner mode="inline" onToast={onToast} className="mt-5" />
         </div>
 
         <div className="flex flex-col items-center gap-1.5 text-center text-xs text-[#6B7C72] dark:text-[#84998D]">

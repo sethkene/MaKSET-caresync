@@ -10,15 +10,14 @@ interface ProtectNinPayload {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function isTrustedHostedOrigin(parsed: URL): boolean {
+function isTrustedPreviewOrigin(parsed: URL): boolean {
   if (parsed.protocol !== 'https:') return false;
   const host = parsed.hostname.toLowerCase();
   return (
     host === 'localhost' ||
-    host.endsWith('.ai.studio') ||
-    host.endsWith('.run.app') ||
-    host.endsWith('.usercontent.goog') ||
-    host.endsWith('.googleusercontent.com')
+    /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/.test(host) ||
+    host === 'ai.studio' ||
+    host.endsWith('.ai.studio')
   );
 }
 
@@ -28,10 +27,18 @@ function resolveAllowedOrigin(req: Request): string | null {
 
   const configured = (Deno.env.get('MAKSET_ALLOWED_ORIGINS') || '')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
-  if (configured.includes(origin)) {
-    return origin;
+
+  if (configured.length > 0) {
+    if (
+      configured.includes(origin) ||
+      origin === 'capacitor://localhost' ||
+      origin === 'ionic://localhost'
+    ) {
+      return origin;
+    }
+    return null;
   }
 
   try {
@@ -41,7 +48,7 @@ function resolveAllowedOrigin(req: Request): string | null {
       origin === 'ionic://localhost' ||
       (parsed.protocol === 'http:' &&
         (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) ||
-      isTrustedHostedOrigin(parsed)
+      isTrustedPreviewOrigin(parsed)
     ) {
       return origin;
     }

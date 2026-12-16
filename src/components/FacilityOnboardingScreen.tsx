@@ -1,16 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
-  Download,
-  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Moon,
   ShieldCheck,
-  Smartphone,
   Sun,
   UserCheck,
 } from 'lucide-react';
@@ -19,12 +16,7 @@ import type {
   OnboardingFacilityLookupResult,
 } from '../services/supabaseAuthService';
 import { Facility, FacilityConfig, StaffMember } from '../types/caresync';
-import {
-  buildInviteDeepLinkUrl,
-  detectMobileBrowserPlatform,
-  MAKSET_ANDROID_STORE_URL,
-  MAKSET_IOS_STORE_URL,
-} from '../utils/mobile';
+import { PWAInstallPromptBanner } from './PWAInstallButton';
 
 interface FacilityOnboardingScreenProps {
   darkMode: boolean;
@@ -53,6 +45,7 @@ interface FacilityOnboardingScreenProps {
     requireInitialPassword: boolean;
   }) => Promise<{ ok: true } | { ok: false; error: string }>;
   onGoToAdminLogin: () => void;
+  onToast?: (msg: string) => void;
 }
 
 export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> = ({
@@ -65,6 +58,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
   onVerifyInviteFacility,
   onCompleteInviteOnboarding,
   onGoToAdminLogin,
+  onToast,
 }) => {
   const [email, setEmail] = useState(inviteContext?.email || '');
   const [fullName, setFullName] = useState('');
@@ -96,14 +90,6 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
       setErrorMsg(initialNotice);
     }
   }, [initialNotice]);
-  const mobileBrowser = useMemo(() => detectMobileBrowserPlatform(), []);
-  const deepLinkHref = useMemo(() => {
-    if (!isInviteFlow || typeof window === 'undefined') return null;
-    return buildInviteDeepLinkUrl(window.location.href) || 'ng.makset.phc://onboarding';
-  }, [isInviteFlow]);
-
-  const storeHref =
-    mobileBrowser === 'ios' ? MAKSET_IOS_STORE_URL : MAKSET_ANDROID_STORE_URL;
 
   const handleIdentitySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -320,34 +306,7 @@ export const FacilityOnboardingScreen: React.FC<FacilityOnboardingScreenProps> =
             </p>
           </div>
 
-          {isInviteFlow && mobileBrowser && (
-            <div className="mb-4 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5 space-y-2.5 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-[#0B5D34] dark:text-[#39C27A]">
-                <Smartphone className="h-4 w-4 shrink-0" />
-                <span>Using a mobile browser? Open the MaKSET mobile app</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {deepLinkHref && (
-                  <a
-                    href={deepLinkHref}
-                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#0B5D34] px-3 py-1.5 font-bold text-white hover:bg-[#094D2B]"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Open in MaKSET App</span>
-                  </a>
-                )}
-                <a
-                  href={storeHref}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#0B5D34] dark:border-[#39C27A] bg-white dark:bg-[#15221B] px-3 py-1.5 font-semibold text-[#0B5D34] dark:text-[#39C27A]"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>
-                    {mobileBrowser === 'ios' ? 'App Store Download' : 'Google Play Download'}
-                  </span>
-                </a>
-              </div>
-            </div>
-          )}
+          <PWAInstallPromptBanner mode="in-app-only" onToast={onToast} className="mb-4" />
 
           {isInviteFlow && verifiedLookup && (
             <div className="mb-5 flex items-start gap-3 rounded-xl border border-[#C6DED0] dark:border-[#254434] bg-[#E6F3EC] dark:bg-[#152A1F] p-3.5">

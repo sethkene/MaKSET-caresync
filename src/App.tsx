@@ -5,6 +5,7 @@ import { EncounterFormView } from './components/EncounterFormView';
 import { FacilityOnboardingScreen } from './components/FacilityOnboardingScreen';
 import { HomeView } from './components/HomeView';
 import { LoginScreen, type PendingPasswordSetup } from './components/LoginScreen';
+import { PWAInstallPromptBanner } from './components/PWAInstallButton';
 import {
   EncounterSelectView,
   PatientHistoryView,
@@ -224,6 +225,7 @@ export default function App() {
   const [reconnectPassword, setReconnectPassword] = useState('');
   const [reconnectingCloud, setReconnectingCloud] = useState(false);
   const [reconnectError, setReconnectError] = useState<string | null>(null);
+  const [postInviteInstallOpen, setPostInviteInstallOpen] = useState(false);
   const dismissedNinConflictIdsRef = useRef<Set<number>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const sqliteReadyRef = useRef(false);
@@ -2376,6 +2378,7 @@ export default function App() {
         setInviteContext(null);
         setOnboardingNotice(null);
         setStack(['home']);
+        setPostInviteInstallOpen(true);
         showToast(`Welcome ${res.staffName}. Device configured for ${res.facility.name}.`);
         return { ok: true };
       } catch (err) {
@@ -2482,6 +2485,7 @@ export default function App() {
         invitationStatus: 'completed',
         passwordUpdatedAt: res.passwordUpdatedAt,
       });
+      setPostInviteInstallOpen(true);
       showToast('Personal password updated.');
       return { ok: true };
     },
@@ -2617,6 +2621,7 @@ export default function App() {
     setReconnectModalOpen(false);
     setReconnectPassword('');
     setReconnectError(null);
+    setPostInviteInstallOpen(false);
     setState((prev) => ({
       ...prev,
       viewingFacilityId: null,
@@ -3728,6 +3733,7 @@ export default function App() {
             setOnboardingNotice(null);
             setStack(['login']);
           }}
+          onToast={showToast}
         />
         {toastMessage && (
           <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 max-w-md w-[calc(100%-2rem)] rounded-xl bg-[#13221A] px-4 py-3 text-center text-sm font-medium text-white shadow-xl">
@@ -5287,6 +5293,14 @@ export default function App() {
           </form>
         </div>
       )}
+
+      <PWAInstallPromptBanner
+        mode="modal"
+        open={postInviteInstallOpen}
+        staffName={state.staffName}
+        onClose={() => setPostInviteInstallOpen(false)}
+        onToast={showToast}
+      />
     </AppShell>
   );
 }
