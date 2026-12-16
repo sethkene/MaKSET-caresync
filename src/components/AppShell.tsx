@@ -657,14 +657,23 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <ChevronLeft className="h-6 w-6" />
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(true)}
-                  aria-label="Open menu"
-                  className="-ml-2 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-white hover:bg-white/10 lg:hidden"
-                >
-                  <Menu className="h-5 w-5" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(true)}
+                    aria-label="Open menu"
+                    className="-ml-2 inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-white hover:bg-white/10 lg:hidden"
+                  >
+                    <Menu className="h-5 w-5" />
+                  </button>
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white p-1 shadow-xs ring-1 ring-white/25">
+                    <img
+                      src="/assets/nphcda.png"
+                      alt="NPHCDA"
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                </>
               )}
               <div className="min-w-0">
                 <h1 className="truncate font-display text-base font-bold leading-tight">
